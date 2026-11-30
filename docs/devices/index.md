@@ -9,7 +9,7 @@ Every device with a repository, and how far each part of it works. A device of y
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | [QEMU virt (aarch64)](qemu.md) | `none` | yes | yes | yes |  | no | yes | yes |  |  |  |  |  |  |  | yes |  |  |  |  |
 | [POCO X5 Pro 5G](redwood.md) | `sc7280` | yes | yes | yes | yes | yes | yes | yes | partly | yes | yes | partly | yes | no | partly |  | partly |  |  |  |
-| [POCO X3 Pro](vayu.md) | `sm8150` | yes | yes | yes | yes | yes | partly | partly | partly | no | partly | no | no | no | partly | partly | no | yes | no | no |
+| [POCO X3 Pro](vayu.md) | `sm8150` | yes | yes | yes | yes | partly | partly | partly | partly | yes | partly | partly | yes | partly | partly | partly | no | yes | partly | partly |
 
 An empty cell is a part nobody has looked at on that device yet.
 

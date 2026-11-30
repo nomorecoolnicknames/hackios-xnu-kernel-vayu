@@ -11,20 +11,21 @@ QEMU with nothing of Apple's and nothing of any phone's (`make qemu-open`).
 
 ## What works
 
-| | POCO X5 Pro 5G (`redwood`) | QEMU `virt` |
-|---|---|---|
-| Lock screen, home screen, Control Center, the stock apps | yes | yes (slow: the CPU is emulated) |
-| Touch, multitouch, buttons | yes | yes |
-| All 8 CPU cores, the big one at 2.4 GHz | yes | no |
-| GPU rendering on Adreno (OpenGL ES through Mesa) | yes | no |
-| Speakers, microphone, the battery's level | yes | sound only |
-| Wi-Fi, cameras, vibration | yes | network only |
-| `/private/var` kept across reboots, Sileo, SSH | yes | no |
-| Metal | partly: a device Metal loads; buffers and libraries; nothing drawn yet | partly |
-| Cellular | partly: the modem is up, the SIM bound, the network seen; no registration yet | no |
-| Bluetooth, charging under this kernel, Apple's services | no | no |
+| | POCO X5 Pro 5G (`redwood`) | POCO X3 Pro (`vayu`) | QEMU `virt` |
+|---|---|---|---|
+| Lock screen, home screen, Control Center, the stock apps | yes | yes on iOS 16.5 and iOS 27; macOS 13.4 brings up WindowServer, the Dock, Terminal and Firefox | yes (slow: the CPU is emulated) |
+| Touch, multitouch, buttons | yes | yes, multitouch on the panel's 120 Hz grid | yes |
+| All 8 CPU cores, the big one at 2.4 GHz | yes | yes, all eight up to 2.96 GHz | no |
+| GPU rendering on Adreno (OpenGL ES through Mesa) | yes | yes on iOS 16.5: CoreAnimation through Mesa/freedreno FD640; macOS and iOS 27 still draw through a software Metal front end | no |
+| Speakers, microphone, the battery's level | yes | yes; the 3.5 mm jack is silent and the kernel does not charge | sound only |
+| Wi-Fi, cameras, vibration | yes | yes: a WPA2 network joined with HTTPS, the rear and front cameras, iOS's own haptic patterns; the ultra wide waits for its rail | network only |
+| `/private/var` kept across reboots, Sileo, SSH | yes | yes on iOS 16.5 from RAM; iOS 27 runs its root off the phone's own storage, copied on write into RAM | no |
+| Metal | partly: a device Metal loads; buffers and libraries; nothing drawn yet | no: a software front end draws; the Adreno's own interrupt faulted on an unaligned register write and the fix has not been re-run | partly |
+| Cellular | partly: the modem is up, the SIM bound, the network seen; no registration yet | partly: the SIM is bound, the modem registers in LTE and an IPv4 session comes up; the uplink is counted and nothing comes down | no |
+| Bluetooth, charging under this kernel, Apple's services | no | no: the controller and inquiry work, pairing stops at the controller's confirmation request, and the phone drains on USB | no |
 
-Every part, as each device's own `device.conf` records it: [Devices](docs/devices/index.md). The rows about the lock screen and the
+Every part, as each device's own `device.conf` records it: [Devices](docs/devices/index.md); the POCO X3 Pro's three
+lines, run by run: [its page](docs/devices/vayu.md). The rows about the lock screen and the
 apps describe what happens when you add layer 2 below yourself.
 
 ## The three layers
@@ -63,6 +64,7 @@ make phone SECS=600      # a 10-minute session on the phone, in RAM
 |---|---|
 | [hakios](https://github.com/oosexgang/hakios) | **common**: the kernel port, every common driver, the loader, user space, the tools, this documentation, and `devices/qemu` |
 | [hakios-sm7325](https://github.com/oosexgang/hakios-sm7325) | POCO X5 Pro 5G: its defconfig, status, UEFI platform, firmware script, and its SoC's layer (`soc/`: the Qualcomm SC7280 family) |
+| [hakios-sm8150](https://github.com/nomorecoolnicknames/hakios-sm8150) | POCO X3 Pro: its defconfig, status, UEFI platform, firmware script, and its SoC's layer (`soc/`: the Qualcomm SM8150 family) |
 | [hakios-uefi](https://github.com/oosexgang/hakios-uefi) | HakiOS's UEFI: Mu-Silicium with HakiOS's boot path, banner and name |
 
 `devices/manifest.conf` in the common repository names each one and the revision it is at; `tools/hakios-device.py sync` clones them
