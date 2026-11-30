@@ -80,7 +80,7 @@ index 4b83160780c3..d26319d82640 100644
  include $(MakeInc_rule)
  include $(MakeInc_dir)
 diff --git a/bsd/conf/files b/bsd/conf/files
-index 44274016a4cf..377da8d7f5f3 100644
+index 44274016a4cf..20e170ac012c 100644
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
 @@ -109,6 +109,88 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
@@ -241,13 +241,14 @@ index 44274016a4cf..377da8d7f5f3 100644
  bsd/kern/kern_event.c			standard
  bsd/kern/kern_control.c			optional networking
  bsd/kern/kern_exec.c			standard
-@@ -594,3 +724,8 @@ bsd/skywalk/packet/packet_kern.c		optional skywalk
+@@ -594,3 +724,9 @@ bsd/skywalk/packet/packet_kern.c		optional skywalk
  bsd/skywalk/packet/pbufpool.c			optional skywalk
  bsd/skywalk/packet/pbufpool_kern.c		optional skywalk
  bsd/dev/cpu_copy_in_cksum_gen.c			optional skywalk
 +bsd/dev/vayu_ipa.c	standard
 +bsd/dev/vayu_ipa_data.c	standard
 +bsd/dev/vayu_ipa_qmi.c	standard
++bsd/dev/vayu_ipa_flt.c	standard
 +bsd/dev/vayu_ipa_smmu.c	standard
 +bsd/dev/vayu_cell_net.c	standard
 diff --git a/bsd/dev/arm/km.c b/bsd/dev/arm/km.c

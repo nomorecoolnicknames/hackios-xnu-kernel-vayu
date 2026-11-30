@@ -1,6 +1,5 @@
 /*
  * Copyright (c) 2026 HakiOS (vayu port). APSL-2.0, as the rest of this tree.
- * Origin: the iOS 16.5 line (tree 6a36d992) bsd/sys/vayu_display_power.h; K5 (xnu-12377): + the quiesce.
  */
 /*
  * The screen off beyond its backlight (vayu): bsd/dev/vayu_display_power.c.

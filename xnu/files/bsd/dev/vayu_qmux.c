@@ -40,10 +40,14 @@
  *                      for which no port is left shares the data port, as without the argument.
  *   vayu_call_bb=1     (bsd/dev/vayu_voice.c's) Apple's QMI Audio Service 0xE1 is allowed here and
  *                      answered by vayu_voice_bb_request(), its indications come back through
- *                      vayu_voice_bb_attach(); no modem port carries it
+ *                      vayu_voice_bb_attach() (notes/a7-voice/TO-a5.md); no modem port carries it
  *   vayu_qmux_bsp=1    Apple's BSP service 0xE2 is allowed and answered here: SetAntennaPreference
  *                      and SetAudioLoggingEnabled succeed, anything else is NOT_SUPPORTED
  *                      (default 0: refused like every unknown service)
+ *
+ *   (vayu_abb=2, iokit/Kernel/VayuBaseband.cpp) the stock CommCenter's IOKit channels qmux1/qmux2 are
+ *                      the bridge's user instead of a shim on the node (vayu_qmux_kern_*(), at the end
+ *                      of this file); the node answers EBUSY meanwhile. Same frames, same rules.
  *
  * Whitelist: CTL 0x00 (local), DMS 0x02, NAS 0x03, WMS 0x05, VOICE 0x09, UIM 0x0b, WDS 0x01
  * only with vayu_qmux_wds=1, 0xE1 with vayu_call_bb=1 and 0xE2 with vayu_qmux_bsp=1 (both
@@ -158,6 +162,7 @@ struct vqm_softc {
 	struct vayu_qrtr *qrtr;
 	thread_t thread;
 	bool enabled, running, stop, open;
+	bool kern;                     /* the user is the IOKit qmux channels (vayu_abb=2), not /dev */
 	bool lookups_done;
 	bool settled;                  /* the 2 s grace for the modem's first announcements */
 	bool reopen;
@@ -1207,8 +1212,9 @@ vqm_thread(void *argument __unused, wait_result_t wait __unused)
 
 /* ---- the character device ----------------------------------------------------------------- */
 
+/* The one user of the bridge comes: /dev/vayu-qmux, or (kern) the IOKit channels of vayu_abb=2. */
 static int
-vqm_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+vqm_open_user(bool kern)
 {
 	int error = 0;
 
@@ -1219,6 +1225,7 @@ vqm_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused 
 		error = EBUSY;
 	} else {
 		vqm.open = true;
+		vqm.kern = kern;
 		vqm_local_release_all_locked();
 		vqm_clients_clear(&vqm.proto);
 		vqm.cports_flush = vqm.per_client;
@@ -1226,17 +1233,23 @@ vqm_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused 
 		vqm_queue_clear(&vqm.rx);
 		vqm_queue_clear(&vqm.tx);
 		vqm.writes = vqm.reads_taken = vqm.queue_drops = 0;
-		vqm_say("vayu-qmux: /dev/%s is open\n", VQM_DEVICE);
+		vqm_say("vayu-qmux: %s%s is open\n", kern ? "the IOKit qmux channels (vayu_abb=2): " : "/dev/",
+		    kern ? "the bridge" : VQM_DEVICE);
 	}
 	lck_mtx_unlock(&vqm.lock);
 	return error;
 }
 
-static int
-vqm_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+static void
+vqm_close_user(bool kern)
 {
 	lck_mtx_lock(&vqm.lock);
+	if (!vqm.open || vqm.kern != kern) {
+		lck_mtx_unlock(&vqm.lock);
+		return;
+	}
 	vqm.open = false;
+	vqm.kern = false;
 	vqm_local_release_all_locked();
 	vqm_clients_clear(&vqm.proto);
 	vqm.cports_flush = vqm.per_client;
@@ -1246,8 +1259,20 @@ vqm_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused
 	wakeup(&vqm.tx);
 	selwakeup(&vqm.rsel);
 	lck_mtx_unlock(&vqm.lock);
-	vqm_say("vayu-qmux: /dev/%s is closed; %u write(s), %u read(s), %u dropped record(s)\n",
-	    VQM_DEVICE, vqm.writes, vqm.reads_taken, vqm.queue_drops);
+	vqm_say("vayu-qmux: %s is closed; %u write(s), %u read(s), %u dropped record(s)\n",
+	    kern ? "the IOKit qmux user (vayu_abb=2)" : "/dev/" VQM_DEVICE, vqm.writes, vqm.reads_taken, vqm.queue_drops);
+}
+
+static int
+vqm_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+{
+	return vqm_open_user(false);
+}
+
+static int
+vqm_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+{
+	vqm_close_user(false);
 	return 0;
 }
 
@@ -1289,12 +1314,13 @@ vqm_read(__unused dev_t dev, struct uio *uio, int ioflag)
 	return error;
 }
 
+static int vqm_submit(uint8_t *payload, uint16_t length, uint64_t cookie, bool kern);
+
 static int
 vqm_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 {
 	struct vayu_qmux_hdr hdr;
 	uint8_t *payload;
-	uint64_t cookie;
 	int error = 0;
 
 	if (uio_resid(uio) < (user_ssize_t)sizeof(hdr)) {
@@ -1321,22 +1347,31 @@ vqm_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			return error;
 		}
 	}
-	cookie = hdr.vm_cookie;
+	return vqm_submit(payload, hdr.vm_length, hdr.vm_cookie, false);
+}
 
+/*
+ * One QMux frame from the bridge's user (payload: kalloc_data'd, length bytes; freed here): the
+ * control service answered, a refused service answered, a local service answered, or the frame
+ * queued for the modem. The body of the old vqm_write() after its copy-in, unchanged.
+ */
+static int
+vqm_submit(uint8_t *payload, uint16_t length, uint64_t cookie, bool kern)
+{
 	lck_mtx_lock(&vqm.lock);
-	if (!vqm.open) {
+	if (!vqm.open || vqm.kern != kern) {
 		lck_mtx_unlock(&vqm.lock);
-		kfree_data(payload, hdr.vm_length == 0 ? 1 : hdr.vm_length);
+		kfree_data(payload, length == 0 ? 1 : length);
 		return ENXIO;
 	}
 	vqm.writes++;
 
 	struct vqm_frame f;
-	if (vqm_parse(payload, hdr.vm_length, &f) != 0) {
+	if (vqm_parse(payload, length, &f) != 0) {
 		vqm.proto.counters.unparsed++;
 		vqm_status(VAYU_QMUX_F_UNPARSED, EINVAL, 0xff, 0xff, cookie);
 		lck_mtx_unlock(&vqm.lock);
-		kfree_data(payload, hdr.vm_length == 0 ? 1 : hdr.vm_length);
+		kfree_data(payload, length == 0 ? 1 : length);
 		return 0;
 	}
 	vqm.proto.counters.frames_ap++;
@@ -1371,13 +1406,13 @@ vqm_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			selwakeup(&vqm.rsel);
 		}
 		lck_mtx_unlock(&vqm.lock);
-		kfree_data(payload, hdr.vm_length == 0 ? 1 : hdr.vm_length);
+		kfree_data(payload, length == 0 ? 1 : length);
 		return 0;
 	}
 	if (handled < 0) {
 		vqm_status(VAYU_QMUX_F_CONTROL, (uint32_t)-handled, f.service, f.client, cookie);
 		lck_mtx_unlock(&vqm.lock);
-		kfree_data(payload, hdr.vm_length == 0 ? 1 : hdr.vm_length);
+		kfree_data(payload, length == 0 ? 1 : length);
 		return 0;
 	}
 
@@ -1401,14 +1436,14 @@ vqm_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			vqm_record_free(rec);
 		}
 		lck_mtx_unlock(&vqm.lock);
-		kfree_data(payload, hdr.vm_length == 0 ? 1 : hdr.vm_length);
+		kfree_data(payload, length == 0 ? 1 : length);
 		return 0;
 	}
 
 	if (vqm_local(&vqm.proto, f.service)) {
 		vqm_local_answer_locked(&f, cookie);
 		lck_mtx_unlock(&vqm.lock);
-		kfree_data(payload, hdr.vm_length == 0 ? 1 : hdr.vm_length);
+		kfree_data(payload, length == 0 ? 1 : length);
 		return 0;
 	}
 
@@ -1421,18 +1456,18 @@ vqm_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 
 	struct vqm_record *rec = vqm_record_new(VAYU_QMUX_KIND_FRAME, VAYU_QMUX_AP_TO_MODEM,
 	    f.service, f.client, f.qmi_type, f.transaction, f.message,
-	    vqm_redacted(f.service) ? VAYU_QMUX_F_REDACTED : 0, 0, cookie, hdr.vm_length);
+	    vqm_redacted(f.service) ? VAYU_QMUX_F_REDACTED : 0, 0, cookie, length);
 	if (rec == NULL) {
 		lck_mtx_unlock(&vqm.lock);
-		kfree_data(payload, hdr.vm_length == 0 ? 1 : hdr.vm_length);
+		kfree_data(payload, length == 0 ? 1 : length);
 		return ENOMEM;
 	}
-	memcpy(rec->data + sizeof(struct vayu_qmux_hdr), payload, hdr.vm_length);
+	memcpy(rec->data + sizeof(struct vayu_qmux_hdr), payload, length);
 	lck_mtx_unlock(&vqm.lock);
-	kfree_data(payload, hdr.vm_length == 0 ? 1 : hdr.vm_length);
+	kfree_data(payload, length == 0 ? 1 : length);
 
 	lck_mtx_lock(&vqm.lock);
-	if (!vqm.open) {
+	if (!vqm.open || vqm.kern != kern) {
 		lck_mtx_unlock(&vqm.lock);
 		vqm_record_free(rec);
 		return ENXIO;
@@ -1650,4 +1685,93 @@ vayu_qmux_stop(void)
 			    vqm.cport_fallbacks, vqm.cport_strays, vqm.local_answers, vqm.local_indications);
 		}
 	}
+}
+
+/* ---- the in-kernel user: the IOKit qmux1/qmux2 channels of vayu_abb=2 -------------------------- */
+
+/*
+ * iokit/Kernel/VayuBaseband.cpp with vayu_abb=2 carries the QMux frames of the stock CommCenter's
+ * AppleBasebandPCIInterface channels "qmux1"/"qmux2" here, instead of a userland shim writing
+ * /dev/vayu-qmux. It is the bridge's one user, exactly as an opener of the node is (the node then
+ * answers EBUSY); its frames go through the same vqm_submit(), and it reads the same records, with
+ * the header. A record's vm_cookie is the cookie of the frame it answers when the kernel built it
+ * (control service, refusals, local services, status); a modem response or indication carries 0
+ * and its (service, client) says whose it is.
+ */
+int
+vayu_qmux_kern_open(void)
+{
+	return vqm_started ? vqm_open_user(true) : ENXIO;
+}
+
+void
+vayu_qmux_kern_close(void)
+{
+	if (vqm_started) {
+		vqm_close_user(true);
+	}
+}
+
+/* One whole QMux frame (header included), AP -> modem. 0 or an errno (ENXIO: not the user now). */
+int
+vayu_qmux_kern_write(const void *frame, size_t length, uint64_t cookie)
+{
+	uint8_t *payload;
+
+	if (!vqm_started || frame == NULL || length == 0 || length > VAYU_QMUX_MAX_PAYLOAD) {
+		return EINVAL;
+	}
+	payload = kalloc_data(length, Z_WAITOK);
+	if (payload == NULL) {
+		return ENOMEM;
+	}
+	memcpy(payload, frame, length);
+	return vqm_submit(payload, (uint16_t)length, cookie, true);
+}
+
+/*
+ * The next record for the user: its header in *hdr, its payload (a QMux frame, or nothing for a
+ * status record) in buf. Waits up to wait_ms. 0, ETIMEDOUT, ENXIO (not the user), EMSGSIZE (the
+ * record is larger than room: it is dropped, so a stuck record cannot stop the channel).
+ */
+int
+vayu_qmux_kern_read(struct vayu_qmux_hdr *hdr, void *buf, size_t room, size_t *length, uint32_t wait_ms)
+{
+	struct vqm_record *rec;
+	uint64_t deadline = vqm_now_ms() + wait_ms;
+	struct timespec step = { .tv_sec = 0, .tv_nsec = 100 * NSEC_PER_MSEC };
+	size_t payload;
+
+	if (!vqm_started) {
+		return ENXIO;
+	}
+	lck_mtx_lock(&vqm.lock);
+	for (;;) {
+		if (!vqm.open || !vqm.kern) {
+			lck_mtx_unlock(&vqm.lock);
+			return ENXIO;
+		}
+		if (vqm.rx.head != NULL) {
+			break;
+		}
+		if (vqm_now_ms() >= deadline) {
+			lck_mtx_unlock(&vqm.lock);
+			return ETIMEDOUT;
+		}
+		(void)msleep(&vqm.rx, &vqm.lock, PRIBIO, "vayu-qmux-kern", &step);
+	}
+	rec = vqm_queue_get(&vqm.rx);
+	vqm.reads_taken++;
+	lck_mtx_unlock(&vqm.lock);
+	memcpy(hdr, rec->data, sizeof(*hdr));
+	payload = rec->len - sizeof(*hdr);
+	if (payload > room) {
+		vqm_record_free(rec);
+		*length = 0;
+		return EMSGSIZE;
+	}
+	memcpy(buf, rec->data + sizeof(*hdr), payload);
+	*length = payload;
+	vqm_record_free(rec);
+	return 0;
 }

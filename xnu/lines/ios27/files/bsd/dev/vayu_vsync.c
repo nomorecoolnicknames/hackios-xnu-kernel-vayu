@@ -6,8 +6,7 @@
  * this tree; see APPLE_LICENSE at the top of the tree.
  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
  *
- * Origin: the iOS 16.5 line (tree 6a36d992) bsd/dev/vayu_vsync.c (the 8796 line, same authors), reading only, as there. Ported to
- * xnu-12377 by K5: started by a VAYU_HOOK (vayu27=1 and vayu_vsync=N), only on the phone (/arm-io "vayu": QEMU has no
+ * xnu-12377 by A-K5: started by a VAYU_HOOK (vayu27=1 and vayu_vsync=N), only on the phone (/arm-io "vayu": QEMU has no
  * SM8150 MMIO); the lines go to the loader's log through the console (sweet_log_append), so B's tee_printf is gone;
  * hakios_vsync_next/hakios_vsync_frame are defined once, in iokit/Kernel/arm/SweetFramebuffer.cpp (which does not
  * follow them yet: its 120 Hz is a later step, fb_120).

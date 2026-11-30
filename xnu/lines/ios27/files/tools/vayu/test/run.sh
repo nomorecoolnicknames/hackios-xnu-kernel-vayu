@@ -1,5 +1,5 @@
 #!/bin/bash
-# Host tests of the VAYU machine layer (K24): run from anywhere with a C compiler (the build VM has one).
+# Host tests of the VAYU machine layer (A-K24): run from anywhere with a C compiler (the build VM has one).
 #   gic_host_test   osfmk/arm64/gic_v3_irq.c on a fake distributor (gic_host_test.c says what)
 #   psci_host_test  osfmk/arm64/psci_smp.c's CPU state machine and the fail-closed way back (if present)
 set -u

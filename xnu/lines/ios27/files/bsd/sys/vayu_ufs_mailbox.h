@@ -9,10 +9,14 @@
 /*
  * The UFS block service's page (ufs=2): the loader publishes it at ufs_shared_pa= and serves the kernel's requests
  * from its own core with Qualcomm's UFSDxe (xnuloader/loader.c, "UFS block service", struct loader_block). The layout
- * is the loader's, field for field; tools/vayu/tests/k6/ufs-abi-test.sh compiles this header and the loader's
+ * is the loader's, field for field; tools/vayu/tests/a-k6/ufs-abi-test.sh compiles this header and the loader's
  * definition side by side and compares every sizeof and offsetof.
  *
- * Origin: the iOS 16.5 line (tree 6a36d992) bsd/dev/hakios.ufs.c (its copy of the struct), against xnuloader12377 d86847d3
+ * vayu_ufs_buf_guard=1: answer.taken, the number of the last request this kernel has copied out of the loader's data
+ * buffer (a padding field until then), so that the loader can tell its own use of that buffer apart -- it writes the
+ * log back through it, from its core, while this kernel runs and copies out of it. Without the boot-arg the field is
+ * left alone and nothing changes: a loader's guard reads 0 there and says so.
+ *
  * xnuloader/loader.c:1878-1988. Pure C: the kernel (bsd/dev/vayu_ufs.c) and a host test include it.
  */
 #ifndef _SYS_VAYU_UFS_MAILBOX_H_
@@ -64,7 +68,7 @@ struct loader_block {
 	/* written by the loader: answered becomes request when the data is in the buffer */
 	struct {
 		volatile uint32_t answered;
-		uint32_t reserved;
+		uint32_t taken;                /* vayu_ufs_buf_guard=1: the kernel has copied the answer out (padding before 2.8) */
 		int64_t status;                /* the EFI status of the read, 0 when it went well */
 		uint64_t served, failed, bytes, ticks;
 	} answer __attribute__((aligned(128)));

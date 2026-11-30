@@ -128,7 +128,8 @@ bool vqm_local(const struct vqm_state *s, uint8_t service);
 
 /*
  * BSP 0xE2 (vayu_qmux_bsp=1). CommCenter's QMIAudioCommandDriver opens a client of it and sends
- * bsp::SetAntennaPreference 0x000b and bsp::SetAudioLoggingEnabled 0xb009 (20F66); this modem has no such service. Those two get success, anything else NOT_SUPPORTED,
+ * bsp::SetAntennaPreference 0x000b and bsp::SetAudioLoggingEnabled 0xb009 (20F66, notes/a7-voice/
+ * TO-a5.md); this modem has no such service. Those two get success, anything else NOT_SUPPORTED,
  * a frame that is not a request MALFORMED. The whole QMux response is written to `out`; its
  * length is returned (0: `cap` too small).
  */

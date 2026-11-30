@@ -14,7 +14,7 @@
  *   onrefused    CPU_ON refused: the CPU never ran                         -> back
  *   alreadyon    CPU_ON said ALREADY_ON: running something, not ours        -> NOT back
  *   single       no CPU ever asked                                         -> back at once
- * K2b, the arrival watch (vayu_smp_arrival, the checkpoints start.s leaves in the CPU's slot):
+ * A-K2b, the arrival watch (vayu_smp_arrival, the checkpoints start.s leaves in the CPU's slot):
  *   abandoned    CPU_ON 0, not one checkpoint in vayu_smp_arrive_ms         -> given up (NEVER), back (fail-safe)
  *   lategate     ... and it comes after: it reads its gate closed           -> switches itself off, touches nothing
  *   stuckearly   checkpoint 4 (reset_vector) and no further                 -> WAIT; NOT back (it did start)
@@ -312,7 +312,7 @@ go_noaffinity(void)
 	boot_returns();
 }
 
-/* ---- K2b: the arrival watch ---- */
+/* ---- A-K2b: the arrival watch ---- */
 
 static int arrival_seen;
 

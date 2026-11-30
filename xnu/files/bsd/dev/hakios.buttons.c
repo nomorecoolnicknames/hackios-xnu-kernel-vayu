@@ -42,9 +42,6 @@
  * Register layouts: Linux drivers/spmi/spmi-pmic-arb.c (arbiter version 5),
  * drivers/input/misc/pm8941-pwrkey.c (the "pmk8350" kind), drivers/pinctrl/qcom/pinctrl-spmi-gpio.c,
  * and the phone's own device tree (qcom,spmi@c440000, pon_hlos@1300, gpio_keys).
- *
- * hakios_spmi_update() (a register written through this system's channel, for vayu_charge=1): from this repository's
- * branch snatch, commit e777381; rewritten so that the read, the write and the read back hold the arbiter's lock.
  */
 #include <machine/machine_routines.h>
 #include <kern/clock.h>

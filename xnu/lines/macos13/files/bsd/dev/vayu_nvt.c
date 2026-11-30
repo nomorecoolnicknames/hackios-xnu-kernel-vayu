@@ -669,7 +669,18 @@ nvt_fw_download(uint32_t event_buf)
 	uint64_t fwsize = 0;
 	const uint8_t *fw;
 	uint64_t t0 = mach_absolute_time(), ns;
+	/*
+	 * nvt_wait_rek=N (default 0): after the reset state reaches 0xA0 (RESET_STATE_INIT), keep polling up to N ms for
+	 * 0xA1 or above (RESET_STATE_REK: the firmware's calibration done), as the vendor's resume path waits for REK
+	 * (nt36xxx.c:2793-2810). Phone runs aq25..aq29 (22.11) read 0xa0 at poll 0 and then never a new report; the one
+	 * run with touches (aq26) read 0xa1.
+	 */
+	uint32_t wait_rek = 0;
 
+	PE_parse_boot_argn("nvt_wait_rek", &wait_rek, sizeof(wait_rek));
+	if (wait_rek > 5000) {
+		wait_rek = 5000;
+	}
 	PE_parse_boot_argn("nvt_fw", &which, sizeof(which));
 	snprintf(name, sizeof(name), "j20s_novatek_ts_fw%02u.bin", which == 1 ? 1 : 2);
 	fw = hakios_image_file("fw", name, &fwsize, NULL);
@@ -726,6 +737,17 @@ nvt_fw_download(uint32_t event_buf)
 				absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
 				printf("nvt: firmware downloaded and running (attempt %d, reset state %#x after %d polls, %llu ms)\n",
 				    attempt, b[0], poll, (unsigned long long)(ns / 1000000));
+				if (wait_rek != 0 && b[0] < 0xa1) {
+					uint32_t waited = 0;
+
+					while (waited < wait_rek && b[0] < 0xa1) {
+						sleep_ms(10);
+						waited += 10;
+						nvt_read(NVT_EVENT_MAP_RESET_COMPLETE, b, 5);
+					}
+					printf("nvt: nvt_wait_rek=%u: reset state %#x after %u ms more (%s)\n", wait_rek, b[0], waited,
+					    b[0] >= 0xa1 && b[0] <= 0xaf ? "REK: calibrated" : "still not REK");
+				}
 				return true;
 			}
 			sleep_ms(10);

@@ -29,7 +29,7 @@
  *    in Aff1. QEMU virt numbers cores in Aff0: run QEMU with one CPU until SweetCPU takes either.
  *
  * Page size: 16K (__ARM_16K_PG__), Apple's own on arm64 iOS, so iOS 27's dyld shared cache, its 16K slide info and
- * CodeDirectory page size need no 16K-on-4K handling (decision K0, plans/ios27-macos: rep-A-R1.md "4K/16K").
+ * CodeDirectory page size need no 16K-on-4K handling (decision A-K0, plans/ios27-macos: rep-A-R1.md "4K/16K").
  */
 
 #ifndef _PEXPERT_ARM64_VAYU_H

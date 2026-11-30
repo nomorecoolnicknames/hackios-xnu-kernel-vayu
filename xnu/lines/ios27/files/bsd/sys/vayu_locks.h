@@ -6,19 +6,24 @@
  * this tree; see APPLE_LICENSE at the top of the tree.
  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
  *
- * Origin: what the 8796 line's drivers shared, each defined in one driver there (the iOS 16.5 line (tree 6a36d992)):
  * hakios_spmi_lock/unlock in bsd/dev/hakios.buttons.c:129-147, hakios_smmu_lock in bsd/dev/hakios.wifi.c:196-198,
  * vayu_rsc_tcs_lock/unlock in bsd/dev/vayu_pas.c:990-1068 (+ bsd/sys/vayu_pas.h:106-114), hakios_tl in
- * bsd/dev/hakios.input.c:40-59. Same authors; rewritten for xnu-12377 in one file with one owner (K3).
+ * bsd/dev/hakios.input.c:40-59. Same authors; rewritten for xnu-12377 in one file with one owner .
  */
 /*
  * VAYU: the locks and the trace line that several vayu drivers share (bsd/dev/vayu_locks.c). On the 8796 line each
  * lived in the first driver that needed it and the others declared it extern; here they have one owner, so a driver
- * port (K5 WLED, K6, K7 buttons/haptics/QUP, K8 GPU, the radio and audio later) brings no copy of its own:
+ * port (A-K5 WLED, A-K6, A-K7 buttons/haptics/QUP, A-K8 GPU, the radio and audio later) brings no copy of its own:
  *
  *   hakios_spmi_lock/unlock     the SPMI arbiter of the PMICs: one transfer at a time (two at once and it drops one).
  *                               A spin lock (preemption off): hold it only for one transfer, never sleep inside.
  *                               The prototype is the one sys/hakios.input.h (Scion's, S9 drivers) declares too.
+ *   vayu_spmi_fast()            0 (the boot argument absent or 0): one poll of the arbiter's status word of up to
+ *                               VAYU_SPMI_WAIT_US keeps the lock, and with it preemption, off. 1: the same wait cut in
+ *                               slices of VAYU_SPMI_FAST_POLL_US, the lock given back between them and the pause spent
+ *                               outside it, where the other processors run (s08: a 2 ms hold, three tries deep, is
+ *                               what the preemption watchdog in PANIC mode is for). Read by vayu_spmi.c and
+ *                               vayu_wled.c, which do the polling.
  *   hakios_smmu_lock/unlock     the apps SMMU's stream match registers and context banks: finding a free one and taking
  *                               it. A mutex. 8796 callers wrote lck_mtx_lock(&hakios_smmu_lock) on a global object;
  *                               here it is a call (the object is private).
@@ -48,6 +53,15 @@ __BEGIN_DECLS
 
 void hakios_spmi_lock(void);
 void hakios_spmi_unlock(void);
+
+/*
+ * The waits of the SPMI arbiter, one transfer at a time under hakios_spmi_lock() (bsd/dev/vayu_spmi.c, bsd/dev/vayu_wled.c).
+ * VAYU_SPMI_WAIT_US is the whole wait of one transfer, as the 8796 line and A-K5 had it; VAYU_SPMI_FAST_POLL_US is the
+ * longest one poll of the status word may hold the lock with vayu_spmi_fast=1 (default 0).
+ */
+#define VAYU_SPMI_WAIT_US       2000
+#define VAYU_SPMI_FAST_POLL_US  200
+int vayu_spmi_fast(void);               /* vayu_spmi_fast=1, read once: 0 as it always was, 1 with the lock in slices */
 
 void hakios_smmu_lock(void);
 bool hakios_smmu_try_lock(void);

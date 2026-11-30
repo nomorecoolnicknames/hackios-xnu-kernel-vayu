@@ -89,7 +89,7 @@
 + * volumes that see it are APFS. This port's macOS Data volume is HFS+, and launchd's boot task dirs_cleaner empties
 + * /tmp and /var/run by swapping each with a fresh directory (renamex_np RENAME_SWAP) and removing the old one; without
 + * the swap nothing was emptied, the *.didRunThisBoot markers of the last boot stayed, and on the next boot logind took
-+ * it for a run that had already started a loginwindow: none came (QEMU AQUA r10, r14).
++ * it for a run that had already started a loginwindow: none came (QEMU B-AQUA r10, r14).
 + *
 + * The swap is three catalog renames in the rename's one journal transaction -- the source to a name of its own in its
 + * directory, the target to the source's place, the source to the target's -- so a crash leaves either nothing done

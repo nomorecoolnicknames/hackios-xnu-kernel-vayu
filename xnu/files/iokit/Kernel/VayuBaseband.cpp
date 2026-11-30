@@ -47,6 +47,8 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
+#include <IOKit/IOLocks.h>
 #include <libkern/OSAtomic.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
@@ -57,6 +59,8 @@
 #include <sys/lock.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
+#include <sys/errno.h>
+#include "../../bsd/sys/vayu_qmux.h"     /* not an exported header: vayu_abb=2 shares its record and calls */
 
 /* 0: off; 1: services present, methods refuse; 2: services present, methods answer zeros;
  * 3: plausible answers (see the table in externalMethod). */
@@ -387,9 +391,15 @@ protected:
 	uint32_t fKind;                 /* 0: AppleBaseband, 1: AppleIPAppender, 2: PCI control */
 	UInt32   fType;
 	task_t   fTask;
+	uint32_t fChannelPlus1;         /* vayu_abb: 1 + the channel of an AppleBasebandPCIInterface; 0 none */
 
 public:
 	void setKind(uint32_t kind) { fKind = kind; }
+	void setChannel(uint32_t channelPlus1) { fChannelPlus1 = channelPlus1; }
+	/* vayu_abb: IOUserClient::sendAsyncResult64 is protected; the channel code completes with it. */
+	static IOReturn abbSend(OSAsyncReference64 reference, IOReturn result, io_user_reference_t * values,
+	    UInt32 count) { return sendAsyncResult64(reference, result, values, count); }
+	IOReturn abbMethod(uint32_t selector, IOExternalMethodArguments * args);
 
 	virtual bool initWithTask(task_t owningTask, void * securityID, UInt32 type,
 	    OSDictionary * properties) APPLE_KEXT_OVERRIDE;
@@ -409,6 +419,625 @@ public:
 };
 
 OSDefineMetaClassAndStructors(VayuBBUserClient, IOUserClient);
+
+static void vayu_bb_zero_descriptor(IOMemoryDescriptor * descriptor, IOByteCount bytes);
+
+/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+
+/*
+ * vayu_abb=1|2 (c-cell, default 0; needs vayu_bb=3..5): the channel ABI of AppleBasebandPCIInterface
+ * that libIOABP/libPCITransport speak, so the stock CommCenter's ABM can use QMI without a shim.
+ *
+ * What the stub had: one AppleBasebandPCIInterface with no ABPInterfaceProtocol, whose writeAsync said
+ * "accepted" and threw the bytes away and whose readAsync returned 0 bytes at once -- no QMI ever
+ * crossed it. ABM finds a channel with IOServiceMatching("AppleBasebandPCIInterface") plus
+ * ABPInterfaceProtocol = <name>, opens it (type 0), calls selector 0 (open), then 2 (write) and 3
+ * (read) with an async reference; a read completes when the channel has a frame for it, not before.
+ * The channel names, selectors and their shapes are the ones UniXNU QcomBaseband / ios-sweet
+ * xnu/patches/0184 (BSD-2-Clause, from Trogdor-ipadOS) read out of libIOABP/libPCITransport
+ * (coachz_bb_channels.h); this is our own implementation of that interface, not their code.
+ *
+ *   vayu_abb=1  one AppleBasebandPCIInterface per channel ("pbl", "sahara", "diag", "qmux1", "qmux2",
+ *               ...), matched on ABPInterfaceProtocol; open/close, write (counted, dropped), read
+ *               (pending until close or abort: no channel has data), the other selectors answered the
+ *               way a quiet channel would. Nothing reaches the modem. The log shows which channels ABM
+ *               opens and with which shapes.
+ *   vayu_abb=2  the same, and qmux1/qmux2 are the user of the QMux bridge (bsd/dev/vayu_qmux.c,
+ *               needs vayu_qmux=1; /dev/vayu-qmux is then EBUSY): a write is one QMux frame
+ *               (I/F type 1, length, flags, service, client, QMI) handed to vayu_qmux_kern_write(); what
+ *               comes back (the local control service, refusals, 0xE1/0xE2 with their own boot-args,
+ *               modem responses and indications) is queued on the channel whose client it is and
+ *               completes a pending read. Frames written before the bridge is up (the modem starts
+ *               after CommCenter) are kept, 32 at most, and sent once it is.
+ * pbl/sahara get no SAHARA device end here: with vayu_bb=5 the baseband is presented as booted, and a
+ * boot loader dialogue on them would show in the log as writes on those channels.
+ */
+#define VAYU_ABB_FRAME_MAX      VAYU_QMUX_MAX_PAYLOAD
+#define VAYU_ABB_QUEUE          32      /* frames waiting for a read, per channel */
+#define VAYU_ABB_READS          8       /* reads waiting for a frame, per channel */
+#define VAYU_ABB_BACKLOG        32      /* qmux frames written before the bridge was up */
+#define VAYU_ABB_CLIENTS        64      /* (service, client) -> channel */
+#define VAYU_ABB_COOKIE         0xab00000000000000ull
+
+static const char * const gVayuABBNames[] = {
+	"pbl", "sahara", "diag", "refs", "qmux1", "qmux2", "rom", "boot", "ari", "trace", "at", "dpl",
+	"mediactl", "vcom", "gnss", "qdss", "virtual_timesync", "boot_logger",
+};
+#define VAYU_ABB_CHANNELS       (sizeof(gVayuABBNames) / sizeof(gVayuABBNames[0]))
+#define VAYU_ABB_QMUX1          4
+#define VAYU_ABB_QMUX2          5
+
+struct vayu_abb_frame {
+	uint32_t len;
+	uint8_t * data;
+};
+
+struct vayu_abb_read {
+	OSAsyncReference64 reference;
+	IOMemoryDescriptor * memory;    /* retained and prepared; the caller's buffer */
+	uint32_t len;
+	void * owner;
+};
+
+struct vayu_abb_channel {
+	struct vayu_abb_frame frames[VAYU_ABB_QUEUE];
+	uint32_t head, count;
+	struct vayu_abb_read reads[VAYU_ABB_READS];
+	uint32_t waiting;
+	void * owner;
+	uint32_t opens, writes, written_bytes, delivered, dropped, seen_selectors;
+};
+
+static uint32_t gVayuABB;
+static IOLock * gVayuABBLock;
+static thread_call_t gVayuABBCall;
+static struct vayu_abb_channel gVayuABBChan[VAYU_ABB_CHANNELS];
+/* vayu_abb=2: the bridge side. */
+static bool gVayuABBAttached;           /* vayu_qmux_kern_open() succeeded */
+struct vayu_abb_kept {
+	uint32_t channel, len;
+	uint8_t * data;
+};
+static struct vayu_abb_kept gVayuABBBacklog[VAYU_ABB_BACKLOG];
+static uint32_t gVayuABBBacklogCount, gVayuABBBacklogDropped;
+static struct { uint8_t used, service, client, channel; } gVayuABBOwner[VAYU_ABB_CLIENTS];
+static uint32_t gVayuABBRecords, gVayuABBUnrouted, gVayuABBStatus;
+
+static bool
+vayu_abb_is_qmux(uint32_t channel)
+{
+	return channel == VAYU_ABB_QMUX1 || channel == VAYU_ABB_QMUX2;
+}
+
+/* (service, client) is the channel's from now on. Lock held. */
+static void
+vayu_abb_own_locked(uint8_t service, uint8_t client, uint32_t channel)
+{
+	uint32_t free_slot = VAYU_ABB_CLIENTS;
+
+	for (uint32_t i = 0; i < VAYU_ABB_CLIENTS; i++) {
+		if (gVayuABBOwner[i].used && gVayuABBOwner[i].service == service && gVayuABBOwner[i].client == client) {
+			gVayuABBOwner[i].channel = (uint8_t) channel;
+			return;
+		}
+		if (!gVayuABBOwner[i].used && free_slot == VAYU_ABB_CLIENTS) {
+			free_slot = i;
+		}
+	}
+	if (free_slot < VAYU_ABB_CLIENTS) {
+		gVayuABBOwner[free_slot].used = 1;
+		gVayuABBOwner[free_slot].service = service;
+		gVayuABBOwner[free_slot].client = client;
+		gVayuABBOwner[free_slot].channel = (uint8_t) channel;
+	}
+}
+
+/* The qmux channel a record from the bridge belongs to: the cookie of the frame it answers, else its
+ * client's channel, else qmux1. Lock held. */
+static uint32_t
+vayu_abb_route_locked(const struct vayu_qmux_hdr * hdr)
+{
+	if ((hdr->vm_cookie & 0xff00000000000000ull) == VAYU_ABB_COOKIE &&
+	    vayu_abb_is_qmux((uint32_t) (hdr->vm_cookie & 0xff))) {
+		return (uint32_t) (hdr->vm_cookie & 0xff);
+	}
+	for (uint32_t i = 0; i < VAYU_ABB_CLIENTS; i++) {
+		if (gVayuABBOwner[i].used && gVayuABBOwner[i].service == hdr->vm_service &&
+		    gVayuABBOwner[i].client == hdr->vm_client) {
+			return gVayuABBOwner[i].channel;
+		}
+	}
+	gVayuABBUnrouted++;
+	return VAYU_ABB_QMUX1;
+}
+
+/* A frame for the channel's reader. Lock held; the completion runs on the thread call. */
+static void
+vayu_abb_push_locked(uint32_t channel, const uint8_t * data, uint32_t len)
+{
+	struct vayu_abb_channel * ch = &gVayuABBChan[channel];
+	uint8_t * copy;
+
+	if (len == 0 || len > VAYU_ABB_FRAME_MAX || ch->count == VAYU_ABB_QUEUE ||
+	    (copy = (uint8_t *) IOMallocData(len)) == NULL) {
+		ch->dropped++;
+		return;
+	}
+	memcpy(copy, data, len);
+	ch->frames[(ch->head + ch->count++) % VAYU_ABB_QUEUE] = { len, copy };
+	ch->delivered++;
+	if (ch->waiting != 0 && gVayuABBCall != NULL) {
+		thread_call_enter(gVayuABBCall);
+	}
+}
+
+/* End one read: the frame (or nothing) into the caller's buffer, then the async result. No lock. */
+static void
+vayu_abb_finish(struct vayu_abb_read * read, IOReturn result, const uint8_t * data, uint32_t len)
+{
+	io_user_reference_t value[1] = { 0 };
+
+	if (data != NULL && read->memory != NULL) {
+		uint32_t n = len < read->len ? len : read->len;
+
+		value[0] = read->memory->writeBytes(0, data, n);
+		if (len > read->len) {
+			result = kIOReturnOverrun;
+		}
+	}
+	if (read->memory != NULL) {
+		read->memory->complete();
+		read->memory->release();
+		read->memory = NULL;
+	}
+	VayuBBUserClient::abbSend(read->reference, result, value, 1);
+}
+
+/* The thread call: every channel that has both a frame and a waiting read. */
+static void
+vayu_abb_complete(thread_call_param_t, thread_call_param_t)
+{
+	for (;;) {
+		struct vayu_abb_read read;
+		struct vayu_abb_frame frame = { 0, NULL };
+		bool found = false;
+
+		IOLockLock(gVayuABBLock);
+		for (uint32_t c = 0; c < VAYU_ABB_CHANNELS && !found; c++) {
+			struct vayu_abb_channel * ch = &gVayuABBChan[c];
+
+			if (ch->waiting == 0 || ch->count == 0) {
+				continue;
+			}
+			read = ch->reads[0];
+			ch->waiting--;
+			memmove(&ch->reads[0], &ch->reads[1], ch->waiting * sizeof(ch->reads[0]));
+			frame = ch->frames[ch->head];
+			ch->head = (ch->head + 1) % VAYU_ABB_QUEUE;
+			ch->count--;
+			found = true;
+		}
+		IOLockUnlock(gVayuABBLock);
+		if (!found) {
+			return;
+		}
+		vayu_abb_finish(&read, kIOReturnSuccess, frame.data, frame.len);
+		IOFreeData(frame.data, frame.len);
+	}
+}
+
+/* Every read of `owner` (all of them when NULL) on the channel ends with `result`. */
+static void
+vayu_abb_abort(uint32_t channel, void * owner, IOReturn result)
+{
+	struct vayu_abb_read ended[VAYU_ABB_READS];
+	uint32_t n = 0;
+	struct vayu_abb_channel * ch = &gVayuABBChan[channel];
+
+	IOLockLock(gVayuABBLock);
+	for (uint32_t i = 0; i < ch->waiting;) {
+		if (owner == NULL || ch->reads[i].owner == owner) {
+			ended[n++] = ch->reads[i];
+			ch->waiting--;
+			memmove(&ch->reads[i], &ch->reads[i + 1], (ch->waiting - i) * sizeof(ch->reads[0]));
+		} else {
+			i++;
+		}
+	}
+	IOLockUnlock(gVayuABBLock);
+	for (uint32_t i = 0; i < n; i++) {
+		vayu_abb_finish(&ended[i], result, NULL, 0);
+	}
+}
+
+/* One frame written on a channel (copied in already). */
+static void
+vayu_abb_written(uint32_t channel, const uint8_t * data, uint32_t len)
+{
+	struct vayu_abb_channel * ch = &gVayuABBChan[channel];
+	bool send = false;
+	uint32_t first;
+
+	IOLockLock(gVayuABBLock);
+	first = ch->writes++;
+	ch->written_bytes += len;
+	if (vayu_abb_is_qmux(channel) && len >= 6 && data[0] == 0x01 && data[4] != 0x00) {
+		vayu_abb_own_locked(data[4], data[5], channel);     /* I/F 1, length, flags, service, client */
+	}
+	if (gVayuABB == 2 && vayu_abb_is_qmux(channel)) {
+		if (gVayuABBAttached) {
+			send = true;
+		} else if (gVayuABBBacklogCount < VAYU_ABB_BACKLOG) {
+			uint8_t * copy = (uint8_t *) IOMallocData(len);
+
+			if (copy != NULL) {
+				memcpy(copy, data, len);
+				gVayuABBBacklog[gVayuABBBacklogCount].channel = channel;
+				gVayuABBBacklog[gVayuABBBacklogCount].len = len;
+				gVayuABBBacklog[gVayuABBBacklogCount].data = copy;
+				gVayuABBBacklogCount++;
+			} else {
+				gVayuABBBacklogDropped++;
+			}
+		} else {
+			gVayuABBBacklogDropped++;
+		}
+	}
+	IOLockUnlock(gVayuABBLock);
+	if (first == 0) {
+		vayu_bb_say("VayuBaseband: abb: first write on %s, %u bytes%s\n", gVayuABBNames[channel], len,
+		    !vayu_abb_is_qmux(channel) ? " (nothing behind this channel)" : gVayuABB == 1 ?
+		    " (vayu_abb=1: not sent)" : send ? "" : " (kept until the QMux bridge is up)");
+	}
+	if (send) {
+		int error = vayu_qmux_kern_write(data, len, VAYU_ABB_COOKIE | channel);
+
+		if (error != 0) {
+			vayu_bb_say("VayuBaseband: abb: %s: the bridge refused a frame (%d)\n", gVayuABBNames[channel], error);
+		}
+	}
+}
+
+/* A GET_CLIENT_ID answer (control service, message 0x22, TLV 0x01 = service, client) gives the
+ * client to the channel that asked. Lock held. */
+static void
+vayu_abb_note_ctl_locked(const uint8_t * frame, size_t len, uint32_t channel)
+{
+	/* I/F 1 | length 2 | flags | service 0 | client | CTL: flags, txn 1, message 2, length 2 | TLVs */
+	size_t at = 12;
+
+	if (len < 12 || frame[0] != 0x01 || frame[4] != 0x00 || (frame[8] | frame[9] << 8) != 0x0022) {
+		return;
+	}
+	while (at + 3 <= len) {
+		uint8_t type = frame[at];
+		uint16_t size = (uint16_t) (frame[at + 1] | frame[at + 2] << 8);
+
+		if (at + 3 + size > len) {
+			return;
+		}
+		if (type == 0x01 && size >= 2) {
+			vayu_abb_own_locked(frame[at + 3], frame[at + 4], channel);
+			return;
+		}
+		at += 3 + (size_t) size;
+	}
+}
+
+/* vayu_abb=2: attach to the bridge once a qmux channel is open, pump what comes back, give the bridge
+ * back when both qmux channels are closed. */
+static void
+vayu_abb_thread(void *, wait_result_t)
+{
+	static uint8_t frame[VAYU_ABB_FRAME_MAX];
+	uint64_t refused_said = 0;
+
+	for (;;) {
+		bool wanted;
+
+		IOLockLock(gVayuABBLock);
+		wanted = gVayuABBChan[VAYU_ABB_QMUX1].owner != NULL || gVayuABBChan[VAYU_ABB_QMUX2].owner != NULL;
+		IOLockUnlock(gVayuABBLock);
+		if (!gVayuABBAttached) {
+			int error;
+
+			if (!wanted) {
+				IOSleep(200);
+				continue;
+			}
+			error = vayu_qmux_kern_open();
+			if (error != 0) {
+				if (refused_said++ % 60 == 0) {
+					vayu_bb_say("VayuBaseband: abb: the QMux bridge is not ours yet (%d: %s); qmux frames "
+					    "are kept\n", error, error == ENXIO ? "vayu_qmux=1 not up yet" :
+					    error == EBUSY ? "/dev/vayu-qmux is open" : "error");
+				}
+				IOSleep(500);
+				continue;
+			}
+			/* The kept frames first, in order; "attached" only once none is left, so a write that
+			 * comes meanwhile is kept behind them instead of overtaking them. */
+			uint32_t sent = 0, dropped;
+			for (;;) {
+				uint32_t count;
+				struct vayu_abb_kept batch[VAYU_ABB_BACKLOG];
+
+				IOLockLock(gVayuABBLock);
+				count = gVayuABBBacklogCount;
+				dropped = gVayuABBBacklogDropped;
+				if (count == 0) {
+					gVayuABBAttached = true;
+					IOLockUnlock(gVayuABBLock);
+					break;
+				}
+				memcpy(batch, gVayuABBBacklog, count * sizeof(batch[0]));
+				gVayuABBBacklogCount = 0;
+				IOLockUnlock(gVayuABBLock);
+				for (uint32_t i = 0; i < count; i++) {
+					(void) vayu_qmux_kern_write(batch[i].data, batch[i].len, VAYU_ABB_COOKIE | batch[i].channel);
+					IOFreeData(batch[i].data, batch[i].len);
+				}
+				sent += count;
+			}
+			vayu_bb_say("VayuBaseband: abb: the QMux bridge is the qmux channels' now; %u kept frame(s) sent, "
+			    "%u lost\n", sent, dropped);
+			continue;
+		}
+		if (!wanted) {
+			vayu_qmux_kern_close();
+			IOLockLock(gVayuABBLock);
+			gVayuABBAttached = false;
+			memset(gVayuABBOwner, 0, sizeof(gVayuABBOwner));
+			IOLockUnlock(gVayuABBLock);
+			vayu_bb_say("VayuBaseband: abb: both qmux channels closed; the QMux bridge is given back "
+			    "(its clients are released)\n");
+			continue;
+		}
+		struct vayu_qmux_hdr hdr;
+		size_t len = 0;
+		int error = vayu_qmux_kern_read(&hdr, frame, sizeof(frame), &len, 200);
+
+		if (error == ETIMEDOUT || error == EMSGSIZE) {
+			continue;
+		}
+		if (error != 0) {
+			/* The bridge stopped under us (the modem went down): start over. */
+			IOLockLock(gVayuABBLock);
+			gVayuABBAttached = false;
+			memset(gVayuABBOwner, 0, sizeof(gVayuABBOwner));
+			IOLockUnlock(gVayuABBLock);
+			vayu_bb_say("VayuBaseband: abb: the QMux bridge went away (%d)\n", error);
+			continue;
+		}
+		IOLockLock(gVayuABBLock);
+		gVayuABBRecords++;
+		if (hdr.vm_kind != VAYU_QMUX_KIND_FRAME || len == 0) {
+			gVayuABBStatus++;       /* a status record has no wire form on a channel */
+		} else {
+			uint32_t channel = vayu_abb_route_locked(&hdr);
+
+			vayu_abb_note_ctl_locked(frame, len, channel);
+			vayu_abb_push_locked(channel, frame, (uint32_t) len);
+		}
+		IOLockUnlock(gVayuABBLock);
+	}
+}
+
+/* The user memory of a write: async (address, length scalars), an out-of-line or an inline structure. */
+static uint8_t *
+vayu_abb_copy_in(task_t task, IOExternalMethodArguments * args, uint32_t * len)
+{
+	uint8_t * copy = NULL;
+	IOMemoryDescriptor * memory = NULL;
+	bool ok = false;
+
+	*len = 0;
+	if (args->structureInputDescriptor != NULL) {
+		memory = args->structureInputDescriptor;
+		memory->retain();
+	} else if (args->structureInput != NULL && args->structureInputSize != 0) {
+		*len = args->structureInputSize;
+		if (*len > VAYU_ABB_FRAME_MAX || (copy = (uint8_t *) IOMallocData(*len)) == NULL) {
+			return NULL;
+		}
+		memcpy(copy, args->structureInput, *len);
+		return copy;
+	} else if (args->scalarInputCount >= 2 && args->scalarInput[1] != 0 &&
+	    args->scalarInput[1] <= VAYU_ABB_FRAME_MAX) {
+		memory = IOMemoryDescriptor::withAddressRange(args->scalarInput[0], args->scalarInput[1],
+		    kIODirectionOut, task);
+	}
+	if (memory == NULL) {
+		return NULL;
+	}
+	*len = (uint32_t) memory->getLength();
+	if (*len != 0 && *len <= VAYU_ABB_FRAME_MAX && (copy = (uint8_t *) IOMallocData(*len)) != NULL &&
+	    memory->prepare() == kIOReturnSuccess) {
+		ok = memory->readBytes(0, copy, *len) == *len;
+		memory->complete();
+	}
+	memory->release();
+	if (!ok && copy != NULL) {
+		IOFreeData(copy, *len);
+		copy = NULL;
+	}
+	return copy;
+}
+
+static bool
+vayu_abb_async(IOExternalMethodArguments * args)
+{
+	return args->asyncWakePort != MACH_PORT_NULL && args->asyncReference != NULL && args->asyncReferenceCount != 0;
+}
+
+static void
+vayu_abb_reference(IOExternalMethodArguments * args, OSAsyncReference64 reference)
+{
+	uint32_t n = args->asyncReferenceCount < kOSAsyncRef64Count ? args->asyncReferenceCount : kOSAsyncRef64Count;
+
+	bzero(reference, sizeof(OSAsyncReference64));
+	memcpy(reference, args->asyncReference, n * sizeof(io_user_reference_t));
+}
+
+static void
+vayu_abb_reply(IOExternalMethodArguments * args, IOReturn result, uint32_t count, uint64_t a, uint64_t b)
+{
+	OSAsyncReference64 reference;
+	io_user_reference_t values[2] = { a, b };
+
+	vayu_abb_reference(args, reference);
+	VayuBBUserClient::abbSend(reference, result, values, count);
+}
+
+static void vayu_abb_client_gone(uint32_t channel, void * owner);
+
+/* The AppleBasebandPCIInterface user client of one channel (vayu_abb). */
+IOReturn
+VayuBBUserClient::abbMethod(uint32_t selector, IOExternalMethodArguments * args)
+{
+	uint32_t channel = fChannelPlus1 - 1;
+	struct vayu_abb_channel * ch = &gVayuABBChan[channel];
+	const char * name = gVayuABBNames[channel];
+
+	if (selector < 32 && !(OSBitOrAtomic(1u << selector, &ch->seen_selectors) & (1u << selector))) {
+		vayu_bb_say("VayuBaseband: abb: %s: first selector %u (scalars in %u, struct in %u%s, struct out %u%s, "
+		    "async %s)\n", name, selector, (unsigned) args->scalarInputCount, (unsigned) args->structureInputSize,
+		    args->structureInputDescriptor != NULL ? " +ool" : "", (unsigned) args->structureOutputSize,
+		    args->structureOutputDescriptor != NULL ? " +ool" : "", vayu_abb_async(args) ? "yes" : "no");
+	}
+	switch (selector) {
+	case 0: {       /* open */
+		IOReturn result = kIOReturnSuccess;
+		uint32_t opens = 0;
+
+		IOLockLock(gVayuABBLock);
+		if (ch->owner != NULL && ch->owner != this) {
+			result = kIOReturnExclusiveAccess;
+		} else {
+			ch->owner = this;
+			opens = ++ch->opens;
+		}
+		IOLockUnlock(gVayuABBLock);
+		vayu_bb_say("VayuBaseband: abb: %s open%s (%u)\n", name, result == kIOReturnSuccess ? "" :
+		    ": REFUSED, another client has it", opens);
+		return result;
+	}
+	case 1:         /* close */
+		vayu_abb_client_gone(channel, this);
+		vayu_bb_say("VayuBaseband: abb: %s closed (%u write(s), %u frame(s) delivered, %u dropped)\n", name,
+		    ch->writes, ch->delivered, ch->dropped);
+		return kIOReturnSuccess;
+	case 2: {       /* write */
+		uint32_t len = 0;
+		uint8_t * copy = vayu_abb_copy_in(fTask, args, &len);
+
+		if (copy == NULL) {
+			return kIOReturnBadArgument;
+		}
+		vayu_abb_written(channel, copy, len);
+		IOFreeData(copy, len);
+		if (vayu_abb_async(args)) {
+			vayu_abb_reply(args, kIOReturnSuccess, 1, len, 0);
+		}
+		args->scalarOutputCount = 0;
+		return kIOReturnSuccess;
+	}
+	case 3: {       /* read */
+		struct vayu_abb_read r;
+		bool queued, ready;
+
+		if (!vayu_abb_async(args)) {
+			/* Not seen from libIOABP: its reads are async. Nothing to give now. */
+			args->structureOutputSize = 0;
+			return kIOReturnNotReady;
+		}
+		bzero(&r, sizeof(r));
+		vayu_abb_reference(args, r.reference);
+		r.owner = this;
+		if (args->structureOutputDescriptor != NULL) {
+			r.memory = args->structureOutputDescriptor;
+			r.memory->retain();
+		} else if (args->scalarInputCount >= 2 && args->scalarInput[1] != 0) {
+			r.memory = IOMemoryDescriptor::withAddressRange(args->scalarInput[0], args->scalarInput[1],
+			    kIODirectionIn, fTask);
+		}
+		if (r.memory == NULL || r.memory->prepare() != kIOReturnSuccess) {
+			OSSafeReleaseNULL(r.memory);
+			return kIOReturnBadArgument;
+		}
+		r.len = (uint32_t) r.memory->getLength();
+		IOLockLock(gVayuABBLock);
+		queued = ch->waiting < VAYU_ABB_READS;
+		if (queued) {
+			ch->reads[ch->waiting++] = r;
+		}
+		ready = queued && ch->count != 0;
+		IOLockUnlock(gVayuABBLock);
+		if (!queued) {
+			r.memory->complete();
+			r.memory->release();
+			return kIOReturnNoResources;
+		}
+		if (ready) {
+			thread_call_enter(gVayuABBCall);
+		}
+		args->scalarOutputCount = 0;
+		return kIOReturnSuccess;
+	}
+	case 4:         /* sendImage: the modem runs already; the image is dropped */
+		vayu_bb_say("VayuBaseband: abb: %s sendImage of %llu bytes dropped\n", name,
+		    (unsigned long long) (args->scalarInputCount > 1 ? args->scalarInput[1] : 0));
+		if (vayu_abb_async(args)) {
+			vayu_abb_reply(args, kIOReturnSuccess, 2, args->scalarInputCount > 1 ? args->scalarInput[1] : 0, 0);
+		}
+		return kIOReturnSuccess;
+	case 5:         /* readRegister: zeros (no boot ROM behind this) */
+		if (args->structureOutput != NULL && args->structureOutputSize != 0) {
+			bzero(args->structureOutput, args->structureOutputSize);
+		} else if (args->structureOutputDescriptor != NULL) {
+			vayu_bb_zero_descriptor(args->structureOutputDescriptor, args->structureOutputDescriptor->getLength());
+		}
+		return kIOReturnSuccess;
+	case 6:         /* abortChannel: the pending reads end */
+		vayu_abb_abort(channel, this, kIOReturnAborted);
+		if (vayu_abb_async(args)) {
+			vayu_abb_reply(args, kIOReturnSuccess, 0, 0, 0);
+		}
+		return kIOReturnSuccess;
+	case 7:         /* startChannel */
+	case 9:         /* mapMemory: nothing here reads it */
+	case 10:        /* unmapMemory */
+	case 12:        /* deregisterTimeEvent */
+		if (vayu_abb_async(args)) {
+			vayu_abb_reply(args, kIOReturnSuccess, 0, 0, 0);
+		}
+		return kIOReturnSuccess;
+	case 11:        /* registerTimeEvent: none is ever sent */
+		return kIOReturnSuccess;
+	default:        /* 8 timeSync: no time base behind a channel */
+		return kIOReturnUnsupported;
+	}
+}
+
+/* The client went (close, or its task died): its reads end, the channel is free again, and what was
+ * queued for it goes (a new ABM must not read the answers of the old one). */
+static void
+vayu_abb_client_gone(uint32_t channel, void * owner)
+{
+	struct vayu_abb_channel * ch = &gVayuABBChan[channel];
+
+	vayu_abb_abort(channel, owner, kIOReturnAborted);
+	IOLockLock(gVayuABBLock);
+	if (ch->owner == owner) {
+		ch->owner = NULL;
+		while (ch->count != 0) {
+			IOFreeData(ch->frames[ch->head].data, ch->frames[ch->head].len);
+			ch->head = (ch->head + 1) % VAYU_ABB_QUEUE;
+			ch->count--;
+		}
+	}
+	IOLockUnlock(gVayuABBLock);
+}
 
 bool
 VayuBBUserClient::initWithTask(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties)
@@ -461,6 +1090,9 @@ VayuBBUserClient::registerNotificationPort(mach_port_t port, UInt32 type,
 IOReturn
 VayuBBUserClient::clientClose(void)
 {
+	if (fChannelPlus1 != 0) {
+		vayu_abb_client_gone(fChannelPlus1 - 1, this);
+	}
 	if (!isInactive()) {
 		terminate();
 	}
@@ -609,6 +1241,9 @@ VayuBBUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments * 
 	const char * who;
 	uint32_t mode = gVayuBBMode;
 
+	if (fKind == 3 && fChannelPlus1 != 0) {
+		return abbMethod(selector, args);       /* vayu_abb: one channel of the libIOABP interface */
+	}
 	if (fKind == 1) {
 		name = vayu_pdp_selector_name(selector);
 		who = "ApplePDPHelperInterface";
@@ -1000,6 +1635,8 @@ class VayuBBService : public IOService
 protected:
 	/* 0: baseband controller, 1: IP appender, 2: PCI control */
 	virtual uint32_t vayuKind(void) const { return 0; }
+	/* vayu_abb: 1 + the channel of an AppleBasebandPCIInterface, 0 for every other service */
+	virtual uint32_t vayuChannel(void) const { return 0; }
 
 public:
 	virtual IOReturn newUserClient(task_t owningTask, void * securityID, UInt32 type,
@@ -1037,6 +1674,7 @@ VayuBBService::newUserClient(task_t owningTask, void * securityID, UInt32 type,
 		return kIOReturnBadArgument;
 	}
 	client->setKind(kind);
+	client->setChannel(vayuChannel());
 	if (!client->start(this)) {
 		client->release();
 		return kIOReturnError;
@@ -1097,7 +1735,43 @@ class AppleBasebandPCIInterface : public VayuBBService
 	OSDeclareDefaultStructors(AppleBasebandPCIInterface);
 
 protected:
+	uint32_t fChannelPlus1;         /* vayu_abb: 1 + its channel; 0 the old single interface */
+
 	virtual uint32_t vayuKind(void) const APPLE_KEXT_OVERRIDE { return 3; }
+	virtual uint32_t vayuChannel(void) const APPLE_KEXT_OVERRIDE { return fChannelPlus1; }
+
+	/* libIOABP puts ABPInterfaceProtocol straight into the IOServiceMatching dictionary. IOKit's
+	 * passive match does not compare a key it does not know; the family's matchPropertyTable does
+	 * (the reason UniXNU QcomBaseband overrides it too), or every channel would match every name. */
+	bool
+	matchProtocol(OSDictionary * table) const
+	{
+		OSString * wanted;
+
+		if (fChannelPlus1 == 0 || table == NULL) {
+			return true;
+		}
+		wanted = OSDynamicCast(OSString, table->getObject("ABPInterfaceProtocol"));
+		return wanted == NULL || wanted->isEqualTo(gVayuABBNames[fChannelPlus1 - 1]);
+	}
+
+public:
+	void
+	setChannel(uint32_t channel)
+	{
+		fChannelPlus1 = channel + 1;
+		setProperty("ABPInterfaceProtocol", gVayuABBNames[channel]);
+	}
+	virtual bool
+	matchPropertyTable(OSDictionary * table, SInt32 * score) APPLE_KEXT_OVERRIDE
+	{
+		return IOService::matchPropertyTable(table, score) && matchProtocol(table);
+	}
+	virtual bool
+	matchPropertyTable(OSDictionary * table) APPLE_KEXT_OVERRIDE
+	{
+		return IOService::matchPropertyTable(table) && matchProtocol(table);
+	}
 };
 
 OSDefineMetaClassAndStructors(AppleBasebandPCIInterface, VayuBBService);
@@ -1130,11 +1804,15 @@ static AppleIPAppender *         gAppender;
  * registerService() on; the globals above are the parent the next one attaches to. */
 static IOService *
 vayu_bb_publish(IOService * service, IOService * provider, const char * name,
-    const char * bundle, const char * userClientClass)
+    const char * bundle, const char * userClientClass, int abbChannel = -1)
 {
 	if (service == NULL || provider == NULL || !service->init()) {
 		OSSafeReleaseNULL(service);
 		return NULL;
+	}
+	if (abbChannel >= 0) {
+		/* before registerService(): matching must see the protocol */
+		((AppleBasebandPCIInterface *) service)->setChannel((uint32_t) abbChannel);
 	}
 	service->setName(name);
 	service->setProperty(kIOUserClientClassKey, userClientClass);
@@ -1362,8 +2040,20 @@ vayu_bb_register(IOService * platform)
 		}
 	}
 
+	/* vayu_abb: one AppleBasebandPCIInterface per channel, instead of the single one below. */
+	if (gVayuABB != 0) {
+		uint32_t made = 0;
+
+		for (uint32_t c = 0; c < VAYU_ABB_CHANNELS; c++) {
+			made += vayu_bb_publish(OSTypeAlloc(AppleBasebandPCIInterface), gPCI, "AppleBasebandPCIInterface",
+			    "com.apple.driver.AppleBasebandPCI", "AppleBasebandPCIInterfaceClient", (int) c) != NULL;
+		}
+		vayu_bb_say("VayuBaseband: abb: %u of %u AppleBasebandPCIInterface channels up (vayu_abb=%u: %s)\n", made,
+		    (unsigned) VAYU_ABB_CHANNELS, gVayuABB, gVayuABB == 2 ? "qmux1/qmux2 to the QMux bridge" :
+		    "nothing reaches the modem");
+	}
 	/* The data half of libIOABP; mode 3 and 4 (see the class comment above). */
-	if (gVayuBBMode >= 3) {
+	if (gVayuBBMode >= 3 && gVayuABB == 0) {
 		gInterface = (AppleBasebandPCIInterface *) vayu_bb_publish(
 		    OSTypeAlloc(AppleBasebandPCIInterface), gPCI, "AppleBasebandPCIInterface",
 		    "com.apple.driver.AppleBasebandPCI", "AppleBasebandPCIInterfaceClient");
@@ -1432,6 +2122,30 @@ vayu_bb_init(void)
 	uint32_t extra = 0;
 	if (PE_parse_boot_argn("vayu_bb_extra", &extra, sizeof(extra))) {
 		gVayuBBExtra = extra != 0;
+	}
+
+	uint32_t abb = 0;
+	if (PE_parse_boot_argn("vayu_abb", &abb, sizeof(abb)) && abb != 0) {
+		if (abb > 2 || mode < 3) {
+			vayu_bb_say("VayuBaseband: vayu_abb=%u refused: 1 or 2, with vayu_bb=3..5 (now %u)\n", abb, mode);
+		} else if ((gVayuABBLock = IOLockAlloc()) == NULL ||
+		    (gVayuABBCall = thread_call_allocate(vayu_abb_complete, NULL)) == NULL) {
+			vayu_bb_say("VayuBaseband: vayu_abb=%u: no lock or thread call; off\n", abb);
+		} else {
+			gVayuABB = abb;
+			if (abb == 2) {
+				thread_t abb_thread = NULL;
+
+				if (kernel_thread_start(vayu_abb_thread, NULL, &abb_thread) != KERN_SUCCESS) {
+					vayu_bb_say("VayuBaseband: vayu_abb=2: no bridge thread; vayu_abb=1 instead\n");
+					gVayuABB = 1;
+				} else {
+					thread_deallocate(abb_thread);
+				}
+			}
+			vayu_bb_say("VayuBaseband: vayu_abb=%u: the AppleBasebandPCIInterface channel ABI%s\n", gVayuABB,
+			    gVayuABB == 2 ? ", qmux1/qmux2 carried by the QMux bridge (vayu_qmux=1)" : ", no modem behind it");
+		}
 	}
 
 	/* Mode 3: the scalar sel 26 reports.  The value is the abm::BasebandState enum that

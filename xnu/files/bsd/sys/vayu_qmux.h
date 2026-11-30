@@ -44,6 +44,10 @@
 #define _SYS_VAYU_QMUX_H_
 
 #include <stdint.h>
+#ifdef KERNEL
+#include <stddef.h>
+#include <sys/cdefs.h>
+#endif
 
 #define VAYU_QMUX_MAGIC         0x58554d51u     /* "QMUX" in memory, little-endian */
 #define VAYU_QMUX_VERSION       1
@@ -126,6 +130,19 @@ struct vayu_qrtr;
  * unless it is 1. vayu_qmux_stop() is called on the modem's way down, before qrtr detach. */
 void vayu_qmux_start(struct vayu_qrtr *q);
 void vayu_qmux_stop(void);
+
+/*
+ * vayu_abb=2 (iokit/Kernel/VayuBaseband.cpp): the IOKit qmux1/qmux2 channels as the bridge's one user,
+ * instead of /dev/vayu-qmux. open: 0, ENXIO (bridge not up yet), EBUSY (the node is open). write: one
+ * whole QMux frame, cookie echoed in what the kernel answers itself. read: one record (header + frame),
+ * waiting up to wait_ms: 0, ETIMEDOUT, ENXIO, EMSGSIZE (dropped).
+ */
+__BEGIN_DECLS
+int vayu_qmux_kern_open(void);
+void vayu_qmux_kern_close(void);
+int vayu_qmux_kern_write(const void *frame, size_t length, uint64_t cookie);
+int vayu_qmux_kern_read(struct vayu_qmux_hdr *hdr, void *buf, size_t room, size_t *length, uint32_t wait_ms);
+__END_DECLS
 #endif
 
 #endif /* _SYS_VAYU_QMUX_H_ */

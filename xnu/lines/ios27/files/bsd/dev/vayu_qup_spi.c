@@ -9,8 +9,7 @@
 /*
  * QUPv3 SPI for the Novatek NT36672C on the POCO X3 Pro (vayu, SM8150).
  *
- * Origin: the iOS 16.5 line (tree 6a36d992) bsd/dev/vayu_qup_spi.c (the 8796 daily line, 3067ea2). Ported to xnu-12377
- * (K7): the apps SMMU lock and the RSC TCS lock are K3's (sys/vayu_locks.h), kmem_alloc() is the private
+ * : the apps SMMU lock and the RSC TCS lock are A-K3's (sys/vayu_locks.h), kmem_alloc() is the private
  * 5-argument one (sys/vayu_dma_compat.h); the GSI block is the 32 KB-aligned half of a 64 KB static block by its
  * physical address, so the five 4 KB pages it maps never cross a 2 MB boundary of the SMMU's third-level table
  * (the 8796 line wrote a sixth-and-beyond entry past index 511 when the block began at a 2 MB boundary minus
@@ -981,7 +980,7 @@ gsi_clean(vm_offset_t va, vm_size_t len)
 
 /*
  * The rings and data: 32 KB of physically contiguous write-back RAM below 4 GB, 32 KB aligned by its physical
- * address (K3's vayu_dma_alloc, sys/vayu_dma_compat.h), taken once and kept (a quiesce may leave it to a GPI that
+ * address (A-K3's vayu_dma_alloc, sys/vayu_dma_compat.h), taken once and kept (a quiesce may leave it to a GPI that
  * did not stop). IOVA = PA in every mode, so the bypass test and the translated runs see the same address; a 32 KB
  * aligned start keeps the five 4 KB pages inside one 2 MB stretch, which the one third-level table maps. The CPU
  * cleans and invalidates (gsi_clean, dc civac) around every doorbell, as on 8796.

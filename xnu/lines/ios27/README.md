@@ -15,14 +15,15 @@ base is Scion's public tree at the commit this work started from.
 Everything that touches the phone's hardware is behind a boot argument and off by default (the head of each driver lists
 its own).
 
-## State (runs on the phone, 21 November 2026)
+## State (runs on the phone, November 2026)
 
-- iOS 27's user space starts from a root on the computer at the other end of the USB cable (NBD, `nbd=1`, then
-  `kern.hakios_switch_root`): launchd and about a hundred processes.
-- Most daemons used to kill themselves a few seconds in: the kernel read iOS 27's `posix_spawn` attributes in xnu-12377's
-  older layout, so launchd's restart timeout became a kqworkloop limit. `vayu_spawnattr=27` reads them where iOS 27 puts
-  them; with it that stopped.
-- SpringBoard currently crash-loops on SIGABRT. There is no picture of the system on the panel yet: the boot console and
-  the logo, then a black screen.
+- iOS 27 boots over USB NBD or directly from the `ios27` UFS partition (`sda34` with RAM copy-on-write) through
+  `kern.hakios_switch_root` -> `launchd` -> `backboardd` -> `SpringBoard`.
+- With `vayu_spawnattr=27`, `Adreno 640` GPU zero-copy scanout (`vayu_adreno`), and the Novatek `NT36675` 240 Hz touch
+  driver (`vayu_nvt`), SpringBoard draws the Home Screen, App Library, Settings, and Control Center on the panel.
+- The VAYU driver suite (audio, Wi-Fi, Bluetooth, cellular/IPA/QMI, cameras, GNSS, FastRPC, cpufreq, haptics, IR,
+  UFS/NBD, IRQ-masked tracing) is ported behind `vayu27=1` and individual opt-in boot arguments (all off by default).
+- Single-core (`cpus=1`) and SMP (`cpus=7`) runs complete cleanly with `interrupt-masked-debug-mode=0` (`p39f-irqoff`
+  3/3); the `sched_clutch` `pset_lock` scan fix (`vayu_sched_scan_fix`) is under phone validation before merging.
 - `vayu_fbthumb=N` puts a thumbnail of what the panel shows into the kernel's log every N seconds; `tools/fbthumb2png.py`
   turns a log back into pictures.

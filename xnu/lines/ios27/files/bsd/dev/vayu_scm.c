@@ -6,9 +6,8 @@
  * this tree; see APPLE_LICENSE at the top of the tree.
  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
  *
- * Origin: the iOS 16.5 line (tree 6a36d992) bsd/dev/vayu_scm.c (the 8796 line, same authors). Taken from hackios_Raphael
  * 13145c3066 (hakios_scm_lock, xnu/files/bsd/dev/hakios.adsp.c: the same one mutex around the same `scm()` in adsp,
- * mpss, adreno and wifi), APSL 2.0/MIT; no line of theirs is copied but the idea. xnu-12377 (K3): the lock is not
+ * mpss, adreno and wifi), APSL 2.0/MIT; no line of theirs is copied but the idea. xnu-12377 : the lock is not
  * taken with interrupts off or during a panic, where lck_mtx_lock() cannot be called.
  */
 /*

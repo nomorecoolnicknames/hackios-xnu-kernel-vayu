@@ -5,6 +5,7 @@
 #ifdef KERNEL
 #include <stdbool.h>
 #include <stdint.h>
+#include <sys/cdefs.h>
 
 struct vayu_qrtr;
 
@@ -51,6 +52,22 @@ uint32_t vayu_ipa_sram_base(void);
 /* Read the uC shared area, polling up to ms for INIT_COMPLETED; logs one line with the raw values.
  * True when the uC said IPA_HW_2_CPU_RESPONSE_INIT_COMPLETED. */
 bool vayu_ipa_uc_look(const char *when, uint64_t ms);
+/* c-cell: the uC's own INIT_COMPLETED was read from its shared area this boot (by vayu_ipa_uc_look or
+ * vayu_ipa_uc_watch=1). Not the modem's 0x35 and not the skip_uc_load the AP asked for. */
+bool vayu_ipa_uc_hw_ready(void);
+/* Read AP IRQ status and the uC header around the first INIT_MODEM_DRIVER request. */
+void vayu_ipa_init_snapshot(const char *phase);
+bool vayu_ipa_init_observe_start(uint32_t timeout_ms);
+void vayu_ipa_init_observe_end(int result);
+/* CELL5: diagnostic reads only; the resource-table opt-in also enables this. */
+bool vayu_ipa_diag5_enabled(void);
+void vayu_ipa_diag5_snapshot(const char *phase);
+void vayu_ipa_diag5_probe_result(int ret, uint16_t result, uint16_t error);
+void vayu_ipa_diag5_qrtr(uint32_t command, uint32_t node, uint32_t port,
+    uint32_t service, uint32_t instance, uint32_t server_node, uint32_t server_port);
+/* c-cell vayu_ipa_uc_counter_notify=1: stock ipa3_uc_map_cntr_reg_notify(), the uC command DEBUG_GET_INFO
+ * (IPA 4.1, after both the INIT_MODEM_DRIVER answer and 0x35). 1 completed, 0 not sent, -1 no completion. */
+int vayu_ipa_uc_counter_notify(const char *why);
 /* "about to <what>" with the usual pause (ipa_post_auth_ms/ipa_step_ms), for other IPA files. */
 void vayu_ipa_step(const char *what);
 /* The same, only with vayu_ipa_pause_trace=1 (vayu_ipa_data.c: before each GSI/endpoint group). */
@@ -58,6 +75,14 @@ void vayu_ipa_data_step(const char *what);
 /* vayu_ipa_data_trace=1 (vayu_ipa_data.c): one persist breadcrumb (stage "GSI data path") for a single
  * GSI/IPA access at pa, BEFORE it (done false) or AFTER it. The tag is copied into the record. */
 void vayu_ipa_data_mark(const char *tag, uint32_t pa, bool write, bool done);
+/* vayu_ipa_timeline=1 (vayu_ipa.c): one "ipa-tl:" event, timed from MPSS up and kept for the SUMMARY;
+ * nothing without the boot-arg. vayu_ipa_tl_summary() repeats the whole timeline now. */
+void vayu_ipa_tl(const char *format, ...) __printflike(1, 2);
+void vayu_ipa_tl_summary(const char *why);
+
+bool vayu_ipa_filter_smem(uint64_t *phys, const volatile uint8_t **virt, uint32_t *size);
+bool vayu_ipa_smmu_cb6_read(uint32_t *fsr, uint64_t *far);
+
 #endif
 
 #endif /* _SYS_VAYU_IPA_H_ */

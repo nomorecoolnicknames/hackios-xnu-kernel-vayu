@@ -465,6 +465,7 @@ public:
 	    IOMemoryDescriptor ** memory) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments * args,
 	    IOExternalMethodDispatch * dispatch, OSObject * target, void * reference) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn registerNotificationPort(mach_port_t port, UInt32 type, UInt32 refCon) APPLE_KEXT_OVERRIDE;
 };
 
 OSDefineMetaClassAndStructors(IOHIDSystem, IOService)
@@ -477,7 +478,7 @@ OSDefineMetaClassAndStructors(IOHIDSystem, IOService)
  * (IOKit of 22F66, read in its cache) then asks IOConnectGetService(handle), looks the key up in the service's
  * "HIDParameters", then in its own properties, and only when that fails asks the HID event system,
  * com.apple.iohideventsystem -- which 22F66's WindowServer.plist gives to WindowServer itself: it waited on
- * itself for ever (QEMU, g3-wslab-metal and SESS's g2-wslab-*: NXClickTime ->
+ * itself for ever (QEMU, w0/b-q1/gate/g3-wslab-metal and B-SESS's g2-wslab-*: NXClickTime ->
  * IOHIDCopyHIDParameterFromEventSystem -> io_hideventsystem_open -> mach_msg).
  *   macos_hid_params=1   HIDClickTime (500 ms in ns, a 64-bit number) and HIDClickSpace (two zeros): what
  *                        NXClickTime/NXClickSpace read
@@ -560,6 +561,78 @@ mini_hid_parameters(IOService * service, uint32_t level)
 
 static uint32_t gMiniHIDParams;        /* boot-arg macos_hid_params */
 
+/*
+ * Boot-arg macos_hid_shmem=N (B-AQUA2; default 0: as before): the IOHIDSystem contract SkyLight's open_event_driver
+ * (22F66 0x185317a28-0x185318164) relies on. It calls IOHIDSetEventsEnable (selector 1) and only when that succeeds
+ * maps kIOHIDGlobalMemory and keeps the EvGlobals it finds through EvOffsets. Without EvGlobals its callback for a
+ * relative move (0x1851f5664) hands back the new location divided by 256 (it skips the 24.8 conversion and keeps
+ * the common tail's 1/256): every move of a HID pointer put the cursor at ~0,0 (QEMU q9-q11, wintest's warp held).
+ *   macos_hid_shmem=1   selector 1 succeeds, selector 0 sets up ONE shared EvOffsets + EvGlobals the way
+ *                       IOHIDSystem::initShmem does (IOHIDFamily-1915.120.2 IOHIDSystem.cpp:1412-1476; the layout is
+ *                       hid/IOHIDShared.h, identical to IOHIDFamily's IOKit/hidsystem/IOHIDShared.h) and every type-0
+ *                       mapping gets that same memory
+ *   macos_hid_shmem=2   and selector 4 (IOHIDSetFixedMouseLocation, SetFixedMouseLocData: x, y in 24.8) keeps
+ *                       cursorLoc / desktopCursorFixed / screenCursorFixed (one screen at the origin) as
+ *                       extSetMouseLocationGated does (IOHIDSystem.cpp:3253-3303)
+ * The rest of IOHIDSystem (the event queue, screens, wait cursor) stays unimplemented: nothing is posted into it.
+ */
+#include "hid/IOHIDShared.h"
+static uint32_t gMiniHIDSys;
+static IOBufferMemoryDescriptor * gMiniHIDShmem;
+static IOLock * gMiniHIDShmemLock;
+
+typedef struct __attribute__((packed)) {
+	uint64_t origTs;
+	uint64_t callTs;
+	int32_t x;              /* 24.8 */
+	int32_t y;
+	int32_t pid;
+} MiniSetFixedMouseLocData;
+
+static EvGlobals *
+mini_hid_evg(void)
+{
+	return gMiniHIDShmem != NULL ? (EvGlobals *)((char *)gMiniHIDShmem->getBytesNoCopy() + sizeof(EvOffsets)) : NULL;
+}
+
+/* selector 0 (and a mapping before it): the shared memory, made once; initialised again on every createShmem */
+static IOBufferMemoryDescriptor *
+mini_hid_shmem(bool init)
+{
+	IOLockLock(gMiniHIDShmemLock);
+	if (gMiniHIDShmem == NULL) {
+		gMiniHIDShmem = IOBufferMemoryDescriptor::withOptions(kIODirectionNone | kIOMemoryKernelUserShared,
+		    round_page(sizeof(EvOffsets) + sizeof(EvGlobals)), page_size);
+		init = true;
+	}
+	if (gMiniHIDShmem != NULL && init) {
+		EvOffsets * eop = (EvOffsets *)gMiniHIDShmem->getBytesNoCopy();
+		EvGlobals * evg = (EvGlobals *)((char *)eop + sizeof(EvOffsets));
+		int x = evg->cursorLoc.x, y = evg->cursorLoc.y;
+
+		bzero((void *)eop, sizeof(EvOffsets) + sizeof(EvGlobals));
+		eop->evGlobalsOffset = sizeof(EvOffsets);
+		evg->version = kIOHIDCurrentShmemVersion;
+		evg->structSize = sizeof(EvGlobals);
+		evg->waitCursorEnabled = TRUE;
+		evg->globalWaitCursorEnabled = TRUE;
+		evg->waitThreshold = (12 * EV_TICKS_PER_SEC) / 10;
+		evg->eNum = 13;                         /* INITEVENTNUM */
+		evg->cursorLoc.x = x;
+		evg->cursorLoc.y = y;
+		evg->desktopCursorFixed.x = evg->screenCursorFixed.x = x << 8;
+		evg->desktopCursorFixed.y = evg->screenCursorFixed.y = y << 8;
+		for (int i = LLEQSIZE; --i != -1;) {
+			evg->lleq[i].next = i + 1;
+		}
+		evg->lleq[LLEQSIZE - 1].next = 0;
+		evg->LLEHead = 1;
+		evg->LLETail = 1;
+	}
+	IOLockUnlock(gMiniHIDShmemLock);
+	return gMiniHIDShmem;
+}
+
 bool
 IOHIDSystem::start(IOService * provider)
 {
@@ -601,6 +674,15 @@ MiniIOHIDUserClient::clientMemoryForType(UInt32 type, IOOptionBits * options,
 	IOBufferMemoryDescriptor * buf;
 
 	IOLog("MiniIOHIDSystem: clientMemoryForType(%u)\n", (unsigned)type);
+	if (gMiniHIDSys != 0) {
+		if (type != 0 || (buf = mini_hid_shmem(false)) == NULL) {
+			return type != 0 ? kIOReturnBadArgument : kIOReturnNoMemory;
+		}
+		buf->retain();                  /* the user client releases what it is given; the memory stays shared */
+		*options = 0;
+		*memory = buf;
+		return kIOReturnSuccess;
+	}
 	buf = IOBufferMemoryDescriptor::withCapacity(0x100000, kIOMemoryKernelUserShared);
 	if (buf == NULL) {
 		return kIOReturnNoMemory;
@@ -614,6 +696,7 @@ IOReturn
 MiniIOHIDUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments * args,
     IOExternalMethodDispatch * dispatch, OSObject * target, void * reference)
 {
+	if (!(gMiniHIDSys >= 2 && selector == 4))       /* (every pointer move: said below, the first 20) */
 	IOLog("MiniIOHIDSystem: externalMethod %u (scalarIn %u structIn %u scalarOut %u)\n", selector,
 	    (unsigned)args->scalarInputCount, (unsigned)args->structureInputSize,
 	    (unsigned)args->scalarOutputCount);
@@ -622,9 +705,38 @@ MiniIOHIDUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 	 * the size of the event queue. Answer it (the same number back) and let the mapping
 	 * (clientMemoryForType) speak next; everything else is still refused.
 	 */
+	if (gMiniHIDSys != 0 && selector == 1 && args->scalarInputCount >= 1) {
+		IOLog("MiniIOHIDSystem: macos_hid_shmem=%u: setEventsEnable(%llu) taken\n", gMiniHIDSys, (unsigned long long)args->scalarInput[0]);
+		return kIOReturnSuccess;
+	}
+	if (gMiniHIDSys >= 2 && selector == 4) {
+		const MiniSetFixedMouseLocData * data = (const MiniSetFixedMouseLocData *)args->structureInput;
+		EvGlobals * evg = mini_hid_evg();
+		static uint32_t said;
+
+		if (data == NULL || args->structureInputSize != sizeof(*data)) {
+			return kIOReturnBadArgument;
+		}
+		if (evg != NULL) {
+			evg->desktopCursorFixed.x = evg->screenCursorFixed.x = data->x;
+			evg->desktopCursorFixed.y = evg->screenCursorFixed.y = data->y;
+			evg->cursorLoc.x = data->x >> 8;
+			evg->cursorLoc.y = data->y >> 8;
+		}
+		if (said < 20) {
+			said++;
+			IOLog("MiniIOHIDSystem: macos_hid_shmem: setFixedMouseLocation %d.%02u,%d.%02u (pid %d)%s\n", data->x >> 8,
+			    (unsigned)(data->x & 0xff) * 100 / 256, data->y >> 8, (unsigned)(data->y & 0xff) * 100 / 256, data->pid,
+			    said == 20 ? "; no more of these lines" : "");
+		}
+		return kIOReturnSuccess;
+	}
 	if (selector == 0 && args->scalarInputCount >= 1) {
 		IOLog("MiniIOHIDSystem: createSharedMemory size %llu\n",
 		    (unsigned long long)args->scalarInput[0]);
+		if (gMiniHIDSys != 0 && mini_hid_shmem(true) == NULL) {
+			return kIOReturnNoMemory;
+		}
 		if (args->scalarOutputCount >= 1) {
 			args->scalarOutput[0] = args->scalarInput[0];
 		}
@@ -642,6 +754,25 @@ IOService *
 MiniIOHIDUserClient::getService(void)
 {
 	return gMiniHIDParams != 0 ? getProvider() : NULL;
+}
+
+/*
+ * macos_hid_shmem: IOConnectSetNotificationPort(kIOHIDEventNotification), the step of SkyLight's open_event_driver
+ * right after the mapping (0x185317c80; refused, it gave up before keeping EvGlobals: "IOSetNotificationPort failure
+ * (e00002c7)"). IOHIDUserClient::registerNotificationPort takes type 0 and lets the port go (IOHIDUserClient.cpp:149-163).
+ */
+IOReturn
+MiniIOHIDUserClient::registerNotificationPort(mach_port_t port, UInt32 type, UInt32 refCon)
+{
+	if (gMiniHIDSys == 0) {
+		return IOUserClient::registerNotificationPort(port, type, refCon);
+	}
+	if (type != 0) {
+		return kIOReturnUnsupported;
+	}
+	releaseNotificationPort(port);
+	IOLog("MiniIOHIDSystem: macos_hid_shmem=%u: notification port (type 0) taken\n", gMiniHIDSys);
+	return kIOReturnSuccess;
 }
 
 IOReturn
@@ -682,6 +813,13 @@ MiniIOHIDSystemStart(IOService * provider)
 {
 	IOHIDSystem * hid;
 
+	PE_parse_boot_argn("macos_hid_shmem", &gMiniHIDSys, sizeof(gMiniHIDSys));
+	if (gMiniHIDSys != 0) {
+		gMiniHIDShmemLock = IOLockAlloc();
+		if (gMiniHIDShmemLock == NULL) {
+			gMiniHIDSys = 0;
+		}
+	}
 	if (PE_parse_boot_argn("macos_hid_params", &gMiniHIDParams, sizeof(gMiniHIDParams)) && gMiniHIDParams != 0 &&
 	    IOService::getResourceService() != NULL) {
 		provider = IOService::getResourceService();     /* where NXOpenEventStatus looks (above) */
@@ -709,7 +847,7 @@ MiniIOHIDSystemStart(IOService * provider)
  * MiniEndpointSecurity (boot-arg macos_es=1 with macos_abi=1; default 0: no such service): the
  * registry entry of class EndpointSecurityDriver that macOS 13.4's launchd boot task
  * "EndpointSecurity" (endpointsecurityd --init) waits 30 s for. Without it endpointsecurityd exits
- * -14, the boot task fails and launchd panics the kernel (U1's QEMU gate 3). What --init does
+ * -14, the boot task fails and launchd panics the kernel (B-U1's QEMU gate 3). What --init does
  * with it (endpointsecurityd of 22F66, arm64e, 0x100003340..0x100003a64): IOServiceOpen type 0
  * ("Failed to open service" -> exit -2), reads /Library/SystemExtensions/EndpointSecurity/
  * .early_boot.plist (absent on a Mac without ES system extensions: "Loaded 0 early boot

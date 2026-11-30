@@ -11,11 +11,12 @@ EndpointSecurity stand-in, the GPU for HakiosMetal, the NBD disks its volumes co
 
 Everything new is behind a boot argument and off by default; macOS's own behaviour needs `macos_abi=1`.
 
-## State (runs on the phone, 20-21 November 2026)
+## State (runs on the phone, November 2026)
 
-- macOS 13.4 boots on the phone with its system and data volumes on NBD disks: WindowServer, loginwindow, the Dock and
-  the menu bar run, and the Adreno 640 draws for WindowServer through HakiosMetal.
-- The desktop comes up on the panel (portrait, HiDPI 2x): the menu bar, the Dock and windows. The wallpaper's window is
-  on screen but its picture is not drawn yet.
-- Touch and the cursor do not work yet.
+- macOS 13.4 boots on the phone with its system and data volumes over USB NBD: WindowServer, loginwindow, the Dock, the
+  menu bar, Finder, Settings, and Firefox 115.46 ESR run with Adreno 640 rendering through HakiosMetal.
+- Touchscreen pointer support (`VayuTouchPointer`) works in both relative and direct ("cursor under finger",
+  `macos_hid_rel=0`) modes, including drag, menus, and Dock interaction; display rotation (`rot=270`), volume keys
+  (`VayuHIDButtons`), and `OSDUIHelper` (`macos_task_policy=1`) work behind boot arguments.
+- CoreAudio (`coreaudiod`), `bluetoothd`, `airportd`, and `vayu_eyes` diagnostics run on the NBD desktop stack.
 - `vayu_fbthumb=N` (as in the iOS 27 line) and `tools/fbthumb2png.py` give pictures of the panel from the kernel's log.

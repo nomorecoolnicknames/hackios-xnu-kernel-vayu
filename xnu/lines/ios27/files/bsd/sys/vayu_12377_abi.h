@@ -8,7 +8,6 @@
  */
 /*
  * The contract between the VAYU board (POCO X3 Pro, SM8150) of this xnu-12377 tree and the vayu drivers brought over
- * from the 8796 line (the iOS 16.5 line (xnu/ of the repository)). One header, owned by the integrator (K0), so that the drivers can be ported
  * in parallel without touching the same files of the kernel (PORTING.md at the top of the tree).
  *
  * 1. Where a driver starts. No driver adds a call to bsd/kern/bsd_init.c, iokit/bsddev/IOKitBSDInit.cpp or the
@@ -28,12 +27,11 @@
  *    and then the driver's own argument, with the
  *    names and defaults the 8796 line has (touchscreen=1, nvt_qup=1, gpu=1 vayu_gpu=1, ufs=2 ...). vayu_arg() reads
  *    one; a hook returns at once when its argument is not there. Nothing that writes a PMIC, a pin or the flash runs
- *    without an argument of its own.
  *
  * 3. Memory. 16K pages (pexpert/pexpert/arm64/VAYU.h): PAGE_SIZE is 16384 and an ml_io_map() of a 4K register block
  *    maps the whole 16K granule around it; check the neighbours of every block that is mapped. Physically contiguous
  *    DMA memory is kmem_alloc_contig(), which on this base is declared in vm/vm_kern_xnu.h, not vm/vm_kern.h: include
- *    <sys/vayu_dma_compat.h> for it and for the cache maintenance the drivers use (K3 owns that header).
+ *    <sys/vayu_dma_compat.h> for it and for the cache maintenance the drivers use (A-K3 owns that header).
  *
  * 4. Logs. printf()/kprintf() as on 8796; the line starts with the driver's name in capitals ("VAYU NVT: ...") so that
  *    the loader's ring and the QEMU serial log read the same.
@@ -48,8 +46,15 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <libkern/section_keywords.h>
+#include <mach/kern_return.h>
+#include <mach/mach_types.h>
 
 __BEGIN_DECLS
+
+/* kern/thread.h declares this only for MACH_KERNEL_PRIVATE. */
+#ifndef MACH_KERNEL_PRIVATE
+extern kern_return_t thread_terminate(thread_t thread);
+#endif
 
 /* Bumped when a phase, the hook record or a rule above changes meaning. */
 #define VAYU_12377_ABI_VERSION          1
@@ -83,6 +88,7 @@ bool vayu27_enabled(void);
 
 /* The UFS root (rd=ufsroot0, iokit/bsddev/IOKitBSDInit.cpp); the UFS port defines it */
 int sweet_ufs_rootdev(dev_t *dev);
+bool vayu_ufs_root_writable(dev_t dev);
 
 __END_DECLS
 

@@ -6,8 +6,7 @@
  * this tree; see APPLE_LICENSE at the top of the tree.
  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
  *
- * Origin: the iOS 16.5 line (tree 6a36d992) bsd/dev/hakios.buttons.c:129-147 (SPMI), bsd/dev/hakios.wifi.c:196-198 (SMMU),
- * bsd/dev/vayu_pas.c:990-1068 (RSC TCS), bsd/dev/hakios.input.c:40-59 (hakios_tl); same authors, one file (K3).
+ * bsd/dev/vayu_pas.c:990-1068 (RSC TCS), bsd/dev/hakios.input.c:40-59 (hakios_tl); same authors, one file .
  */
 /*
  * VAYU: the locks and the trace line the vayu drivers share. What each is for: bsd/sys/vayu_locks.h.
@@ -42,6 +41,22 @@ void
 hakios_spmi_unlock(void)
 {
 	lck_spin_unlock(&spmi_lock);
+}
+
+/*
+ * vayu_spmi_fast=1 (default 0): the arbiter's status word polled in slices of VAYU_SPMI_FAST_POLL_US, the lock given
+ * back between them, so that a stalled arbiter (a foreign master, a PMIC in sleep) cannot keep preemption off for the
+ * whole wait; the wait itself stays as long as before. 0: one poll of the whole wait, as the 8796 line had it.
+ */
+static int spmi_fast_on = -1;
+
+int
+vayu_spmi_fast(void)
+{
+	if (spmi_fast_on < 0) {
+		spmi_fast_on = vayu27_enabled() && vayu_arg("vayu_spmi_fast") ? 1 : 0;
+	}
+	return spmi_fast_on;
 }
 
 /* ---- SMMU ---- */

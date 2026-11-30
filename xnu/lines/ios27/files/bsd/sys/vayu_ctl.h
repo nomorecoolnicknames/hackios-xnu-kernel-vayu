@@ -7,7 +7,6 @@
  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
  */
 /*
- * Origin: the iOS 16.5 line's NBD branch (d0e149d) bsd/sys/vayu_ctl.h (the 8796 line); the mailbox and messages unchanged (the
  * loader's and usbctld's copies must stay the same), the input registration below is new on 12377.
  *
  * usbctl: control of a running iOS over the USB cable the loader is already on.
@@ -138,6 +137,7 @@ struct vayu_ctl_input {
 	void (*panel_size)(uint32_t *width, uint32_t *height);
 };
 void vayu_ctl_set_input(const struct vayu_ctl_input *input);
+void vayu_ctl_home_swipe(void);
 void vayu_ctl_init(void);
 #endif
 

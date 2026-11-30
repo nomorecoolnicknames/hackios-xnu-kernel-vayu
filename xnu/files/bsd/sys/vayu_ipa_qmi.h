@@ -187,4 +187,95 @@ static const struct qmi_elem_info vayu_ipa_wds_status_resp_ei[] = {
 	{ .data_type = QMI_EOTI },
 };
 
+/* INSTALL_FILTER_RULE (0x23), downstream ipa_qmi_service_v01.[ch]. */
+#define VAYU_IPA_FLT_MAX_RULES          64u
+#define VAYU_IPA_FLT_DS_MAX_Q6_RULES    35u
+#define VAYU_IPA_FLT_NUM_EQ_MAX         2u
+#define VAYU_IPA_FLT_SPEC_LEGACY_BYTES  172u
+#define VAYU_IPA_FLT_SPEC_EX_BYTES      173u
+#define VAYU_IPA_FLT_RULE_BYTES         150u
+#define VAYU_IPA_FLT_RESP_MAX_BYTES     158u
+
+struct vayu_ipa_ipfltr_range_eq_16_v01 {
+	uint8_t offset;
+	uint16_t range_low, range_high;
+};
+struct vayu_ipa_ipfltr_mask_eq_32_v01 {
+	uint8_t offset;
+	uint32_t mask, value;
+};
+struct vayu_ipa_ipfltr_eq_16_v01 {
+	uint8_t offset;
+	uint16_t value;
+};
+struct vayu_ipa_ipfltr_eq_32_v01 {
+	uint8_t offset;
+	uint32_t value;
+};
+struct vayu_ipa_ipfltr_mask_eq_128_v01 {
+	uint8_t offset, mask[16], value[16];
+};
+/* ex tos_eq and ex2 pure_ack_eq have identical wire widths. */
+struct vayu_ipa_filter_rule_v01 {
+	uint16_t rule_eq_bitmap;
+	uint8_t tos_or_pure_ack_present, tos_or_pure_ack;
+	uint8_t protocol_eq_present, protocol_eq;
+	uint8_t num_ihl_offset_range_16;
+	struct vayu_ipa_ipfltr_range_eq_16_v01 ihl_offset_range_16[2];
+	uint8_t num_offset_meq_32;
+	struct vayu_ipa_ipfltr_mask_eq_32_v01 offset_meq_32[2];
+	uint8_t tc_eq_present, tc_eq, flow_eq_present;
+	uint32_t flow_eq;
+	uint8_t ihl_offset_eq_16_present;
+	struct vayu_ipa_ipfltr_eq_16_v01 ihl_offset_eq_16;
+	uint8_t ihl_offset_eq_32_present;
+	struct vayu_ipa_ipfltr_eq_32_v01 ihl_offset_eq_32;
+	uint8_t num_ihl_offset_meq_32;
+	struct vayu_ipa_ipfltr_mask_eq_32_v01 ihl_offset_meq_32[2];
+	uint8_t num_offset_meq_128;
+	struct vayu_ipa_ipfltr_mask_eq_128_v01 offset_meq_128[2];
+	uint8_t metadata_meq32_present;
+	struct vayu_ipa_ipfltr_mask_eq_32_v01 metadata_meq32;
+	uint8_t ipv4_frag_eq_present;
+};
+struct vayu_ipa_filter_spec_ex_v01 {
+	int32_t ip_type;
+	struct vayu_ipa_filter_rule_v01 filter_rule;
+	int32_t filter_action;
+	uint8_t is_routing_table_index_valid;
+	uint32_t route_table_index;
+	uint8_t is_mux_id_valid;
+	uint32_t mux_id, rule_id;
+	uint8_t is_rule_hashable;
+};
+/* Large scratch structure: BSS only. Legacy 0x10 is inventoried, not decoded. */
+struct vayu_ipa_install_fltr_req_v01 {
+	uint8_t source_pipe_index_valid;
+	uint32_t source_pipe_index;
+	uint8_t num_ipv4_filters_valid;
+	uint32_t num_ipv4_filters;
+	uint8_t num_ipv6_filters_valid;
+	uint32_t num_ipv6_filters;
+	uint8_t xlat_filter_indices_list_valid;
+	uint32_t xlat_filter_indices_list_len;
+	uint32_t xlat_filter_indices_list[VAYU_IPA_FLT_MAX_RULES];
+	uint8_t filter_spec_ex_list_valid;
+	uint32_t filter_spec_ex_list_len;
+	struct vayu_ipa_filter_spec_ex_v01 filter_spec_ex_list[VAYU_IPA_FLT_MAX_RULES];
+	uint8_t filter_spec_ex2_list_valid;
+	uint32_t filter_spec_ex2_list_len;
+	struct vayu_ipa_filter_spec_ex_v01 filter_spec_ex2_list[VAYU_IPA_FLT_MAX_RULES];
+	uint8_t ul_firewall_indices_list_valid;
+	uint32_t ul_firewall_indices_list_len;
+	uint32_t ul_firewall_indices_list[VAYU_IPA_FLT_MAX_RULES];
+};
+struct vayu_ipa_install_fltr_resp_v01 {
+	struct qmi_response_type_v01 resp;
+	uint8_t rule_id_valid;
+	uint32_t rule_id_len;
+	uint32_t rule_id[VAYU_IPA_FLT_DS_MAX_Q6_RULES];
+};
+extern const struct qmi_elem_info vayu_ipa_install_fltr_req_v01_ei[];
+extern const struct qmi_elem_info vayu_ipa_install_fltr_resp_v01_ei[];
+
 #endif /* _SYS_VAYU_IPA_QMI_H_ */

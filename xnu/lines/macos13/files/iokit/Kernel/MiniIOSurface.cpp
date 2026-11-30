@@ -206,6 +206,7 @@ static struct {
 	bool                    said;           /* the line about the first surface on it has been said */
 } gScanout[SCANOUT_SLOTS];
 static uint32_t         gScanoutSlots;          /* frames the loader kept (at most SCANOUT_SLOTS) */
+static uint32_t         gScanoutWidth = 1125, gScanoutHeight = 2436;    /* the display's own surfaces (fb_zero_native: the panel's) */
 static IOLock *         gScanoutLock;           /* around gScanout[].used, and making a frame ready */
 static void             scanoutGive(int slot);
 
@@ -653,12 +654,19 @@ scanoutGive(int slot)
 	IOLockUnlock(gScanoutLock);
 }
 
-/* Whether a surface being made is one of the display's own: CoreAnimation's, 1125 x 2436 BGRA, one plane. */
+void
+MiniIOSurfaceScanoutSize(uint32_t width, uint32_t height)
+{
+	gScanoutWidth = width;
+	gScanoutHeight = height;
+}
+
+/* Whether a surface being made is one of the display's own: CoreAnimation's, 1125 x 2436 (or the panel's) BGRA, one plane. */
 static bool
 scanoutWanted(uint32_t width, uint32_t height, uint32_t format, uint32_t planeCount, uint32_t alloc)
 {
-	return gSurfaceZero != 0 && width == 1125 && height == 2436 && format == FOURCC('B', 'G', 'R', 'A') && planeCount <= 1 &&
-	    alloc <= SCANOUT_SLOT_BYTES;
+	return gSurfaceZero != 0 && width == gScanoutWidth && height == gScanoutHeight && format == FOURCC('B', 'G', 'R', 'A') &&
+	    planeCount <= 1 && alloc <= SCANOUT_SLOT_BYTES;
 }
 
 /*
@@ -972,8 +980,9 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		phys = gScanout[s->scanoutSlot].phys;
 		IOLockUnlock(gScanoutLock);
 		if (first) {
-			IOLog("MiniIOSurface: surface %u (1125x2436 BGRA, %u bytes, %u per row) on scanout slot %d at phys 0x%llx\n",
-			    s->sid, s->info.allocSize, s->info.bytesPerRow, s->scanoutSlot, (unsigned long long) phys);
+			IOLog("MiniIOSurface: surface %u (%ux%u BGRA, %u bytes, %u per row) on scanout slot %d at phys 0x%llx\n",
+			    s->sid, s->info.width, s->info.height, s->info.allocSize, s->info.bytesPerRow, s->scanoutSlot,
+			    (unsigned long long) phys);
 		}
 	}
 

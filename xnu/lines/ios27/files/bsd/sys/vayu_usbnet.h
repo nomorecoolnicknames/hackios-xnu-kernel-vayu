@@ -8,7 +8,6 @@
  */
 /*
  * vayu's USB controller (POCO X3 Pro, SM8150), bsd/dev/vayu_usbnet.c and bsd/dev/vayu_usbnet_ecm.c.
- * Origin: the iOS 16.5 line's NBD branch (d0e149d) bsd/sys/vayu_usbnet.h (the 8796 line); the DMA layout is new on 12377 (below).
  *
  * Only with vayu27=1 (sys/vayu_12377_abi.h), then:
  * vayu_usbnet=1: a look at the controller as the loader's UEFI left it, reading only.
@@ -16,7 +15,7 @@
  * vayu_usbnet=3: and carry frames, between the host's usb0 and this kernel's en2. usbnet_static=1 sets
  *   10.11.0.2/24 and the default route through 10.11.0.1 from the kernel; without it en2 is left to whoever
  *   publishes it to configd (vayu_usbnet_set_publisher(); nothing on 12377 does yet, so en2 stays unconfigured).
- * Unlike the 8796 line, usb_handover=1 alone is not level 3: both arguments are needed (SPEC-K6).
+ * Unlike the 8796 line, usb_handover=1 alone is not level 3: both arguments are needed (SPEC-A-K6).
  *
  * vayu_usbnet.c owns the controller: the registers, the DMA area, the endpoint commands, the event
  * buffer and the thread that polls it. Everything above DWC3 -- descriptors, the control endpoint's
@@ -65,7 +64,7 @@ int vayu_usbnet_ep_config(unsigned int phys, uint32_t type, uint32_t maxpacket, 
 vm_offset_t vayu_usbnet_dma_va(vm_offset_t offset);
 uint64_t vayu_usbnet_dma_pa(vm_offset_t offset);
 /*
- * The DMA area is write-back RAM (K3's contract, sys/vayu_dma_compat.h): the CPU's bytes go out with
+ * The DMA area is write-back RAM (A-K3's contract, sys/vayu_dma_compat.h): the CPU's bytes go out with
  * vayu_usbnet_for_device() before the controller is told about them, and the controller's are read only after
  * vayu_usbnet_for_cpu(). Both take an offset in the area and work on whole cache lines around it: every piece of
  * the layout below starts on a line of its own and is written by one side at a time.

@@ -184,6 +184,7 @@ struct vayu_cell_wds_start_req {
 	uint8_t ip_family;                      /* TLV 0x19 */
 	uint8_t profile_valid;                  /* TLV 0x31 Profile Index 3GPP, optional */
 	uint8_t profile;
+	uint8_t call_type_valid, call_type;       /* TLV 0x35 u8, 1 embedded */
 };
 
 static const struct qmi_elem_info vayu_cell_wds_start_req_ei[] = {
@@ -193,6 +194,8 @@ static const struct qmi_elem_info vayu_cell_wds_start_req_ei[] = {
 	VAYU_EI(QMI_UNSIGNED_1_BYTE, struct vayu_cell_wds_start_req, ip_family, 0x19),
 	VAYU_EI_OPT(struct vayu_cell_wds_start_req, profile_valid, 0x31),
 	VAYU_EI(QMI_UNSIGNED_1_BYTE, struct vayu_cell_wds_start_req, profile, 0x31),
+	VAYU_EI_OPT(struct vayu_cell_wds_start_req, call_type_valid, 0x35),
+	VAYU_EI(QMI_UNSIGNED_1_BYTE, struct vayu_cell_wds_start_req, call_type, 0x35),
 	{ .data_type = QMI_EOTI },
 };
 
@@ -431,6 +434,14 @@ static const struct qmi_elem_info vayu_cell_wds_settings_resp_ei[] = {
 
 /* WDS Get Packet Statistics 0x0024: the modem's own counters, proof that packets crossed the
  * modem and not just our GSI ring. */
+/* libqmi 1.30.2 QmiWdsPacketStatisticsMaskFlag: ok/error/bytes/drop, no overflow. */
+#define VAYU_CELL_WDS_STATS_MASK 0x3cfu
+struct vayu_cell_wds_stats_req { uint32_t mask; };
+static const struct qmi_elem_info vayu_cell_wds_stats_req_ei[] = {
+	VAYU_EI(QMI_UNSIGNED_4_BYTE, struct vayu_cell_wds_stats_req, mask, 0x01),
+	{ .data_type = QMI_EOTI },
+};
+
 struct vayu_cell_wds_stats_resp {
 	struct vayu_cell_result result;
 	uint8_t tx_packets_valid;               /* TLV 0x10 */

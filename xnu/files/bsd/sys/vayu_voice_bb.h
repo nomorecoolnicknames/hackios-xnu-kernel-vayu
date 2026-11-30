@@ -17,7 +17,7 @@
  *
  * The messages (all read from the 20F66 dyld cache, libCommCenterMCommandDrivers.dylib; the ids
  * are the immediates passed to qmi::MutableMessageBase(unsigned short) or to
- * QMIClientPool::registerUnsolicitedHandler):
+ * QMIClientPool::registerUnsolicitedHandler; notes/a7-voice/COMMCENTER-VOICE.md has the addresses):
  *
  *   request  0x20 SetAudioPath        TLV 0x10 downlink path (u16), 0x11 uplink path (u16)
  *   request  0x23 SetVolume           TLV 0x01 {u8 source, u8 gain}
@@ -43,7 +43,7 @@
  *     local DTMF queue and tone state move on (no tone is played: there is no AP path to play it
  *     into while the DSP owns the call).
  *
- * The bridge's side (what the CoreTelephony bridge calls):
+ * The bridge's side (what a5 calls; see notes/a7-voice/TO-a5.md):
  *
  *   vayu_voice_bb_local(service)       true if this module answers that service (0xE1, and only
  *                                      with vayu_call_bb=1); the bridge then allocates QMux client

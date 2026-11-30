@@ -7,7 +7,7 @@
  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
  */
 /*
- * VAYU, K7: the touch screen's samples into iOS's HID (sys/vayu_input.h). Scion's SweetHID publishes the
+ * VAYU, A-K7: the touch screen's samples into iOS's HID (sys/vayu_input.h). Scion's SweetHID publishes the
  * digitizer (SweetHIDTouch, an IOHIDEventService under IOResources, iokit/Kernel/arm/hid/SweetHID.cpp) that
  * backboardd takes the touches of; it wants panel pixels through sweet_hid_touch(). The vayu drivers of the 8796
  * line posted 0..65535 to hakios_touch_post_at() (bsd/dev/hakios.input.c, its /dev/hakios-touch queue and a
@@ -17,21 +17,24 @@
  *    dispatches are in the order the samples came;
  *  - 0..65535 -> pixels: (v * (W - 1) + 32767) / 65535, so 0 and 65535 are the first and the last pixel and the
  *    centre stays the centre; SweetHID maps the panel onto what SweetFramebuffer presents (the 1125x2436 canvas, or
- *    the panel itself with sweetfb_native=1) -- no crop or flip here (touch_flip= is the driver's, once);
+ *    the panel itself with sweetfb_native=1) -- no crop or flip here (touch_flip= is the driver's, once); with
+ *    vayu_fb_native_fix=1 the panel is the framebuffer's own size (vin_panel_size) and SweetHID's display is taken
+ *    from the same place, so a finger is one panel pixel of a panel-sized display;
  *  - SweetHID may start after the first sample (IOKit matching is not ordered with the VAYU hooks): until it is
  *    there the fingers' state is kept and nothing is dispatched; on the first sample after it, the fingers held
  *    down are given to it first (a DOWN each), so it never sees a MOVE or an UP without its DOWN;
  *  - vayu-ctl's touch/swipe/key (the loader's "oem touch") are registered here (vayu_ctl_set_input) and take the
- *    same path; buttons go to sweet_hid_key();
+ *    same path, and so do the PMIC keys (bsd/dev/vayu_buttons.c, buttons=1); buttons go to sweet_hid_key();
  *  - touch_log=1: every DOWN and UP, and one MOVE in 16, into the log (the live log on 5140 with usbnet_log=1);
  *    without it the first 16 events only. A line a minute either way: the counts.
  *
  * Boot-args (vayu27=1 for the hook): touchscreen=1 nvt_qup=1 (bsd/dev/vayu_nvt.c); vayu_hidtest=1: no hardware,
  * a synthetic DOWN / MOVE / MOVE (the same place: nothing) / UP of finger 0 and two fingers down and up, once SweetHID
  * is there, its dispatched collections counted -- "VAYU HIDTEST: PASS" when there are the 7 expected (QEMU); and the
- * firmware reader once on /fw/j20s_novatek_ts_fw02.bin of the root, if it is there.
+ * firmware reader once on /fw/j20s_novatek_ts_fw02.bin of the root, if it is there. vayu_fb_native_fix=1 (default 0):
+ * the panel's own size from the framebuffer for the 0..65535 -> pixels step (vin_panel_size).
  *
- * The K7 hook after devfs is this file's, one for all of it (sys/vayu_12377_abi.h: no order between hooks).
+ * The A-K7 hook after devfs is this file's, one for all of it (sys/vayu_12377_abi.h: no order between hooks).
  */
 /* (the kernel builds with warnings on and not as errors: these two are this file's errors -- run ak7-t2) */
 #pragma clang diagnostic error "-Wuninitialized"
@@ -56,6 +59,10 @@
 #include <sys/vayu_input.h>
 
 extern void IOSleep(unsigned int milliseconds);
+/* the display's geometry as AppleCLCD has it (iokit/Kernel/arm/SweetFramebuffer.cpp, vayu_fb_geometry): 0 before it has
+ * started. vayu_fb_native_fix=1 takes the panel's size from there, not from VAYU_PANEL_W/H (vin_panel_size). */
+extern int vayu_fb_geometry(uint64_t *phys, uint32_t *width, uint32_t *height, uint32_t *rowbytes, uint32_t *logical_w,
+    uint32_t *logical_h, int32_t *off_x, int32_t *off_y);
 
 static LCK_GRP_DECLARE(vin_lck_grp, "vayu-input");
 static LCK_MTX_DECLARE(vin_lock, &vin_lck_grp);
@@ -73,6 +80,10 @@ static struct {
 } vin_count;
 static const char *vin_source;
 static uint32_t vin_src_w, vin_src_h;
+/* the panel the framebuffer scans out: VAYU_PANEL_W/H, or what AppleCLCD says with vayu_fb_native_fix=1 (below) */
+static uint32_t vin_panel_w = VAYU_PANEL_W, vin_panel_h = VAYU_PANEL_H;
+static bool vin_panel_fix;              /* vayu_fb_native_fix=1 */
+static bool vin_panel_read;             /* the framebuffer has answered once */
 
 static int
 vin_pixel(uint32_t v, int size)
@@ -81,6 +92,31 @@ vin_pixel(uint32_t v, int size)
 		v = 65535;
 	}
 	return (int)(((uint64_t)v * (uint64_t)(size - 1) + 32767) / 65535);
+}
+
+/*
+ * vayu_fb_native_fix=1: the display is the panel's own size, so the 0..65535 of a sample are the pixels of the panel as
+ * AppleCLCD has it (iokit/Kernel/arm/SweetFramebuffer.cpp, vayu_fb_geometry) and not this file's constant -- one size for
+ * the display, the MDP's scanout and the digitizer. Asked until the framebuffer has started (the VAYU hooks have no order).
+ */
+static void
+vin_panel_size(void)
+{
+	uint64_t phys = 0;
+	uint32_t pw = 0, ph = 0, rowbytes = 0, lw = 0, lh = 0;
+	int32_t ox = 0, oy = 0;
+
+	if (vin_panel_read || vayu_fb_geometry(&phys, &pw, &ph, &rowbytes, &lw, &lh, &ox, &oy) == 0 || pw == 0 || ph == 0) {
+		return;
+	}
+	vin_panel_read = true;
+	if (pw == vin_panel_w && ph == vin_panel_h) {
+		return;
+	}
+	printf("VAYU TOUCH: the panel is %u x %u as the framebuffer scans it out (vayu_fb_native_fix=1), not %u x %u\n", pw,
+	    ph, vin_panel_w, vin_panel_h);
+	vin_panel_w = pw;
+	vin_panel_h = ph;
 }
 
 /* the fingers held down, to a SweetHID that has just appeared (vin_lock held) */
@@ -117,8 +153,11 @@ vayu_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, uint64_t
 		vin_count.bad++;
 		return;
 	}
-	px = vin_pixel(x, VAYU_PANEL_W);
-	py = vin_pixel(y, VAYU_PANEL_H);
+	if (vin_panel_fix) {
+		vin_panel_size();               /* (nothing after the framebuffer has answered) */
+	}
+	px = vin_pixel(x, (int)vin_panel_w);
+	py = vin_pixel(y, (int)vin_panel_h);
 
 	lck_mtx_lock(&vin_lock);
 	if (!vin_ready && sweet_hid_touch_ready()) {
@@ -194,7 +233,7 @@ vayu_input_touch_source(const char *name, uint32_t width, uint32_t height)
 	vin_src_w = width;
 	vin_src_h = height;
 	printf("VAYU TOUCH: source %s, %u x %u in its own units, to the %u x %u panel; the HID service %s\n", name, width,
-	    height, VAYU_PANEL_W, VAYU_PANEL_H, sweet_hid_touch_ready() ? "is there" : "is not there yet");
+	    height, vin_panel_w, vin_panel_h, sweet_hid_touch_ready() ? "is there" : "is not there yet");
 }
 
 /* ---- vayu-ctl's synthetic input (the loader's "oem touch", sys/vayu_ctl.h) ---- */
@@ -208,8 +247,8 @@ vin_ctl_post(uint32_t type, uint32_t which, uint32_t x, uint32_t y)
 static void
 vin_ctl_panel(uint32_t *width, uint32_t *height)
 {
-	*width = VAYU_PANEL_W;
-	*height = VAYU_PANEL_H;
+	*width = vin_panel_w;
+	*height = vin_panel_h;
 }
 
 static const struct vayu_ctl_input vin_ctl = { .post = vin_ctl_post, .panel_size = vin_ctl_panel };
@@ -311,6 +350,30 @@ vin_hidtest_thread(__unused void *arg, __unused wait_result_t wr)
 	}
 }
 
+#if DEVELOPMENT || DEBUG
+/* A one-shot gesture for a bench test with USB networking active. */
+static void
+vin_home_test_thread(void *arg, __unused wait_result_t wr)
+{
+	const unsigned int delay_seconds = (unsigned int)(uintptr_t)arg;
+	bool idle;
+
+	IOSleep(delay_seconds * 1000);
+	lck_mtx_lock(&vin_lock);
+	idle = vin_held == 0;
+	lck_mtx_unlock(&vin_lock);
+	if (!idle || !sweet_hid_touch_ready()) {
+		printf("VAYU HOME TEST: skipped (active touch or digitizer unavailable)\n");
+		return;
+	}
+
+	const uint64_t before = sweet_hid_touch_events();
+	printf("VAYU HOME TEST: sending one upward gesture\n");
+	vayu_ctl_home_swipe();
+	printf("VAYU HOME TEST: digitizer events during gesture: %llu\n", sweet_hid_touch_events() - before);
+}
+#endif
+
 /* the counts, a line a minute while a touch source runs */
 static void
 vin_status_thread(__unused void *arg, __unused wait_result_t wr)
@@ -324,7 +387,7 @@ vin_status_thread(__unused void *arg, __unused wait_result_t wr)
 	}
 }
 
-/* ---- the K7 hook ---- */
+/* ---- the A-K7 hook ---- */
 
 static void
 vayu_input_after_devfs(void)
@@ -334,6 +397,11 @@ vayu_input_after_devfs(void)
 	bool touch = vayu_arg("touchscreen");
 
 	vin_log = PE_parse_boot_argn("touch_log", &on, sizeof(on)) && on != 0;
+	on = 0;
+	vin_panel_fix = PE_parse_boot_argn("vayu_fb_native_fix", &on, sizeof(on)) && on != 0;
+	if (vin_panel_fix) {
+		vin_panel_size();               /* the framebuffer may start later: the first sample asks again */
+	}
 	if (touch || vayu_arg("usbctl")) {
 		vayu_ctl_set_input(&vin_ctl);
 	}
@@ -344,7 +412,17 @@ vayu_input_after_devfs(void)
 		return;
 	}
 	printf("VAYU TOUCH: into SweetHID's digitizer (%s now), %u x %u panel pixels%s\n",
-	    sweet_hid_touch_ready() ? "there" : "not there yet", VAYU_PANEL_W, VAYU_PANEL_H, vin_log ? ", every event logged" : "");
+	    sweet_hid_touch_ready() ? "there" : "not there yet", vin_panel_w, vin_panel_h,
+	    vin_log ? ", every event logged" : "");
+#if DEVELOPMENT || DEBUG
+	uint32_t home_delay = 0;
+
+	if (PE_parse_boot_argn("vayu_hidtest_home_after", &home_delay, sizeof(home_delay)) &&
+	    home_delay > 0 && home_delay <= 1200 &&
+	    kernel_thread_start(vin_home_test_thread, (void *)(uintptr_t)home_delay, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
+	}
+#endif
 	if (kernel_thread_start(vin_status_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}

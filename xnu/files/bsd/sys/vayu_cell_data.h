@@ -15,6 +15,9 @@ void vayu_cell_data_stop(void);
 void vayu_cell_data_registered(bool registered);
 /* NAS should poll promptly while registration/data setup is pending. */
 bool vayu_cell_data_pending(void);
+/* Sleepable probe thread requests a bounded counter read from the WDS owner. */
+bool vayu_cell_data_probe_stats(bool after);
+bool vayu_cell_data_observe_probes(bool after);
 #endif
 
 #endif /* _SYS_VAYU_CELL_DATA_H_ */

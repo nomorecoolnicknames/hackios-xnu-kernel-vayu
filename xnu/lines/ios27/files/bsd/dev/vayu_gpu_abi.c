@@ -7,12 +7,11 @@
  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
  */
 /*
- * VAYU, K8: the calls the service HakiosGPU makes (sys/vayu_gpu.h), on the vayu GPU alone. On the 8796 line they
+ * VAYU, A-K8: the calls the service HakiosGPU makes (sys/vayu_gpu.h), on the vayu GPU alone. On the 8796 line they
  * were bsd/dev/hakios.adreno.c's, redwood's Adreno 642L driver, which handed them to vayu_adreno.c's vayu_gpu_*()
  * while vayu's GPU was kept; that file's MMIO is another SoC's and is not in this tree. Here: the kept vayu GPU, or
  * "no GPU" -- not ready, no addresses, nothing mapped, every fence done (nothing will ever run), submissions refused.
  *
- * Origin: the iOS 16.5 line (tree 6a36d992) bsd/dev/hakios.adreno.c:3175-3560 (hakios_gpu_*, hakios_adreno_stop, gpu_log), only
  * the vayu branch of each.
  */
 #include <sys/param.h>

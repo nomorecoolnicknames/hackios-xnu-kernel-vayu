@@ -6,10 +6,9 @@
  * this tree; see APPLE_LICENSE at the top of the tree.
  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
  *
- * Origin: the iOS 16.5 line (tree 6a36d992) bsd/dev/vayu_mdp.c (the 8796 line, same authors), the read-only look (look(),
- * show_sspp(), dump(), the block offsets and register names). Ported to xnu-12377 by K5: the boot framebuffer's
+ * show_sspp(), dump(), the block offsets and register names). Ported to xnu-12377 by A-K5: the boot framebuffer's
  * address comes from the loader's hand-off (PE_current_console), not the constant 0x9c000000; a VAYU_HOOK start.
- * K5 2nd step: B's zero-copy scanout (vayu_mdp_scanout/unscanout, vayu_mdp_quiesce, B:349-405) behind vayu_mdp=2,
+ * A-K5 2nd step: B's zero-copy scanout (vayu_mdp_scanout/unscanout, vayu_mdp_quiesce, B:349-405) behind vayu_mdp=2,
  * with the state check of B's flip_test (B:217-226) before the first write and the quiesce registered with the loader
  * (loader_quiesce_register). B's copy-and-flip test (flip_test) is not brought: SweetFramebuffer's fb_zero is its test.
  */
@@ -30,18 +29,19 @@
  * with it on LM0, INTF1 and DSC0 active.
  *
  * vayu27=1 vayu_mdp=1: a thread looks vayu_mdp_delay seconds (default 2) after the hook (before the root), and 60 s
- * later again: CTL, SSPP, LM, PINGPONG and DSC blocks; then the one line the display tests need (K5): which source
+ * later again: CTL, SSPP, LM, PINGPONG and DSC blocks; then the one line the display tests need : which source
  * pipe fetches the framebuffer the kernel draws into ("VAYU MDP: scanout: vig_0 fetches the boot framebuffer ...: YES"),
  * and INTF1's frame counter over one second (the panel is being refreshed from it). Nothing is written; the MDP is
  * mapped only on the phone (/arm-io device_type "vayu"): QEMU has no SM8150 MMIO.
  * vayu27=1 vayu_mdp=2: the look as with 1, and the scanout of a frame of SweetFramebuffer's (fb_zero=1) is allowed:
- * VIG0's SRC0_ADDR, SRC_YSTRIDE0 and SRC_XY are pointed at a contiguous surface below 4 GB (the crop of a 1125x2436
- * picture to the panel's 1080x2400 centre), then CTL0's FLUSH bit 0 (VIG0), and the flush watched until the hardware
- * takes it at the next frame start (at most 50 ms); SRC_SIZE, OUT_SIZE, LM, DSC, INTF and the CTL routing are never
- * written. Before the first write VIG0 and CTL0 must still be as UEFI left them (run 033326 of the 8796 line): VIG0
- * fetches the boot framebuffer at the panel's size and stride, CTL0 has a layer on LM0 and INTF1 active; else nothing
- * is ever written. vayu_mdp_unscanout() and, on the way back to the loader, vayu_mdp_quiesce() put the boot
- * framebuffer, its stride and offset back.
+ * VIG0's SRC0_ADDR, SRC_YSTRIDE0 and SRC_XY are pointed at a contiguous surface below 4 GB (the crop of the frame to
+ * the panel: the panel's 1080x2400 inside a 1125x2436 one, or the whole of a native 1080x2400 one, x and y being where
+ * the panel's first pixel is inside the surface -- vayu_fb_native_fix's rule), then CTL0's FLUSH bit 0 (VIG0), and the
+ * flush watched until the hardware takes it at the next frame start (at most 50 ms); SRC_SIZE, OUT_SIZE, LM, DSC, INTF
+ * and the CTL routing are never written. Before the first write VIG0 and CTL0 must still be as UEFI left them (run
+ * 033326 of the 8796 line): VIG0 fetches the boot framebuffer at the panel's size and stride, CTL0 has a layer on LM0
+ * and INTF1 active; else nothing is ever written. vayu_mdp_unscanout() and, on the way back to the loader,
+ * vayu_mdp_quiesce() put the boot framebuffer, its stride and offset back.
  */
 #include <machine/machine_routines.h>
 #include <kern/clock.h>
@@ -236,7 +236,7 @@ static LCK_MTX_DECLARE(vayu_mdp_lock, &vayu_mdp_grp);   /* the scanout state; on
 static uint32_t boot_src0, boot_ystride0, boot_src_xy;  /* VIG0 as UEFI left it */
 static int scanout_state;                               /* 0 not looked at, 1 allowed, -1 refused for the run */
 static volatile bool flipped;                           /* VIG0 not on the boot framebuffer: quiesce puts it back */
-static uint32_t scanout_flips, scanout_late, scanout_restores;
+static uint32_t scanout_flips, scanout_late, scanout_restores, scanout_refused;
 
 /* vayu_crumb=1: sys/vayu_mdp.h */
 extern void loader_log_sync(void);              /* osfmk/arm64/loader_return.c */
@@ -273,7 +273,6 @@ vayu_crumb(const char *format, ...)
 	/*
 	 * vayu_crumb=2: and a pause where one may sleep (not on the way to the loader, not with interrupts off), so that
 	 * the live log on 5140 (bsd/dev/vayu_usbnet_ecm.c, which looks at the loader's log every 100 ms) has sent the line
-	 * before the step it names begins: a hang that takes the whole phone still leaves it on the host.
 	 */
 	if (crumb_on == 2 && ml_get_interrupts_enabled() && !ml_at_interrupt_context() && get_preemption_level() == 0) {
 		IOSleep(250);
@@ -358,13 +357,26 @@ scanout_allowed(void)
 }
 
 bool
-vayu_mdp_scanout(uint64_t phys, uint32_t stride, uint32_t x, uint32_t y)
+vayu_mdp_scanout(uint64_t phys, uint32_t stride, uint32_t src_w, uint32_t src_h, uint32_t x, uint32_t y)
 {
 	uint32_t waited = 0;
 	bool taken;
 
+	/*
+	 * VIG0's SRC_SIZE is the panel UEFI left there and is never written: it fetches fb_width x fb_height pixels from
+	 * (x, y) of a stride-wide surface. So the panel must lie inside the surface -- a crop that leaves it (a frame
+	 * smaller than the panel, or an offset of the presented size taken out of a frame that is already the panel's)
+	 * would show the panel's right and bottom columns and rows from the next row or from past the frame.
+	 */
 	if (phys == 0 || (phys & 0x3f) != 0 || stride < fb_width * 4 || stride > 0xffff || (stride & 0x3f) != 0 ||
 	    x > 0xffff || y > 0xffff) {
+		return false;
+	}
+	if (x + fb_width > src_w || y + fb_height > src_h) {
+		if (scanout_refused++ < 4) {
+			printf("vayu-mdp: 2: the panel %ux%u at (%u,%u) of a %ux%u stride %u surface does not fit in it: "
+			    "not scanned out\n", fb_width, fb_height, x, y, src_w, src_h, stride);
+		}
 		return false;
 	}
 	vayu_crumb("mdp: scanout %#llx stride %u at (%u,%u): the lock\n", phys, stride, x, y);

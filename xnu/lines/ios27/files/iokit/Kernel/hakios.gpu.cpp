@@ -7,12 +7,11 @@
  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
  */
 /*
- * Origin: the iOS 16.5 line (tree 6a36d992) iokit/Kernel/hakios.gpu.cpp (the 8796 daily line, 1b2dae9: the service the daily
- * 16.5's HakiosMetal opens). Ported to xnu-12377 (K8): the msm interface as it was (selectors, structures, error
+ * 16.5's HakiosMetal opens). Ported to xnu-12377 : the msm interface as it was (selectors, structures, error
  * codes); started by bsd/dev/vayu_adreno.c only when the Adreno 640 is kept (gpu=1 vayu_gpu=1, vayu27=1), so QEMU and
  * a run without them never see the service; the calls it makes are sys/vayu_gpu.h's.
  *
- * K8b, the GPU contract with SweetSurface and SweetFramebuffer (both on this branch):
+ * A-K8b, the GPU contract with SweetSurface and SweetFramebuffer (both on this branch):
  *  - 0x7e: a SweetSurface's pixels as a buffer (its own memory descriptor: a kernel buffer, or one contiguous run
  *    below 4 GB with vayu_surface_contig=1 -- what fb_zero's MDP scans out). The surface is held while the buffer is.
  *    A client's own memory with a surface around it (prepared, or a snapshot) is refused: kIOReturnUnsupported;
@@ -1006,7 +1005,7 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 		return kIOReturnNoMemory;
 	}
 	/*
-	 * (SPEC-K8, after macOS-uke 0008: a new write-combined buffer is not trusted to be out of the cache -- its pages
+	 * (SPEC-A-K8, after macOS-uke 0008: a new write-combined buffer is not trusted to be out of the cache -- its pages
 	 * have a write-back alias in the physical aperture on this kernel): cleaned and invalidated, before the client
 	 * has it, whatever its caching.
 	 */

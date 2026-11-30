@@ -224,6 +224,41 @@ static TUNABLE(uint32_t, gSwapWatch, "swap_watch", 0);
  */
 static TUNABLE(uint32_t, gMacLandscape, "macos_landscape", 0);
 static TUNABLE(uint32_t, gMacScale, "macos_scale", 1);
+/*
+ * macos_panel_native=1 (with macos_abi=1; default 0: the display is as above): the display macOS is told about is the
+ * panel as it is -- vayu's 1080 x 2400 upright, the boot framebuffer's size, whatever fbwidth/fbheight/fbscale say --
+ * and a frame is the panel's own picture: no turn, no scale, no crop (rows copied, fb_threads; fb_zero_native=1 below:
+ * not even that). Wins over macos_landscape=1. Landscape is then macOS's own display rotation, the angle System
+ * Settings > Displays > Rotation keeps as the Rotation of the display's entry in /Library/Preferences/
+ * com.apple.windowserver.displays.plist (DisplayAnyUserSets): SkyLight hands it to CoreAnimation as the display's
+ * orientation ([CAWindowServerDisplay setOrientation:], 90 = kCAWindowServerOrientation_LandscapeLeft, 270 =
+ * ..._LandscapeRight; 22F66 SkyLight 0x18532f744-0x18532f810), and CoreAnimation composites the desktop turned in its
+ * own last pass and swaps a portrait surface of the display's size, as for no rotation. That is because this driver
+ * says nothing of "SupportsRotation": CoreAnimation asks IOMobileFramebuffer for that property (QuartzCore
+ * 0x187c8ec10) and only with it true would a layer go to the display with a turn left for it to do (0x187a8a5d4),
+ * which the panel's display controller here cannot. The display's UUID there does not depend on its size: it is the
+ * MD5 of uname's machine ("iPhone10,3": A59A8CA4-05D5-6284-2C77-73D44D2025BD, QuartzCore 0x187c84088, as there is no
+ * "IOMFBUUID"). The HiDPI override (DisplayVendorID-610/DisplayProductID-756e6b6e) is not tied to a size either: its
+ * 2x mode is 540 x 1200, 1200 x 540 turned. The touch pointer is told the turn by macos_hid_rot (0: upright).
+ */
+static TUNABLE(uint32_t, gMacPanelNative, "macos_panel_native", 0);
+/*
+ * macos_display_edid=1 (with macos_abi=1; default 0: as before): the display says what it is and how big, the way every
+ * Mac display does -- an IODisplay below the framebuffer with the display's EDID (IODisplayEDID) and its
+ * DisplayVendorID/DisplayProductID. CoreDisplay looks for exactly that (22F66 CoreDisplay 0x181f65ca4: the first
+ * entry below that conforms to IODisplay; 0x181f65f74-0x181f66010 its DisplayVendorID, DisplayProductID, IODisplayEDID)
+ * and takes the image size from the EDID (0x181f67a40: bytes 21/22, cm). Without it the display is vendor 0x610 /
+ * product 'unkn' of no size, SkyLight's mode descriptions carry 2147483647 dpi (QEMU, macos_modes), and MonitorPanel's
+ * -[MPDisplay bucketizeDisplayModes] (0x1c595dfd4), stepping by a twelfth of 110 x height / dpi, never reaches the
+ * height of a display over 640 pixels high: ControlCenter, whose menu is built through it, took ~200 MB/s until
+ * jetsam killed it (phone aq39j-aq41d; QEMU 1080 x 2400 turned 90). The EDID is this panel's: 1080 x 2400, 70 x 154 mm
+ * (vayu's dtbo.img, panels j20s 36 02 0a and 42 02 0b: qcom,mdss-pan-physical-width/height-dimension), maker code
+ * "HKS" (0x2173, HakiOS: no maker's code borrowed), product 0x7679, name "vayu"; the Data volume's HiDPI override is
+ * filed under that pair (Overrides/DisplayVendorID-2173/DisplayProductID-7679).
+ */
+static TUNABLE(uint32_t, gMacDisplayEDID, "macos_display_edid", 0);
+#define kVayuDisplayVendor      0x2173          /* EDID maker "HKS" */
+#define kVayuDisplayProduct     0x7679
 
 /*
  * A recording of the screen, for a machine one cannot look at while it runs (the phone is
@@ -376,6 +411,13 @@ static TUNABLE(uint32_t, gCrop, "fb_crop", 1);
  * VIG0 is put back on the boot framebuffer. The surface shown is held until the next flip has been taken.
  */
 static TUNABLE(uint32_t, gFbZero, "fb_zero", 0);
+/*
+ * fb_zero_native=1 (with fb_zero=1, and a display of the panel's own size upright: macos_panel_native=1; default 0: the
+ * pool's surfaces are the 1125x2436 ones above): the display's own surfaces are of the panel's size -- 1080x2400 BGRA,
+ * one plane (some 10.4 MB of a frame's 12 MiB) -- and VIG0 fetches them from 0,0, the whole of each. macOS's
+ * frames, turned by its compositor or not, then reach the panel with no copy at all.
+ */
+static TUNABLE(uint32_t, gFbZeroNative, "fb_zero_native", 0);
 extern "C" bool vayu_mdp_scanout(uint64_t phys, uint32_t stride, uint32_t x, uint32_t y);
 extern "C" void vayu_mdp_unscanout(void);
 /* for the touch screen with fb_fit=1: { left, top, picture width, picture height, panel width, panel height } */
@@ -704,6 +746,7 @@ public:
 	uint32_t        fLayersShown;           /* which layers the last swap had a surface in */
 	MiniIOSurface * fScanoutShown;          /* fb_zero: the pool surface VIG0 fetches now (held), or NULL */
 	uint32_t        fScanoutFlips, fScanoutFails, fScanoutCopies;   /* fb_zero: frames flipped, flips not taken, frames copied */
+	uint32_t        fZeroWidth, fZeroHeight;        /* fb_zero: the size of the pool's surfaces (fb_zero_native: the panel's) */
 	bool            fGraphics;              /* the text console has been told to stop */
 	/*
 	 * A frame goes to the panel when the GPU is done with it: a thread of ours waits for that
@@ -802,6 +845,8 @@ public:
 	void drawLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst);
 	void drawLayerTurned(MiniIOSurface * s, const int32_t * src, const int32_t * dst);
 	bool            fTurned;                /* macos_landscape: the display is the panel turned a quarter turn */
+	bool            fDisplayChild;          /* macos_display_edid: the IODisplay below this one is published */
+	void publishDisplay(void);
 	void drawRows(const struct RowJob * job, int32_t y0, int32_t y1, uint32_t * blendRow);
 	static void helperMain(void * self, wait_result_t result);
 	/* the scaling shared out (fb_threads): fThreads drawers, the presenter and fThreads - 1 helpers */
@@ -892,6 +937,9 @@ IOMobileFramebuffer::publishModes(void)
 			setProperty("DisplayAttributes", attrs);
 			attrs->release();
 		}
+		if (gMacDisplayEDID != 0) {
+			publishDisplay();
+		}
 	}
 	OSSafeReleaseNULL(timings);
 	OSSafeReleaseNULL(colors);
@@ -902,11 +950,99 @@ IOMobileFramebuffer::publishModes(void)
 }
 
 /*
+ * (macos_display_edid=1) the panel's EDID 1.4, 128 bytes: maker "HKS", product 0x7679, 2021, digital 8 bits a colour,
+ * 7 x 15 cm, sRGB primaries, one detailed timing -- 1080 x 2400 active, 70 x 154 mm, 60 Hz (the blanking chosen: the
+ * panel's own is the DSI controller's business) -- and the name "vayu"; the checksum made here.
+ */
+static void
+vayuEDID(uint8_t e[128], uint32_t width, uint32_t height, uint32_t hz)
+{
+	static const uint8_t head[8] = { 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00 };
+	static const uint8_t srgb[10] = { 0xee, 0x91, 0xa3, 0x54, 0x4c, 0x99, 0x26, 0x0f, 0x50, 0x54 };
+	const uint32_t hblank = 160, vblank = 40, hmm = 70, vmm = 154;
+	uint32_t clock = (uint32_t)(((uint64_t)(width + hblank) * (height + vblank) * hz) / 10000);      /* 10 kHz */
+	uint8_t * d = e + 54;
+	uint8_t sum = 0;
+
+	bzero(e, 128);
+	memcpy(e, head, 8);
+	e[8] = kVayuDisplayVendor >> 8;
+	e[9] = kVayuDisplayVendor & 0xff;
+	e[10] = kVayuDisplayProduct & 0xff;
+	e[11] = kVayuDisplayProduct >> 8;
+	e[17] = 2021 - 1990;
+	e[18] = 1;
+	e[19] = 4;
+	e[20] = 0xa0;                           /* digital, 8 bits a colour */
+	e[21] = (hmm + 5) / 10;                 /* cm */
+	e[22] = (vmm + 5) / 10;
+	e[23] = 120;                            /* gamma 2.2 */
+	e[24] = 0x06;                           /* sRGB default, the preferred timing is the native one */
+	memcpy(e + 25, srgb, 10);
+	for (int i = 38; i < 54; i++) {
+		e[i] = 0x01;                    /* no standard timings */
+	}
+	d[0] = clock & 0xff;
+	d[1] = (clock >> 8) & 0xff;
+	d[2] = width & 0xff;
+	d[3] = hblank & 0xff;
+	d[4] = (uint8_t)(((width >> 8) << 4) | (hblank >> 8));
+	d[5] = height & 0xff;
+	d[6] = vblank & 0xff;
+	d[7] = (uint8_t)(((height >> 8) << 4) | (vblank >> 8));
+	d[8] = 40;                              /* h front porch */
+	d[9] = 40;                              /* h sync */
+	d[10] = (10 << 4) | 4;                  /* v front porch, v sync */
+	d[12] = hmm & 0xff;
+	d[13] = vmm & 0xff;
+	d[14] = (uint8_t)(((hmm >> 8) << 4) | (vmm >> 8));
+	d[17] = 0x1e;                           /* digital separate sync, both positive */
+	d = e + 72;                             /* the display's name */
+	d[3] = 0xfc;
+	memcpy(d + 5, "vayu\n        ", 13);       /* 13 bytes: the name, a line feed, spaces */
+	for (int k = 90; k <= 108; k += 18) {
+		e[k + 3] = 0x10;                /* dummy descriptors */
+	}
+	for (int i = 0; i < 127; i++) {
+		sum += e[i];
+	}
+	e[127] = (uint8_t)(0x100 - sum);
+}
+
+void
+IOMobileFramebuffer::publishDisplay(void)
+{
+	IODisplay * display;
+	OSData * edid;
+	uint8_t e[128];
+
+	if (fDisplayChild) {
+		return;
+	}
+	vayuEDID(e, fWidth, fHeight, 60);       /* the display macOS is told of (the panel as it is: macos_panel_native=1) */
+	edid = OSData::withBytes(e, sizeof(e));
+	display = OSTypeAlloc(IODisplay);
+	if (edid != NULL && display != NULL && display->init() && display->attach(this)) {
+		display->setName("display0");
+		display->setProperty("IODisplayEDID", edid);
+		display->setProperty("DisplayVendorID", (unsigned long long)kVayuDisplayVendor, 32);
+		display->setProperty("DisplayProductID", (unsigned long long)kVayuDisplayProduct, 32);
+		display->registerService();
+		fDisplayChild = true;
+		IOLog("MiniIOMobileFramebuffer: macos_display_edid=1: IODisplay display0, vendor %#x product %#x, EDID %ux%u "
+		    "70 x 154 mm (%u x %u cm)\n", kVayuDisplayVendor, kVayuDisplayProduct, fWidth, fHeight, e[21], e[22]);
+	}
+	OSSafeReleaseNULL(display);
+	OSSafeReleaseNULL(edid);
+}
+
+/*
  * vayu_fbthumb (bsd/dev/vayu_fbthumb.c): the buffer on scanout, the panel's memory. With fb_zero=1 a frame flipped onto
  * the panel without a copy is not in it: the thumbnail is then of what was copied there last.
  */
 static IOMobileFramebuffer * gThumbFB;
 extern "C" void vayu_fbthumb_start(void);
+extern "C" void vayu_eyes_start(void);
 extern "C" int hakios_fb_scanned(uintptr_t * base, uint32_t * width, uint32_t * height, uint32_t * rowbytes, unsigned * index);
 extern "C" int
 hakios_fb_scanned(uintptr_t * base, uint32_t * width, uint32_t * height, uint32_t * rowbytes, unsigned * index)
@@ -961,6 +1097,7 @@ IOMobileFramebuffer::start(IOService * provider)
 	fRowBytes = vinfo.v_rowbytes;
 	gThumbFB = this;
 	vayu_fbthumb_start();   /* vayu_fbthumb=N: a thumbnail of the panel in the log every N seconds (bsd/dev/vayu_fbthumb.c) */
+	vayu_eyes_start();      /* vayu_eyes=1: the bench's taps and pictures over TCP 5142 (bsd/dev/vayu_eyes.c) */
 	fWidth = gFBWidth ? gFBWidth : fPanelWidth;
 	fHeight = gFBHeight ? gFBHeight : fPanelHeight;
 	if (gFBScale != 0 && gFBScale != kFBDefaultScale) {
@@ -979,7 +1116,12 @@ IOMobileFramebuffer::start(IOService * provider)
 			}
 		}
 	}
-	if (hakios_macos_abi != 0 && gMacLandscape != 0) {
+	if (hakios_macos_abi != 0 && gMacPanelNative != 0) {
+		fWidth = fPanelWidth;
+		fHeight = fPanelHeight;
+		IOLog("MiniIOMobileFramebuffer: macos_panel_native=1: the display is the %ux%u panel as it is%s; landscape is "
+		    "macOS's own display rotation\n", fWidth, fHeight, gMacLandscape != 0 ? " (macos_landscape=1 not taken)" : "");
+	} else if (hakios_macos_abi != 0 && gMacLandscape != 0) {
 		uint32_t scale = gMacScale >= 1 && gMacScale <= 4 ? gMacScale : 1;
 
 		fTurned = true;
@@ -987,6 +1129,20 @@ IOMobileFramebuffer::start(IOService * provider)
 		fHeight = fPanelWidth / scale;
 		IOLog("MiniIOMobileFramebuffer: macos_landscape=1: the display is %ux%u (macos_scale=%u), turned onto the "
 		    "%ux%u panel\n", fWidth, fHeight, scale, fPanelWidth, fPanelHeight);
+	}
+	fZeroWidth = 1125;
+	fZeroHeight = 2436;
+	if (gFbZero != 0 && gFbZeroNative != 0) {
+		if (!fTurned && fWidth == fPanelWidth && fHeight == fPanelHeight) {
+			fZeroWidth = fWidth;
+			fZeroHeight = fHeight;
+			MiniIOSurfaceScanoutSize(fZeroWidth, fZeroHeight);
+			IOLog("MiniIOMobileFramebuffer: fb_zero_native=1: the scanout pool's surfaces are the display's %ux%u, "
+			    "fetched whole from 0,0\n", fZeroWidth, fZeroHeight);
+		} else {
+			IOLog("MiniIOMobileFramebuffer: fb_zero_native=1 not taken: the display %ux%u%s is not the %ux%u panel as it "
+			    "is (macos_panel_native=1)\n", fWidth, fHeight, fTurned ? " turned" : "", fPanelWidth, fPanelHeight);
+		}
 	}
 	fColumn = IONewZero(uint32_t, fPanelWidth);
 	fColumnWeight = IONewZero(uint16_t, fPanelWidth);
@@ -1818,7 +1974,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, uint3
 	uint64_t zero_phys = 0;
 	uint32_t zero_stride = 0;
 	bool zero = gFbZero && surfaces[0] != NULL && swapWord(swap, SWAP_SURFACE(1)) == 0 && swapWord(swap, SWAP_SURFACE(2)) == 0 &&
-	    swapWord(swap, SWAP_SURFACE(3)) == 0 && surfaces[0]->info.width == 1125 && surfaces[0]->info.height == 2436 &&
+	    swapWord(swap, SWAP_SURFACE(3)) == 0 && surfaces[0]->info.width == fZeroWidth && surfaces[0]->info.height == fZeroHeight &&
 	    MiniIOSurfaceScanout(surfaces[0], &zero_phys, &zero_stride);
 	uint64_t (*panel_next)(uint64_t) = os_atomic_load(&hakios_vsync_next, acquire);
 
@@ -1946,7 +2102,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, uint3
 				fGraphics = true;
 				PE_initialize_console(NULL, kPEGraphicsMode);
 			}
-			if (vayu_mdp_scanout(zero_phys, zero_stride, (1125 - 1080) / 2, (2436 - 2400) / 2)) {
+			if (vayu_mdp_scanout(zero_phys, zero_stride, (fZeroWidth - fPanelWidth) / 2, (fZeroHeight - fPanelHeight) / 2)) {
 				MiniIOSurface * was = fScanoutShown;
 
 				s->retain();
@@ -1956,7 +2112,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, uint3
 				}
 				if (fScanoutFlips++ == 0) {
 					IOLog("MiniIOMobileFramebuffer: fb_zero: surface %u flipped onto the panel, no copy (phys 0x%llx, %u a row, "
-					    "the centre 1080x2400)\n", sid, zero_phys, zero_stride);
+					    "the centre %ux%u of %ux%u)\n", sid, zero_phys, zero_stride, fPanelWidth, fPanelHeight, fZeroWidth,
+					    fZeroHeight);
 				}
 				continue;
 			}
@@ -2908,6 +3065,7 @@ OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);     /* (the class: Mi
  * Which processes then get a device, and what the macOS plug-in is, is the plug-in's business.
  */
 OSDefineMetaClassAndStructors(IOAccelerator, IOAcceleratorES);
+OSDefineMetaClassAndStructors(IODisplay, IOService);
 
 static void
 publishAccelerator(IOService * provider)

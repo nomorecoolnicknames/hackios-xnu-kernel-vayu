@@ -7,7 +7,7 @@
  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
  */
 /*
- * VAYU, K6: where storage and the USB network start (sys/vayu_storage.h). One hook per phase, so that the order
+ * VAYU, A-K6: where storage and the USB network start (sys/vayu_storage.h). One hook per phase, so that the order
  * of the steps is this file's and not the link order of their files (sys/vayu_12377_abi.h: within a phase hooks
  * run in link order). The UFS block devices themselves are registered before the root by bsd/dev/vayu_ufs.c's own
  * hook (rd=ufsroot0 needs them then); their /dev nodes come here, first. The NBD disks after the interfaces: their thread waits for nbd_if= anyway, but an interface

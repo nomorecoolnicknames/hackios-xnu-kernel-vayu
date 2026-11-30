@@ -26,7 +26,6 @@
  * new TRBs), but with one data TRB per cache line, a link TRB beside it (sys/vayu_usbnet.h): the memory
  * is write-back on 12377 and each line is written by one side at a time.
  *
- * Origin: the iOS 16.5 line's NBD branch (d0e149d) bsd/dev/vayu_usbnet_ecm.c (the 8796 line). Ported to xnu-12377 (K6): the ring
  * layout above; a frame whose length is a multiple of 512 gets one byte of padding instead of a chained
  * zero-length TRB (as Linux's u_ether.c does for a gadget without ZLP: the Ethernet receiver goes by the IP
  * length), so a frame is always one TRB; en2's publication to configd is a hook (vayu_usbnet_set_publisher),

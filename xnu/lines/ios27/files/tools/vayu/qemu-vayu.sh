@@ -3,8 +3,7 @@
 # xnuloader (scion-kernel 1950dc78, platform qemu-virt: ADT, virtual-timer-intid 27, PL011) and legacy's hello as the ramdisk.
 # Serial log: qemu-vayu.log next to this script.
 T=$(cd "$(dirname "$0")" && pwd); K=$(readlink -f "$1"); SECS=${2:-90}; CMD=${3:-"cpus=1 -v serial=3 debug=0x8"}
-# env: QEMU_PREFIX (where QEMU 9.2 is installed, default /usr), USERLAND (a directory with the hello ramdisk)
-Q=${QEMU_PREFIX:-/usr}; L=$T/sk-loader/xnuloader; U=${USERLAND:?USERLAND= a directory with hello, the ramdisk}
+Q=/mnt/forge/vlad/hakios/env/qemu; L=$T/sk-loader/xnuloader; U=/mnt/forge/vlad/hakios/legacy/userland
 W=$(mktemp -d /tmp/qemu-vayu.XXXXXX); mkdir -p $W/esp/EFI/BOOT
 cp $L/loader.efi $W/esp/EFI/BOOT/BOOTAA64.EFI; cp $Q/share/qemu/edk2-arm-vars.fd $W/vars.fd
 python3 $L/mkpayload.py --no-version -o $W/payload.bin kernel=$K ramdisk=$U/hello --cmdline "$CMD" >/dev/null || exit 1

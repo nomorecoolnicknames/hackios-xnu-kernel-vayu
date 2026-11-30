@@ -1,9 +1,6 @@
 /*
  * vayu IPA QMI service 0x31: the modem-facing IPA 4.1 handshake, in stages.
  *
- * vayu_ipa_flt_ack=1 (INSTALL_FILTER_RULE answered): from this repository's branch snatch, commit 640c7df, which
- * followed kiwiiiii-eth/hakios-xnu-kernel's hakios.mpss.c (commit b47c5df2); rewritten for this tree.
- *
  * 0641 proved the ordering requirement: WDS Start crashes the modem at
  * ipa_ipfltr.init_done when this handshake has not happened. This client sends the exact
  * vayu-r-oss INIT_MODEM_DRIVER layout, waits for its answer and then sends INIT_COMPLETE.
@@ -131,12 +128,31 @@
  *                 173 bytes. The reply's TLV 0x11 rule_id = a 1-byte count, then the ids (u32), at most
  *                 MAX_NUM_Q6_RULE (35) as Linux. A request of another shape: success with no ids. The
  *                 request is printed (its first 96 bytes) as 0x27/0x24 are.
+ * c-cell, after hackios-raphael (same SM8150: 0x22 only once 0x21 answered, 0x20 and 0x35 came):
+ *   vayu_ipa_strict_uc_ready=N (default 0: the gate above). The old ipa_uc_ready() is true on a 0x35 *or*
+ *                 when the AP itself asked skip_uc_load=1 -- a request, not a state, and on vayu nobody
+ *                 loaded the uC then (o-series). N keeps "asked", "0x35" and "uC hardware" apart and makes
+ *                 vayu_ipa_ready(), the gate of WDS Start, want: 1 the modem's 0x35 answered, 2 the uC's
+ *                 own INIT_COMPLETED read from its shared area (needs vayu_ipa_uc_watch=1 when
+ *                 vayu_ipa_uc_skip=1), 3 both. Independent of vayu_ipa_ready_mainline, which still
+ *                 decides when 0x22 is sent. One "S2 UC STATE" line names all three after the attempts,
+ *                 when the gate opens and every 30 s while it holds a ready handshake back.
+ *   vayu_ipa_uc_counter_notify=1 (default 0): once INIT_MODEM_DRIVER was answered with success and the
+ *                 modem's 0x35 was answered, in either order, the IPA thread sends the uC DEBUG_GET_INFO
+ *                 of stock ipa3_uc_map_cntr_reg_notify() (vayu_ipa.c has the details): what vayu-r-oss
+ *                 does on IPA 4.1 at exactly that point (ipa_qmi_service.c:285-293, 1609-1616). Without
+ *                 a 0x35 it never runs; with skip_uc_load=1 the modem sends none, so it does not either.
  * vayu_ipa_smp2p_watch / vayu_ipa_smp2p_mainline are in vayu_ipa.c. Lines say what they are:
  * "S1 SMP2P" now names item 428 as ours and 435 as the modem's.
+ *
+ * vayu_ipa_filter_accept=1 (default 0): decode/cache 0x23 in the downstream
+ * modem-owned embedded-pipe model. ex2 omits response IDs; invalid requests
+ * get no reply, like downstream. Logging runs on the IPA thread after send.
  *
  * It does not configure GSI rings or carry packets. Those belong to vayu_ipa_data.c.
  */
 #include <kern/clock.h>
+#include <kern/locks.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -146,9 +162,11 @@
 #include <sys/hakios.qmi.h>
 #include <sys/hakios.qrtr.h>
 #include <sys/systm.h>
+#include <sys/sysctl.h>
 #include <sys/vayu_ipa.h>
 #include <sys/vayu_ipa_data.h>
 #include <sys/vayu_ipa_qmi.h>
+#include <sys/vayu_ipa_flt.h>
 #include <sys/vayu_pas.h>
 
 extern void loader_log_putc(char c);
@@ -205,8 +223,19 @@ static uint32_t qmi_try;
 static uint32_t qmi_seq;
 /* a11-qmi switches (see the top of this file). qmi_skip_uc < 0: TLV 0x18 absent. */
 static uint32_t qmi_ready_mainline, qmi_order, qmi_dump, qmi_vendor_acks, qmi_filter_ack;
+static uint32_t qmi_filter_accept;
+static uint32_t qmi_init_diag;
+static void ipa_probe(void);
 static int32_t qmi_skip_uc = -1;
 static volatile bool driver_complete_acked;    /* 0x35 answered and the answer sent without an error */
+/* c-cell vayu_ipa_strict_uc_ready (see the top of this file): 0 the old gate, 1 0x35, 2 the uC's own
+ * INIT_COMPLETED, 3 both. */
+static uint32_t qmi_strict_uc;
+/* Work the QRTR receive callback must not do itself (GSI commands, uC polls): the IPA thread does it. */
+static volatile bool wan_due;
+/* vayu_ipa_uc_counter_notify=1: once both the 0x21 answer and 0x35 are in (stock: either order). */
+static uint32_t qmi_counter_notify;
+static bool counter_notified;
 
 /* The last 0x21 answer, so the sequence's SUMMARY can say answered/silent and with what result
  * even when the reply was an error (ipa_init_modem_driver() only keeps init_done on success). */
@@ -506,6 +535,105 @@ ipa_init_request(struct vayu_ipa_init_req *req)
 	req->hw_drop_stats_table_size = 0x20;
 }
 
+static char ipa_qmi_init_dump[8192];
+static size_t ipa_qmi_init_dump_used;
+static LCK_GRP_DECLARE(ipa_qmi_dump_group, "vayu-ipa-qmi-dump");
+static LCK_MTX_DECLARE(ipa_qmi_dump_lock, &ipa_qmi_dump_group);
+
+static void ipa_dump_say(const char *format, ...) __printflike(1, 2);
+static void
+ipa_dump_say(const char *format, ...)
+{
+	char line[256];
+	va_list list;
+
+	va_start(list, format);
+	vsnprintf(line, sizeof(line), format, list);
+	va_end(list);
+	lck_mtx_lock(&ipa_qmi_dump_lock);
+	if (strlen(line) < sizeof(ipa_qmi_init_dump) - ipa_qmi_init_dump_used) {
+		memcpy(ipa_qmi_init_dump + ipa_qmi_init_dump_used, line, strlen(line) + 1);
+		ipa_qmi_init_dump_used += strlen(line);
+	}
+	lck_mtx_unlock(&ipa_qmi_dump_lock);
+	say("%s", line);
+}
+
+static int
+ipa_qmi_init_dump_sysctl SYSCTL_HANDLER_ARGS
+{
+	int error;
+
+	lck_mtx_lock(&ipa_qmi_dump_lock);
+	error = sysctl_handle_string(oidp, ipa_qmi_init_dump, sizeof(ipa_qmi_init_dump), req);
+	lck_mtx_unlock(&ipa_qmi_dump_lock);
+	return error;
+}
+SYSCTL_PROC(_kern, OID_AUTO, vayu_ipa_qmi_init_dump, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, ipa_qmi_init_dump_sysctl, "A", "First encoded IPA INIT request and TLVs");
+
+static uint32_t
+ipa_dump_le(const uint8_t *bytes, unsigned n)
+{
+	uint32_t value = 0;
+
+	for (unsigned i = 0; i < n; i++) value |= (uint32_t)bytes[i] << (8 * i);
+	return value;
+}
+
+/* Decode the encoded packet, rather than the C request's padding and valid flags. */
+static bool
+ipa_dump_tlvs(const uint8_t *bytes, size_t length)
+{
+	static const struct {
+		uint8_t type, size;
+		const char *name;
+	} fields[] = {
+		{ 0x10, 4, "platform_type" }, { 0x11, 8, "hdr start/end" },
+		{ 0x12, 8, "v4 route start/count" }, { 0x13, 8, "v6 route start/count" },
+		{ 0x14, 4, "v4 filter start" }, { 0x15, 4, "v6 filter start" },
+		{ 0x16, 8, "modem memory start/size" }, { 0x17, 4, "ctrl endpoint" },
+		{ 0x18, 1, "skip_uc_load/is_ssr_bootup" }, { 0x19, 8, "hdr proc ctx start/end" },
+		{ 0x1a, 8, "zip start/end" }, { 0x1b, 8, "v4 hash route start/count" },
+		{ 0x1c, 8, "v6 hash route start/count" },
+		{ 0x1d, 4, "v4 hash filter start" }, { 0x1e, 4, "v6 hash filter start" },
+		{ 0x1f, 4, "quota base" }, { 0x20, 4, "quota size" },
+		{ 0x21, 4, "drop base" }, { 0x22, 4, "drop size" },
+	};
+	uint32_t seen = 0;
+
+	if (length < 7 || bytes[0] != QMI_REQUEST || ipa_dump_le(bytes + 3, 2) != VAYU_IPA_INIT_MODEM_DRIVER ||
+	    ipa_dump_le(bytes + 5, 2) != length - 7) {
+		ipa_dump_say("vayu-ipa-qmi: S2 TLV 0x21: INVALID header/length %lu\n", (unsigned long)length);
+		return false;
+	}
+	for (size_t at = 7; at < length;) {
+		if (length - at < 3) return false;
+		unsigned type = bytes[at], size = ipa_dump_le(bytes + at + 1, 2), field;
+
+		at += 3;
+		if (size > length - at) {
+			ipa_dump_say("vayu-ipa-qmi: S2 TLV 0x21: TRUNCATED type %#x size %u at %lu\n",
+			    type, size, (unsigned long)at);
+			return false;
+		}
+		for (field = 0; field < sizeof(fields) / sizeof(fields[0]); field++) {
+			if (fields[field].type == type) break;
+		}
+		if (field == sizeof(fields) / sizeof(fields[0]) || fields[field].size != size || (seen & (1u << field))) {
+			ipa_dump_say("vayu-ipa-qmi: S2 TLV 0x21: UNKNOWN/wrong size/duplicate type %#x size %u\n", type, size);
+			return false;
+		}
+		seen |= 1u << field;
+		ipa_dump_say("vayu-ipa-qmi: S2 TLV 0x21 +%lu type %#x size %u %s = %#x/%#x\n", (unsigned long)(at - 3),
+		    type, size, fields[field].name, ipa_dump_le(bytes + at, size == 1 ? 1 : 4),
+		    size == 8 ? ipa_dump_le(bytes + at + 4, 4) : 0);
+		at += size;
+	}
+	ipa_dump_say("vayu-ipa-qmi: S2 TLV 0x21: END fields %#x TLV 0x18 %s\n", seen, seen & (1u << 8) ? "present" : "absent");
+	return true;
+}
+
 /* Returns true when the modem answered success. */
 static bool
 ipa_init_modem_driver(void)
@@ -536,29 +664,63 @@ ipa_init_modem_driver(void)
 			    vayu_ipa_init_req_ei, &req, bytes, sizeof(bytes));
 
 			dumped = true;
-			say("vayu-ipa-qmi: S2 DUMP 0x21: %d bytes (header 7 + TLVs), transaction %#x, to node %u port %u\n",
+			ipa_dump_say("vayu-ipa-qmi: S2 DUMP 0x21: %d bytes (header 7 + TLVs), transaction %#x, to node %u port %u\n",
 			    length, (unsigned)txn.id, ipa_node, ipa_port);
-			for (int at = 0; at < length; at += 32) {
-				char hex[3 * 32 + 1];
-				int used = 0;
+			if (length > 0 && length <= (int)sizeof(bytes)) {
+				(void)ipa_dump_tlvs(bytes, (size_t)length);
+				for (int at = 0; at < length; at += 32) {
+					char hex[3 * 32 + 1];
+					int used = 0;
 
-				for (int i = at; i < length && i < at + 32; i++) {
-					used += snprintf(hex + used, sizeof(hex) - (size_t)used, "%02x ", bytes[i]);
+					for (int i = at; i < length && i < at + 32; i++) {
+						used += snprintf(hex + used, sizeof(hex) - (size_t)used, "%02x ", bytes[i]);
+					}
+					ipa_dump_say("vayu-ipa-qmi: S2 DUMP 0x21 +%03d: %s\n", at, hex);
 				}
-				say("vayu-ipa-qmi: S2 DUMP 0x21 +%03d: %s\n", at, hex);
 			}
 		}
 	}
+	static bool diag5_timeout_taken;
+	bool diag5 = vayu_ipa_diag5_enabled() && !diag5_timeout_taken;
+	static bool snapshot_taken;
+	static bool observe_taken;
+	bool snapshot = qmi_init_diag != 0 && !snapshot_taken;
+	bool observe = false;
+
+	if (!observe_taken) {
+		observe_taken = true;
+		observe = vayu_ipa_init_observe_start(qmi_timeout_ms);
+	}
+
+	if (snapshot) {
+		snapshot_taken = true;
+		vayu_ipa_init_snapshot("before first 0x21");
+	}
+	if (diag5) vayu_ipa_diag5_snapshot("before first 0x21 timeout");
 	started = now_ms();
 	ret = qmi_send_request(&ipa_qmi, &to, &txn, VAYU_IPA_INIT_MODEM_DRIVER, 256, vayu_ipa_init_req_ei, &req);
 	if (ret < 0) {
 		qmi_txn_cancel(&txn);
+		if (observe) vayu_ipa_init_observe_end(ret);
 		say("vayu-ipa-qmi: S2 INIT_MODEM_DRIVER: ERROR send %d\n", ret);
+		vayu_ipa_tl("0x21 INIT_MODEM_DRIVER: send ERROR %d", ret);
 		return false;
 	}
+	vayu_ipa_tl("0x21 INIT_MODEM_DRIVER sent (TLV 0x18 %s)", req.is_ssr_bootup_valid ?
+	    (req.is_ssr_bootup ? "= 1" : "= 0") : "absent");
 	ret = hakios_qmi_txn_wait_ms(&txn, qmi_timeout_ms);
+	if (observe) vayu_ipa_init_observe_end(ret);
+	if (snapshot) {
+		vayu_ipa_init_snapshot("after first 0x21 wait");
+	}
+	if (diag5) vayu_ipa_diag5_snapshot(ret == -ETIMEDOUT ? "after first 0x21 timeout" : "after 0x21 reply");
 	if (ret == -ETIMEDOUT) {
+		if (diag5) {
+			diag5_timeout_taken = true;
+			ipa_probe();
+		}
 		say("vayu-ipa-qmi: S2 INIT_MODEM_DRIVER: TIMEOUT no reply in %u ms (restricted %#x)\n", qmi_timeout_ms, o);
+		vayu_ipa_tl("0x21 INIT_MODEM_DRIVER: TIMEOUT after %u ms", qmi_timeout_ms);
 		return false;
 	}
 	if (ret < 0) {
@@ -568,6 +730,9 @@ ipa_init_modem_driver(void)
 	init_answered = true;
 	init_result = resp.result.result;
 	init_error = resp.result.error;
+	vayu_ipa_tl("0x21 INIT_MODEM_DRIVER answered: result %u error %u after %llu ms, init pending %s%u",
+	    (unsigned)resp.result.result, (unsigned)resp.result.error, now_ms() - started,
+	    resp.modem_driver_init_pending_valid ? "" : "-", resp.modem_driver_init_pending);
 	if (resp.result.result != 0 || resp.result.error != 0) {
 		say("vayu-ipa-qmi: S2 INIT_MODEM_DRIVER: ERROR result %u error %u after %llu ms\n",
 		    (unsigned)resp.result.result, (unsigned)resp.result.error, now_ms() - started);
@@ -608,6 +773,7 @@ ipa_probe(void)
 		return;
 	}
 	ret = hakios_qmi_txn_wait_ms(&txn, 1000);
+	vayu_ipa_diag5_probe_result(ret, resp.result.result, resp.result.error);
 	/*
 	 * k18 printed "ERROR (nothing back ...)" here for every reply that came back: the wait
 	 * returns the number of bytes decoded (hakios.qmi.h: "not negative: the bytes decoded"),
@@ -969,6 +1135,39 @@ ipa_uc_ready(void)
 	return driver_complete_acked || qmi_skip_uc == 1;
 }
 
+/*
+ * vayu_ipa_strict_uc_ready: the three facts ipa_uc_ready() folds into one, kept apart --
+ *   asked:   the AP sent TLV 0x18 = 1 (skip_uc_load); a request, not a state of the uC;
+ *   0x35:    the modem's MODEM_INIT_CMPLT came and was answered (driver_complete_acked);
+ *   uC hw:   the uC's own INIT_COMPLETED was read from its shared area (vayu_ipa_uc_hw_ready()).
+ * Only the last two can make the gate true. Used by vayu_ipa_ready() alone: the 0x22 hold of
+ * vayu_ipa_ready_mainline=2 keeps ipa_uc_ready().
+ */
+static bool
+ipa_uc_ready_strict(void)
+{
+	bool modem = driver_complete_acked, hw = vayu_ipa_uc_hw_ready();
+
+	switch (qmi_strict_uc) {
+	case 1: return modem;
+	case 2: return hw;
+	case 3: return modem && hw;
+	default: return ipa_uc_ready();
+	}
+}
+
+static void
+ipa_uc_state_line(const char *when)
+{
+	say("vayu-ipa-qmi: S2 UC STATE (%s): skip_uc_load asked %s (TLV 0x18 %s), 0x35 %s, uC hardware INIT_COMPLETED %s; "
+	    "vayu_ipa_strict_uc_ready=%u wants %s\n", when, qmi_skip_uc == 1 ? "yes" : "no",
+	    qmi_skip_uc < 0 ? "absent" : qmi_skip_uc ? "= 1" : "= 0",
+	    driver_complete_acked ? "answered" : driver_complete ? "seen, answer NOT sent" : "not seen",
+	    vayu_ipa_uc_hw_ready() ? "read" : "not read", qmi_strict_uc,
+	    qmi_strict_uc == 1 ? "0x35" : qmi_strict_uc == 2 ? "the uC's INIT_COMPLETED" :
+	    qmi_strict_uc == 3 ? "0x35 and the uC's INIT_COMPLETED" : "the old gate");
+}
+
 static void
 ipa_send_complete(void)
 {
@@ -983,6 +1182,7 @@ ipa_send_complete(void)
 		if (!said) {
 			said = true;
 			say("vayu-ipa-qmi: S2 INIT_COMPLETE_IND: held until 0x35 (vayu_ipa_ready_mainline=2)\n");
+			vayu_ipa_tl("0x22 INIT_COMPLETE_IND held until 0x35");
 		}
 		return;
 	}
@@ -991,8 +1191,158 @@ ipa_send_complete(void)
 		complete_sent = true;
 		say("vayu-ipa-qmi: S2 INIT_COMPLETE_IND: OK sent to node %u port %u (0x35 %s)\n", client_node, client_port,
 		    driver_complete ? "seen" : "not yet");
+		vayu_ipa_tl("0x22 INIT_COMPLETE_IND sent (0x35 %s)", driver_complete ? "seen" : "not yet");
+		vayu_ipa_tl_summary("0x22 sent");
+		wan_due = true;                 /* vayu_ipa_wan_after_qmi=1: phase 2 on the IPA thread */
 	} else {
 		say("vayu-ipa-qmi: S2 INIT_COMPLETE_IND: ERROR send %d\n", ret);
+		vayu_ipa_tl("0x22 INIT_COMPLETE_IND: send ERROR %d", ret);
+	}
+}
+
+static LCK_GRP_DECLARE(ipa_flt_group, "vayu-ipa-flt");
+static LCK_MTX_DECLARE(ipa_flt_lock, &ipa_flt_group);
+static struct vayu_ipa_install_fltr_req_v01 ipa_flt_wire;
+static struct vayu_ipa_flt_state ipa_flt_staging, ipa_flt_cache, ipa_flt_print_copy;
+static struct ipa_flt_log_entry {
+	bool due, ok, changed;
+	int sent;
+	uint32_t generation, superseded;
+	size_t req_len, resp_len;
+	uint8_t resp[VAYU_IPA_FLT_RESP_MAX_BYTES];
+	struct vayu_ipa_flt_diag diag;
+} ipa_flt_log;
+
+static void
+ipa_flt_reset(void)
+{
+	lck_mtx_lock(&ipa_flt_lock);
+	memset(&ipa_flt_cache, 0, sizeof(ipa_flt_cache));
+	memset(&ipa_flt_log, 0, sizeof(ipa_flt_log));
+	lck_mtx_unlock(&ipa_flt_lock);
+}
+
+bool
+vayu_ipa_flt_snapshot(struct vayu_ipa_flt_state *out)
+{
+	bool valid;
+	lck_mtx_lock(&ipa_flt_lock);
+	valid = ipa_flt_cache.generation != 0;
+	*out = ipa_flt_cache;
+	lck_mtx_unlock(&ipa_flt_lock);
+	return valid;
+}
+
+uint32_t
+vayu_ipa_flt_count(uint32_t *gen)
+{
+	uint32_t count;
+	lck_mtx_lock(&ipa_flt_lock);
+	count = ipa_flt_cache.num_rules;
+	if (gen) *gen = ipa_flt_cache.generation;
+	lck_mtx_unlock(&ipa_flt_lock);
+	return count;
+}
+
+static void
+ipa_handle_install_filter_rule(uint32_t node, uint32_t port, const uint8_t *m, size_t length)
+{
+	struct vayu_ipa_flt_diag diag;
+	uint8_t answer[VAYU_IPA_FLT_RESP_MAX_BYTES];
+	size_t answer_len = 0;
+	uint32_t gen;
+	bool changed = false;
+	bool ok = vayu_ipa_flt_decode_req(m, length, &ipa_flt_wire, &ipa_flt_staging, &diag);
+	int sent = 0;
+
+	/* ds-rmnet_ipa.c:648-656 refuses >35; ds-ipa_qmi_service.c:173-177
+	 * returns without sending on copy failure. Do not invent SUCCESS/FAILURE. */
+	if (ok && ipa_flt_staging.num_rules > VAYU_IPA_FLT_DS_MAX_Q6_RULES) {
+		ok = false;
+		diag.qmi_error = QMI_ERR_NO_MEMORY_V01;
+		diag.fail_reason = "downstream cache limit 35";
+	}
+	if (ok) {
+		answer_len = vayu_ipa_flt_encode_resp(diag.txn_id, true, 0, &ipa_flt_staging, answer, sizeof(answer));
+		if (!answer_len) {
+			ok = false;
+			diag.qmi_error = QMI_ERR_ENCODING_V01;
+			diag.fail_reason = "response encoding";
+		}
+	}
+	lck_mtx_lock(&ipa_flt_lock);
+	if (ok) {
+		changed = !ipa_flt_cache.generation || !vayu_ipa_flt_state_same(&ipa_flt_cache, &ipa_flt_staging);
+		ipa_flt_staging.generation = ipa_flt_cache.generation + 1;
+		ipa_flt_cache = ipa_flt_staging;
+	}
+	gen = ipa_flt_cache.generation;
+	lck_mtx_unlock(&ipa_flt_lock);
+	/* No synchronous logging or SRAM access before the response. */
+	if (ok) sent = vayu_qrtr_ops.send(host_port, node, port, answer, answer_len);
+	if (!ok || sent != 0) vayu_ipa_data_filter_error();
+	lck_mtx_lock(&ipa_flt_lock);
+	if (ipa_flt_log.due) {
+		ipa_flt_log.superseded++;
+		changed |= ipa_flt_log.changed;
+	} else {
+		ipa_flt_log.superseded = 0;
+	}
+	ipa_flt_log.ok = ok; ipa_flt_log.changed = changed;
+	ipa_flt_log.generation = gen; ipa_flt_log.sent = sent;
+	ipa_flt_log.req_len = length; ipa_flt_log.resp_len = answer_len;
+	if (answer_len) memcpy(ipa_flt_log.resp, answer, answer_len);
+	ipa_flt_log.diag = diag;
+	ipa_flt_log.due = true;
+	lck_mtx_unlock(&ipa_flt_lock);
+	vayu_ipa_tl("0x23 INSTALL_FILTER_RULE (%zuB) gen=%u %s n=%u -> %s (%zuB, sent=%d)",
+	    length, gen, ipa_flt_staging.kind == VAYU_IPA_FLT_EX2 ? "ex2" : "ex",
+	    ipa_flt_staging.num_rules, ok ? "SUCCESS" : "REJECT/no reply", answer_len, sent);
+}
+
+/* Only the IPA thread owns print_copy; the QRTR callback never prints rules. */
+static void
+ipa_flt_deferred(void)
+{
+	struct ipa_flt_log_entry log;
+	char line[256];
+
+	lck_mtx_lock(&ipa_flt_lock);
+	if (!ipa_flt_log.due) {
+		lck_mtx_unlock(&ipa_flt_lock);
+		return;
+	}
+	log = ipa_flt_log;
+	if (log.ok) ipa_flt_print_copy = ipa_flt_cache;
+	ipa_flt_log.due = false;
+	lck_mtx_unlock(&ipa_flt_lock);
+	if (log.ok) {
+		say("vayu-ipa-qmi: 0x23 gen=%u txn=%u (%zuB): ACCEPT kind=%s n=%u v4=%u v6=%u pipe=%u xlat=%u fw=%u warn=%#x resp=%zuB sent=%d superseded=%u\n",
+		    log.generation, log.diag.txn_id, log.req_len,
+		    ipa_flt_print_copy.kind == VAYU_IPA_FLT_EX2 ? "ex2" : "ex", ipa_flt_print_copy.num_rules,
+		    ipa_flt_print_copy.num_v4, ipa_flt_print_copy.num_v6, ipa_flt_print_copy.source_pipe,
+		    ipa_flt_print_copy.xlat_len, ipa_flt_print_copy.fw_len, log.diag.soft_warnings,
+		    log.resp_len, log.sent, log.superseded);
+	} else {
+		say("vayu-ipa-qmi: 0x23 txn=%u (%zuB): REJECT reason=%s err=%u warn=%#x NO RESPONSE (downstream); data blocked superseded=%u\n",
+		    log.diag.txn_id, log.req_len, log.diag.fail_reason, log.diag.qmi_error,
+		    log.diag.soft_warnings, log.superseded);
+	}
+	vayu_ipa_flt_fmt_tlvs(&log.diag, line, sizeof(line));
+	say("%s\n", line);
+	for (size_t at = 0; at < log.resp_len; at += 32) {
+		size_t used = 0;
+		for (size_t i = at; i < log.resp_len && i < at + 32; i++)
+			used += (size_t)snprintf(line + used, sizeof(line) - used, " %02x", log.resp[i]);
+		say("vayu-ipa-qmi: 0x23 resp[%03u]:%s\n", (unsigned)at, line);
+	}
+	if (log.ok && log.changed) {
+		for (unsigned i = 0; i < ipa_flt_print_copy.num_rules; i++) {
+			vayu_ipa_flt_fmt_rule(i, ipa_flt_print_copy.kind, &ipa_flt_print_copy.rules[i], line, sizeof(line));
+			say("%s\n", line);
+		}
+	} else if (log.ok) {
+		say("vayu-ipa-flt: gen=%u rules unchanged from gen=%u\n", log.generation, log.generation - 1);
 	}
 }
 
@@ -1076,9 +1426,13 @@ ipa_receive(void *context __unused, uint32_t node, uint32_t from_port, const voi
 		return;
 	}
 	if (m[0] == 0) {
+		if (qmi_filter_accept && message == VAYU_IPA_INSTALL_FILTER_RULE) {
+			ipa_handle_install_filter_rule(node, from_port, m, length);
+			return;
+		}
 		/* A request on our published host port. Answer with the same transaction id.
-		 * Only the handshake requests are implemented. Claiming success for a filter or
-		 * configuration request without applying it would be a fake data-ready path. */
+		 * The legacy filter-ack diagnostic below has no cache. The opt-in native
+		 * emb-pipe model above caches rules without programming modem-owned EP2. */
 		bool filter_ack = qmi_filter_ack && message == VAYU_IPA_INSTALL_FILTER_RULE;
 		bool vendor_ack = filter_ack || (qmi_vendor_acks &&
 		    (message == VAYU_IPA_CONFIG_REQ || message == VAYU_IPA_FILTER_INSTALLED_NOTIF));
@@ -1098,6 +1452,13 @@ ipa_receive(void *context __unused, uint32_t node, uint32_t from_port, const voi
 		}
 		if (!supported) vayu_ipa_data_filter_error();
 		sent = vayu_qrtr_ops.send(host_port, node, from_port, answer, answer_length);
+		vayu_ipa_tl("modem request %#x %s (%zu bytes) answered %s%s", message,
+		    message == VAYU_IPA_INDICATION_REGISTER ? "INDICATION_REGISTER" :
+		    message == VAYU_IPA_DRIVER_INIT_COMPLETE ? "MODEM_INIT_CMPLT" :
+		    message == VAYU_IPA_INSTALL_FILTER_RULE ? "INSTALL_FILTER_RULE" :
+		    message == VAYU_IPA_FILTER_INSTALLED_NOTIF ? "FILTER_INSTALLED_NOTIF" :
+		    message == VAYU_IPA_CONFIG_REQ ? "CONFIG_REQ" : "", length,
+		    supported ? "SUCCESS" : "NOT_SUPPORTED", sent == 0 ? "" : " (answer NOT sent)");
 		if (sent != 0) {
 			say("vayu-ipa-qmi: answer to modem request %#x: ERROR send %d\n", message, sent);
 		} else if (message == VAYU_IPA_DRIVER_INIT_COMPLETE) {
@@ -1168,6 +1529,7 @@ ipa_del_server(struct qmi_handle *qmi __unused, struct qmi_service *service)
 {
 	if (ipa_node == service->node && ipa_port == service->port) {
 		ipa_modem_there = false;
+		if (qmi_filter_accept) ipa_flt_reset();
 		indication_wanted = init_done = complete_sent = driver_complete = driver_complete_acked = false;
 		say("vayu-ipa-qmi: modem IPA service went away\n");
 	}
@@ -1277,6 +1639,26 @@ stage_wds(void)
 	}
 }
 
+/* On the IPA thread only: what ipa_receive() and ipa_send_complete() left for it. */
+static void
+ipa_deferred(void)
+{
+	if (qmi_filter_accept) ipa_flt_deferred();
+	vayu_ipa_flt_diag_poll();
+	vayu_ipa_tx_diag_deferred();
+	vayu_cell_boundary_deferred();
+	vayu_ipa_dl_observe_deferred();
+	vayu_ipa_status_deferred();
+	if (qmi_counter_notify && !counter_notified && init_done && driver_complete_acked) {
+		counter_notified = true;
+		(void)vayu_ipa_uc_counter_notify("after INIT_MODEM_DRIVER and 0x35");
+	}
+	if (wan_due) {
+		wan_due = false;
+		(void)vayu_ipa_data_start_wan(driver_complete ? "0x22 sent, 0x35 seen" : "0x22 sent, no 0x35 yet");
+	}
+}
+
 static void
 ipa_thread(void *arg, wait_result_t wr __unused)
 {
@@ -1299,6 +1681,7 @@ ipa_thread(void *arg, wait_result_t wr __unused)
 			goto out;
 		}
 		say("vayu-ipa-qmi: S2 PUBLISH 0x31/1: OK, before the client lookup (vayu_ipa_qmi_order=1)\n");
+		vayu_ipa_tl("our IPA 0x31/1 published (before the lookup)");
 	}
 	ret = qmi_handle_init(&ipa_qmi, 4096, &ipa_qmi_ops, NULL);
 	if (ret < 0) {
@@ -1319,6 +1702,7 @@ ipa_thread(void *arg, wait_result_t wr __unused)
 	}
 	say("vayu-ipa-qmi: S1 LOOKUP 0x31/2: OK node %u port %u version %u after %llu ms\n", ipa_node, ipa_port,
 	    ipa_version, waited);
+	vayu_ipa_tl("the modem's IPA 0x31/2 found (node %u port %u)", ipa_node, ipa_port);
 	if ((qmi_seq & VAYU_IPA_SEQ_NEWLOOKUP) && !qmi_order) {
 		/*
 		 * A second NEW_LOOKUP, now that the service is known to be up: the first one (sent when
@@ -1344,6 +1728,7 @@ ipa_thread(void *arg, wait_result_t wr __unused)
 		goto out;
 	}
 	say("vayu-ipa-qmi: S2 PUBLISH 0x31/1: OK\n");
+	vayu_ipa_tl("our IPA 0x31/1 published");
 published:
 	stage_init();
 	if (!init_done) {
@@ -1361,6 +1746,8 @@ published:
 	    driver_complete && !driver_complete_acked ? " (answer not sent)" : "",
 	    qmi_ready_mainline == 0 ? "vendor: INIT + INIT_COMPLETE" :
 	    qmi_skip_uc == 1 ? "mainline: uC said loaded (skip_uc_load=1), no 0x35 expected" : "mainline: + 0x35");
+	if (qmi_strict_uc != 0) ipa_uc_state_line("after the attempts");
+	ipa_deferred();
 	if (stage >= 3 && !ipa_stop) stage_wds();
 	if (stage >= 4) {
 		say("vayu-ipa-qmi: S4 WDS START: %s (vayu_cell_data=1 drives it)\n",
@@ -1394,6 +1781,7 @@ idle:
 				next_summary = now_ms() + 120000;
 				ipa_summary("heartbeat");    /* nothing when vayu_ipa_try is absent */
 			}
+			ipa_deferred();
 			delay_for_interval(100, NSEC_PER_MSEC);
 		}
 	}
@@ -1416,7 +1804,24 @@ vayu_ipa_ready(void)
 {
 	/* vayu_ipa_ready_mainline: mainline ipa_qmi_ready() also needs uc_ready, the 0x35 the modem sends
 	 * once it has loaded the IPA uC. */
-	return vayu_ipa_firmware_ready() && init_done && complete_sent && (qmi_ready_mainline == 0 || ipa_uc_ready());
+	bool handshake = vayu_ipa_firmware_ready() && init_done && complete_sent;
+
+	if (qmi_strict_uc != 0) {
+		static uint64_t said_ms;
+		static bool opened;
+		bool uc = ipa_uc_ready_strict();
+
+		if (handshake && !uc && (said_ms == 0 || now_ms() - said_ms > 30000)) {
+			said_ms = now_ms();
+			ipa_uc_state_line("WDS held");
+		} else if (handshake && uc && !opened) {
+			opened = true;
+			ipa_uc_state_line("gate open");
+			vayu_ipa_tl("uC gate open (vayu_ipa_strict_uc_ready=%u)", qmi_strict_uc);
+		}
+		return handshake && uc;
+	}
+	return handshake && (qmi_ready_mainline == 0 || ipa_uc_ready());
 }
 
 /* The modem's DRIVER_INIT_COMPLETE (0x35) was answered: its IPA driver init is no longer pending. */
@@ -1466,10 +1871,34 @@ vayu_ipa_start(struct vayu_qrtr *q)
 	PE_parse_boot_argn("vayu_ipa_ready_mainline", &qmi_ready_mainline, sizeof(qmi_ready_mainline));
 	PE_parse_boot_argn("vayu_ipa_qmi_order", &qmi_order, sizeof(qmi_order));
 	PE_parse_boot_argn("vayu_ipa_qmi_dump", &qmi_dump, sizeof(qmi_dump));
+	PE_parse_boot_argn("vayu_ipa_init_diag", &qmi_init_diag, sizeof(qmi_init_diag));
 	PE_parse_boot_argn("vayu_ipa_qmi_vendor_acks", &qmi_vendor_acks, sizeof(qmi_vendor_acks));
 	if (qmi_vendor_acks > 1) qmi_vendor_acks = 0;
 	PE_parse_boot_argn("vayu_ipa_flt_ack", &qmi_filter_ack, sizeof(qmi_filter_ack));
 	if (qmi_filter_ack > 1) qmi_filter_ack = 0;
+	PE_parse_boot_argn("vayu_ipa_filter_accept", &qmi_filter_accept, sizeof(qmi_filter_accept));
+	if (qmi_filter_accept > 1) qmi_filter_accept = 0;
+	if (qmi_filter_accept) {
+		ipa_flt_reset();
+		say("vayu-ipa-qmi: vayu_ipa_filter_accept=1 [cell23-v2]: decode+cache+SUCCESS (emb-pipe modem-owned, ex2 no-0x11, downstream max 35)\n");
+		if (qmi_filter_ack) say("vayu-ipa-qmi: filter_accept overrides temporary vayu_ipa_flt_ack=1\n");
+		if (!qmi_vendor_acks) say("vayu-ipa-qmi: WARNING vendor_acks=0: 0x27 CONFIG_REQ still NOT_SUPPORTED\n");
+	}
+	PE_parse_boot_argn("vayu_ipa_uc_counter_notify", &qmi_counter_notify, sizeof(qmi_counter_notify));
+	if (qmi_counter_notify > 1) qmi_counter_notify = 0;
+	if (qmi_counter_notify) {
+		say("vayu-ipa-qmi: vayu_ipa_uc_counter_notify=1: uC DEBUG_GET_INFO once INIT_MODEM_DRIVER is answered and "
+		    "0x35 has come (stock ipa3_uc_map_cntr_reg_notify, IPA 4.1)\n");
+	}
+	PE_parse_boot_argn("vayu_ipa_strict_uc_ready", &qmi_strict_uc, sizeof(qmi_strict_uc));
+	if (qmi_strict_uc > 3) qmi_strict_uc = 0;
+	if (qmi_strict_uc != 0) {
+		say("vayu-ipa-qmi: vayu_ipa_strict_uc_ready=%u: vayu_ipa_ready() (and so WDS Start) wants %s; "
+		    "skip_uc_load=1 alone never counts%s\n", qmi_strict_uc,
+		    qmi_strict_uc == 1 ? "the modem's 0x35" : qmi_strict_uc == 2 ? "the uC's own INIT_COMPLETED" :
+		    "0x35 and the uC's INIT_COMPLETED",
+		    qmi_strict_uc >= 2 ? " (read only with vayu_ipa_uc_watch=1 while vayu_ipa_uc_skip=1)" : "");
+	}
 	if (qmi_filter_ack) {
 		say("vayu-ipa-qmi: vayu_ipa_flt_ack=1: the modem's INSTALL_FILTER_RULE (0x23) answered SUCCESS with its rule "
 		    "ids echoed; the rules are not programmed\n");

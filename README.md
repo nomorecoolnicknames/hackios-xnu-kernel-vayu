@@ -63,14 +63,12 @@ without the boot argument `metal=N`, the system draws through OpenGL ES as befor
 
 Two more kernel lines are here, each a patch and new files over the tree it starts from (`xnu/line.sh`, `xnu/lines/`):
 
-- **iOS 27** (`xnu/lines/ios27/`, xnu-12377 on Scion's iOS 27 kernel). On the phone iOS 27's user space starts from a root
-  served over the USB cable (NBD), about a hundred processes. A kernel bug that made most daemons kill themselves (iOS
-  27's `posix_spawn` attributes read in an older layout) is fixed (`vayu_spawnattr=27`). SpringBoard currently
-  crash-loops on SIGABRT, and there is no picture of the system on the panel yet.
-- **macOS 13.4** (`xnu/lines/macos13/`, xnu-8796.121.2). On the phone macOS boots with its volumes on NBD disks;
-  WindowServer, the Dock and the menu bar run, drawn by the Adreno 640 through HakiosMetal, and the desktop comes up on
-  the panel (portrait, HiDPI 2x). The wallpaper's window is on screen but its picture is not drawn yet; touch and the
-  cursor do not work yet.
+- **iOS 27** (`xnu/lines/ios27/`, xnu-12377 on Scion's iOS 27 kernel). Boots from USB NBD or the UFS `ios27` partition
+  (`sda34` with RAM copy-on-write) into SpringBoard local UI (`Home`, App Library, Settings, Control Center) with Adreno
+  640 GPU scanout and Novatek `NT36675` 240 Hz touch; the full VAYU driver suite is ported behind `vayu27=1` (default 0).
+- **macOS 13.4** (`xnu/lines/macos13/`, xnu-8796.121.2). Boots from USB NBD disks into a working desktop with
+  WindowServer, loginwindow, Dock, Finder, Settings, and Firefox 115.46 ESR via HakiosMetal on Adreno 640, with touch
+  pointer, display rotation, and physical volume key OSD.
 
 Pictures of the panel come from the kernel's log: `vayu_fbthumb=N` writes a thumbnail every N seconds and
 `tools/fbthumb2png.py` turns a log back into PNG files. The screenshots themselves are not in the repository (they show

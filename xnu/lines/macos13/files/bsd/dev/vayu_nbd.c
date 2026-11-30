@@ -3,7 +3,6 @@
  * device protocol (NBD, https://github.com/NetworkBlockDevice/nbd/blob/master/doc/proto.md), so that
  * a root of 20-32 GiB (iOS 27) or 15-17 GiB (macOS) can be mounted on the phone without being written
  * to its flash first. The phone is 10.11.0.2 on en2 (vayu_usbnet=3, bsd/dev/vayu_usbnet_ecm.c), the
- * host is 10.11.0.1 and serves the image with tools/nbd/nbd-server.py (read only unless told).
  *
  * This is a client of the standard protocol, the fixed newstyle handshake (NBD_OPT_GO, and
  * NBD_OPT_EXPORT_NAME for a server that has no GO; the oldstyle one too), simple replies only, one
@@ -20,7 +19,6 @@
  *
  * Boot-args (nbd=1 is needed for any of it; nothing here runs, and nothing is on the network, without it):
  *   nbd=1               the client, and /dev/nbd0 and /dev/rnbd0
- *   nbd_host=A.B.C.D    the server (default 10.11.0.1, the host over USB)
  *   nbd_port=N          its port (default 10809, NBD's)
  *   nbd_export=NAME     the export (default "": the server's default one)
  *   nbd_rw=1            writes too (default 0: read only; a write is refused with EROFS, and so is an

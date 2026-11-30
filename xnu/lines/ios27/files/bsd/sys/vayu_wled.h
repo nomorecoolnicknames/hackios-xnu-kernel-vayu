@@ -1,6 +1,5 @@
 /*
  * Copyright (c) 2026 HakiOS (vayu port). APSL-2.0, as the rest of this tree.
- * Origin: the iOS 16.5 line (tree 6a36d992) bsd/sys/vayu_wled.h; K5 (xnu-12377): started by its VAYU_HOOK, + the quiesce.
  */
 /*
  * The panel's backlight of the POCO X3 Pro (vayu): the PM8150L's WLED, bsd/dev/vayu_wled.c.

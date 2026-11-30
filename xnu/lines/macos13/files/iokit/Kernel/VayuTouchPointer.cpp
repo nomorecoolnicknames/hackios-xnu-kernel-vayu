@@ -35,6 +35,8 @@
  *   macos_hid_long_ms=MS a finger held still this long is a secondary click (500)
  *   macos_hid_scroll=PX  panel pixels per scroll line (24); negative reverses the direction
  *   macos_hid_log=1      a line for every report, not only for clicks, drags and scrolls
+ *   macos_hid_external=1 (a test, B-AQUA2) the pointer published as an external USB mouse: Built-In false,
+ *                        Transport "USB" (default: built in, "Virtual")
  *   macos_hid_test=1     at start, a scripted tap, drag, long press, two-finger scroll, two-finger tap
  *                        and volume-up press through the same path, on script time rather than the
  *                        clock (QEMU's smoke run lasts under a second after start); ends with
@@ -82,7 +84,8 @@ extern "C" void hakios_touch_panel_size(uint32_t *width, uint32_t *height);
 #define HAKIOS_BUTTON_VOLUME_DOWN 3
 
 static bool gVayuHIDLog;
-static bool gVayuHIDDig;        /* macos_hid_dig=1: the absolute reports as a pen digitizer's events (AQUA Q-M4) */
+static bool gVayuHIDDig;        /* macos_hid_dig=1: the absolute reports as a pen digitizer's events (B-AQUA Q-M4) */
+static bool gVayuHIDExternal;   /* macos_hid_external=1: published as an external USB mouse (B-AQUA2 Q-M4, a test) */
 static uint32_t gVayuReports[4], gVayuKeys;     /* reports by kind, key events: for macos_hid_test */
 
 static uint64_t
@@ -186,6 +189,12 @@ VayuTouchPointer::start(IOService *provider)
 	setProperty("HIDScrollAccelerationType", "HIDMouseScrollAcceleration");
 	setProperty("HIDPointerButtonCount", 2ULL, 32);
 	setProperty("HIDPointerReportRate", 240ULL, 32);
+	if (gVayuHIDExternal) {
+		/* (B-AQUA2 Q-M4) WindowServer puts this built-in "Virtual" pointer's moves at 0,0 (QEMU q9-q11): the same
+		 * service as a Mac's external USB mouse publishes itself, to see whether those two properties are why */
+		setProperty(kIOHIDBuiltInKey, kOSBooleanFalse);
+		setProperty(kIOHIDTransportKey, "USB");
+	}
 	setProperty("VayuRotation", (unsigned long long)fGesture.cfg.rotation, 32);
 	setProperty("VayuMode", fGesture.cfg.relative ? "trackpad" : "absolute");
 	registerService();
@@ -208,7 +217,7 @@ VayuTouchPointer::deliver(const struct vtg_out *out, int count, uint64_t stamp)
 			 */
 			if (gVayuHIDDig) {
 				/*
-				 * (AQUA Q-M4, macos_hid_dig=1) a pen in range over the panel, its tip down while the button is:
+				 * (B-AQUA Q-M4, macos_hid_dig=1) a pen in range over the panel, its tip down while the button is:
 				 * QEMU r49/r52 showed 13.4's window server taking an absolute pointer event's 16.16 fractions as
 				 * a relative move (the pointer crept to 2,6), where a tablet's digitizer events are placed
 				 */
@@ -433,6 +442,9 @@ VayuTouchPointerStart(void)
 
 		PE_parse_boot_argn("macos_hid_dig", &dig, sizeof(dig));
 		gVayuHIDDig = dig != 0;
+		dig = 0;
+		PE_parse_boot_argn("macos_hid_external", &dig, sizeof(dig));
+		gVayuHIDExternal = dig != 0;
 	}
 	if (rot != 0 && rot != 90 && rot != 180 && rot != 270) {
 		IOLog("VayuTouchPointer: macos_hid_rot=%u is not 0/90/180/270, using 90\n", rot);

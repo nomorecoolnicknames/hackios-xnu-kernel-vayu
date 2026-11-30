@@ -8,7 +8,7 @@
  */
 /*
  * VAYU diagnostics, vayu27=1 vayu_exitlog=1 (default 0; 2: clean exits too): who kills whom, and how each process
- * ended -- for U3G1's backboardd, which dies 6 to 10 s in under QEMU with nothing said.
+ * ended -- for A-U3G1's backboardd, which dies 6 to 10 s in under QEMU with nothing said.
  *
  *   VAYU SIG: sender[pid] -> target[pid] SIGKILL (9) by psignal, reason RUNNINGBOARD (15) code 0x...
  *             every SIGKILL, SIGTERM, SIGABRT, SIGQUIT, SIGHUP, SIGINT, SIGSTOP, SIGSEGV, SIGBUS a process is sent

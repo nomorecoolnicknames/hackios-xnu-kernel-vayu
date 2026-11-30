@@ -37,6 +37,11 @@
  *                            the route and DNS; IFF_RUNNING follows IFF_UP once vayu_ipa_data_ready().
  *                            Pair it with vayu_cell_data_port=1 so the kernel starts no session.
  *
+ * vayu_cell_ping_size=N (default 0): even 36..1400-byte IPv4 ICMP probe, bounded by session MTU.
+ * vayu_cell_boundary_diag=1 (default 0): boolean DMA checks and owner WDS counters.
+ * vayu_cell_probe_udp_dns=1 (default 0): replace the diagnostic ICMP probe with
+ * bounded raw UDP/DNS to the current session dns1; no system DNS service changes.
+ *
  * Threading: vayu_cell_net_session() only copies its arguments under a mutex and wakes the thread;
  * vayu_cell_net_input() and the output callback never sleep and never open a socket. The input
  * path logs at most one line per recognised ICMP echo reply (vayu_cell_ping=1).
@@ -68,6 +73,8 @@
 #include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/vayu_cell_net.h>
+#include <sys/vayu_cell_probe.h>
+#include <sys/vayu_cell_data.h>
 #include <sys/vayu_ipa_data.h>
 
 extern void loader_log_putc(char c);
@@ -235,6 +242,72 @@ static struct {
 	uint32_t replies;
 	uint64_t sent_at[CELL_PING_COUNT];
 } cell_ping;
+
+static uint64_t cell_net_now_ms(void);
+static uint32_t cell_boundary_diag, cell_probe_udp_dns, cell_ping_size;
+static struct {
+	uint32_t generation, local, dns, replies, errors, reply_mask, error_mask, published;
+	bool finished;
+} cell_dns;
+#define CELL_PROBE_LOG(...) do { if (cell_boundary_diag == 1) vayu_cell_boundary_log(__VA_ARGS__); else say(__VA_ARGS__); } while (0)
+
+static bool
+cell_net_dns_send(const struct cell_net_applied *applied, uint32_t generation)
+{
+	uint8_t packet[VAYU_DNS_PROBE_SIZE];
+	unsigned sequence = cell_ping.sent + 1;
+	if (!applied->dns1) { CELL_PROBE_LOG("vayu-cell-probe: DNS unavailable (WDS dns1 missing); no packet sent\n"); return false; }
+	lck_mtx_lock(&cell_net_lock);
+	bool current = cell_net.request.up && generation == cell_net.request_generation && generation == cell_net.applied_generation;
+	if (cell_ping.sent && cell_dns.generation != generation) current = false;
+	if (current) cell_dns.published = sequence;
+	if (current && !cell_ping.sent) {
+		cell_dns.generation = generation; cell_dns.local = applied->address; cell_dns.dns = applied->dns1;
+	}
+	lck_mtx_unlock(&cell_net_lock);
+	if (!current) { CELL_PROBE_LOG("vayu-cell-probe: DNS session generation changed; probe stopped\n"); return false; }
+	size_t n = vayu_probe_build_dns(packet,sizeof(packet),applied->address,applied->dns1,sequence);
+	if (!n) return false;
+	if (cell_boundary_diag == 1) vayu_cell_boundary_probe(generation);
+	if (!vayu_ipa_data_transmit(VAYU_CELL_NET_MUX,packet,n)) {
+		lck_mtx_lock(&cell_net_lock); cell_dns.published = cell_ping.sent; lck_mtx_unlock(&cell_net_lock);
+		CELL_PROBE_LOG("vayu-cell-probe: UDP/DNS enqueue refused seq=%u\n",sequence); return false;
+	}
+	vayu_ipa_data_ping_diag(false);
+	lck_mtx_lock(&cell_net_lock);
+	cell_ping.sent_at[sequence-1] = cell_net_now_ms(); cell_ping.sent = sequence;
+	lck_mtx_unlock(&cell_net_lock);
+	CELL_PROBE_LOG("vayu-cell-probe: UDP/DNS enqueue seq=%u bytes=%u\n",sequence,(unsigned)n);
+	return true;
+}
+
+static bool
+cell_net_dns_input(const uint8_t *packet, size_t length)
+{
+	uint32_t local,dns,generation,sent;
+	lck_mtx_lock(&cell_net_lock);
+	generation = cell_dns.generation; local = cell_dns.local; dns = cell_dns.dns; sent = cell_dns.published;
+	bool current = cell_ping.enabled && !cell_dns.finished && cell_net.request.up && generation == cell_net.request_generation && generation == cell_net.applied_generation;
+	lck_mtx_unlock(&cell_net_lock);
+	if (!current) return false;
+	struct vayu_probe_dns_reply r = vayu_probe_dns_reply(packet,length,local,dns,sent);
+	if (!r.kind) return false;
+	bool fresh = false, recognized = false; unsigned replies,errors;
+	lck_mtx_lock(&cell_net_lock);
+	if (generation == cell_net.request_generation && generation == cell_dns.generation && cell_net.request.up && !cell_dns.finished) {
+		recognized = true;
+		uint32_t bit = 1u << (r.seq-1);
+		if (r.kind == 1 && !(cell_dns.reply_mask & bit)) { cell_dns.reply_mask |= bit; cell_dns.replies++; cell_ping.replies++; fresh = true; }
+		if (r.kind == 2 && !(cell_dns.error_mask & bit)) { cell_dns.error_mask |= bit; cell_dns.errors++; fresh = true; }
+	}
+	replies = cell_dns.replies; errors = cell_dns.errors;
+	lck_mtx_unlock(&cell_net_lock);
+	if (!recognized) return false;
+	if (!fresh) return true;
+	if (r.kind == 1) CELL_PROBE_LOG("vayu-cell-probe: UDP/DNS response rcode=%u truncated=%u answers=%u replies=%u\n",r.rcode,r.truncated,r.answers,replies);
+	else CELL_PROBE_LOG("vayu-cell-probe: ICMP error type=%u code=%u errors=%u\n",r.type,r.code,errors);
+	return true;
+}
 
 /* ---- helpers ------------------------------------------------------------------------------------- */
 
@@ -561,21 +634,33 @@ static bool
 cell_net_ping_send(void)
 {
 	struct cell_net_applied applied;
-	uint8_t packet[CELL_PING_SIZE];
-	uint32_t sequence, address;
+	uint8_t packet[1400];
+	size_t packet_length = cell_ping_size ? cell_ping_size : CELL_PING_SIZE;
+	uint32_t sequence, address, generation = 0;
+	bool current = true;
 	uint16_t checksum;
 
 	lck_mtx_lock(&cell_net_lock);
 	applied = cell_net.applied;
+	if (cell_boundary_diag == 1 || cell_probe_udp_dns == 1 || cell_ping_size != 0) {
+		generation = cell_net.applied_generation;
+		current = cell_net.request.up && generation == cell_net.request_generation;
+	}
 	lck_mtx_unlock(&cell_net_lock);
+	if (!current) return false;
 	if (!applied.fully_configured || applied.address == 0) {
 		return false;
 	}
+	if (cell_ping_size && applied.mtu && packet_length > applied.mtu) {
+		CELL_PROBE_LOG("vayu-cell-probe: ICMP size exceeds session MTU; no packet sent\n"); return false;
+	}
+	if (cell_probe_udp_dns == 1) return cell_net_dns_send(&applied,generation);
+	if (cell_boundary_diag == 1) vayu_cell_boundary_probe(generation);
 	sequence = cell_ping.sent + 1;
-	bzero(packet, sizeof(packet));
+	bzero(packet, packet_length);
 	packet[0] = 0x45;                               /* IPv4, 5 words */
-	packet[2] = (uint8_t)(CELL_PING_SIZE >> 8);
-	packet[3] = (uint8_t)CELL_PING_SIZE;
+	packet[2] = (uint8_t)(packet_length >> 8);
+	packet[3] = (uint8_t)packet_length;
 	packet[4] = (uint8_t)(cell_ping.id >> 8);        /* IP id, arbitrary */
 	packet[5] = (uint8_t)cell_ping.id;
 	packet[8] = 64;                                 /* TTL */
@@ -599,18 +684,21 @@ cell_net_ping_send(void)
 	packet[26] = (uint8_t)(sequence >> 8);
 	packet[27] = (uint8_t)sequence;
 	memcpy(packet + 28, "vayu-lte", 8);
-	checksum = cell_net_checksum(packet + 20, CELL_PING_SIZE - 20);
+	for (size_t i=36;i<packet_length;i++) packet[i]=(uint8_t)(i-28);
+	checksum = cell_net_checksum(packet + 20, packet_length - 20);
 	packet[22] = (uint8_t)(checksum >> 8);
 	packet[23] = (uint8_t)checksum;
-	if (!vayu_ipa_data_transmit(VAYU_CELL_NET_MUX, packet, sizeof(packet))) {
+	if (!vayu_ipa_data_transmit(VAYU_CELL_NET_MUX, packet, packet_length)) {
 		say("vayu-cell-ping: echo request seq %u was refused by the IPA/QMAP TX path "
 		    "(no GSI channel or no QMAP slot)\n", sequence);
 		return false;
 	}
+	vayu_ipa_data_ping_diag(false);
 	cell_ping.sent_at[sequence - 1] = cell_net_now_ms();
 	cell_ping.sent = sequence;
-	say("vayu-cell-ping: echo request 8.8.8.8 seq %u sent via IPA mux %u (%u bytes)\n",
-	    sequence, VAYU_CELL_NET_MUX, (unsigned)sizeof(packet));
+	if (cell_boundary_diag == 1 || cell_ping_size != 0) CELL_PROBE_LOG("vayu-cell-probe: ICMP enqueue seq=%u bytes=%u\n",sequence,(unsigned)packet_length);
+	else say("vayu-cell-ping: echo request 8.8.8.8 seq %u sent via IPA mux %u (%u bytes)\n",
+	    sequence, VAYU_CELL_NET_MUX, (unsigned)packet_length);
 	return true;
 }
 
@@ -618,6 +706,7 @@ cell_net_ping_send(void)
 static void
 cell_net_ping_input(const uint8_t *packet, size_t length)
 {
+	if (cell_probe_udp_dns == 1) { cell_net_dns_input(packet,length); return; }
 	size_t header_length;
 	const uint8_t *icmp;
 	uint32_t source;
@@ -650,7 +739,8 @@ cell_net_ping_input(const uint8_t *packet, size_t length)
 	source = ((uint32_t)packet[12] << 24) | ((uint32_t)packet[13] << 16) |
 	    ((uint32_t)packet[14] << 8) | packet[15];
 	ip4_masked(source_text, sizeof(source_text), source);
-	say("vayu-cell-ping: echo reply from %s seq %u (%u bytes), %llu ms\n", source_text,
+	if (cell_boundary_diag == 1 || cell_ping_size != 0) CELL_PROBE_LOG("vayu-cell-probe: ICMP echo reply seq=%u bytes=%u rtt_ms=%llu\n",sequence,(unsigned)length,(unsigned long long)rtt);
+	else say("vayu-cell-ping: echo reply from %s seq %u (%u bytes), %llu ms\n", source_text,
 	    sequence, (unsigned)length, (unsigned long long)rtt);
 }
 
@@ -658,6 +748,8 @@ static void
 cell_net_ping_thread(void *argument __unused, wait_result_t wait __unused)
 {
 	uint64_t last_send = 0;
+	bool stats_started = false, stats_finished = false;
+	bool observe_started = false, observe_finished = false;
 
 	while (!cell_ping.done) {
 		bool configured;
@@ -672,6 +764,15 @@ cell_net_ping_thread(void *argument __unused, wait_result_t wait __unused)
 		if (!configured) {
 			delay_for_interval(500, NSEC_PER_MSEC);
 			continue;
+		}
+		if (!observe_started) {
+			observe_started = true;
+			if (vayu_cell_data_observe_probes(false)) continue;
+		}
+		if (cell_boundary_diag == 1 && !stats_started) {
+			stats_started = true;
+			(void)vayu_cell_data_probe_stats(false);
+			continue; /* Recheck the current session after the owner read. */
 		}
 		if (cell_ping.sent < CELL_PING_COUNT) {
 			if (last_send != 0 && cell_net_now_ms() - last_send < CELL_PING_INTERVAL_MS) {
@@ -689,11 +790,24 @@ cell_net_ping_thread(void *argument __unused, wait_result_t wait __unused)
 			delay_for_interval(200, NSEC_PER_MSEC);
 			continue;
 		}
-		say("vayu-cell-ping: RESULT: %u/%u replies from 8.8.8.8 in %u ms; IPA TX packets %llu, "
+		vayu_ipa_data_ping_diag(true);
+		(void)vayu_cell_data_observe_probes(true); observe_finished = true;
+		if (cell_boundary_diag == 1) { (void)vayu_cell_data_probe_stats(true); stats_finished = true; }
+		if (cell_probe_udp_dns == 1) {
+			lck_mtx_lock(&cell_net_lock);
+			unsigned replies = cell_dns.replies, errors = cell_dns.errors; cell_dns.finished = true;
+			lck_mtx_unlock(&cell_net_lock);
+			CELL_PROBE_LOG("vayu-cell-probe: RESULT UDP/DNS sent=%u replies=%u icmp_errors=%u\n",cell_ping.sent,replies,errors);
+		} else if (cell_ping_size != 0) CELL_PROBE_LOG("vayu-cell-probe: RESULT ICMP size=%u sent=%u replies=%u\n",cell_ping_size,cell_ping.sent,cell_ping.replies);
+		else if (cell_boundary_diag == 1) CELL_PROBE_LOG("vayu-cell-probe: RESULT ICMP sent=%u replies=%u\n",cell_ping.sent,cell_ping.replies);
+		else say("vayu-cell-ping: RESULT: %u/%u replies from 8.8.8.8 in %u ms; IPA TX packets %llu, "
 		    "RX packets %llu\n", cell_ping.replies, cell_ping.sent, CELL_PING_WAIT_MS,
 		    (unsigned long long)cell_net.tx_packets, (unsigned long long)cell_net.rx_packets);
 		cell_ping.done = true;
 	}
+	if (observe_started && !observe_finished) (void)vayu_cell_data_observe_probes(true);
+	if (cell_boundary_diag == 1 && stats_started && !stats_finished) (void)vayu_cell_data_probe_stats(true);
+	if (cell_probe_udp_dns == 1) { lck_mtx_lock(&cell_net_lock); cell_dns.finished = true; lck_mtx_unlock(&cell_net_lock); }
 	thread_terminate(current_thread());
 }
 
@@ -1003,6 +1117,15 @@ vayu_cell_net_init(void)
 		uint32_t ping = 0;
 
 		PE_parse_boot_argn("vayu_cell_ping", &ping, sizeof(ping));
+		PE_parse_boot_argn("vayu_cell_boundary_diag", &cell_boundary_diag, sizeof(cell_boundary_diag));
+		PE_parse_boot_argn("vayu_cell_probe_udp_dns", &cell_probe_udp_dns, sizeof(cell_probe_udp_dns));
+		if (cell_boundary_diag > 1) cell_boundary_diag = 0;
+		if (cell_probe_udp_dns > 1) cell_probe_udp_dns = 0;
+		uint32_t wanted_size=0;
+		PE_parse_boot_argn("vayu_cell_ping_size", &wanted_size, sizeof(wanted_size));
+		cell_ping_size=vayu_probe_ping_size(wanted_size);
+		if (wanted_size && !cell_ping_size) CELL_PROBE_LOG("vayu-cell-probe: ICMP invalid size=%u; fallback=36\n",wanted_size);
+		if (cell_ping_size) CELL_PROBE_LOG("vayu-cell-probe: ICMP cfg size=%u icmp_len=%u qmap_pad=%u\n",cell_ping_size,cell_ping_size-20,(4-(cell_ping_size&3))&3);
 		cell_ping.enabled = ping == 1;
 		cell_ping.id = 0x5601;
 	}
@@ -1030,7 +1153,8 @@ vayu_cell_net_init(void)
 
 		if (kernel_thread_start(cell_net_ping_thread, NULL, &ping_thread) == KERN_SUCCESS) {
 			thread_deallocate(ping_thread);
-			say("vayu-cell-ping: vayu_cell_ping=1: 8.8.8.8 after %s has an address, up to "
+			if (cell_boundary_diag == 1 || cell_probe_udp_dns == 1) CELL_PROBE_LOG("vayu-cell-probe: [cell172] mode=%s after current WDS configuration, max_requests=4\n",cell_probe_udp_dns==1?"UDP/DNS":"ICMP");
+			else say("vayu-cell-ping: vayu_cell_ping=1: 8.8.8.8 after %s has an address, up to "
 			    "%u requests\n", cell_net.name, CELL_PING_COUNT);
 		} else {
 			cell_ping.enabled = false;
@@ -1079,9 +1203,11 @@ vayu_cell_net_session(bool up, uint32_t address, uint32_t mask, uint32_t gateway
 	cell_net.request.dns2 = dns2;
 	cell_net.request.mtu = mtu;
 	cell_net.request.generation = ++cell_net.request_generation;
+	uint32_t generation = cell_net.request.generation;
 	cell_net.pending = true;
 	wakeup(&cell_net.pending);
 	lck_mtx_unlock(&cell_net_lock);
+	if (cell_boundary_diag == 1) vayu_cell_boundary_session(up,address,dns1,generation);
 }
 
 void
@@ -1097,7 +1223,9 @@ vayu_cell_net_input(uint8_t mux, const uint8_t *packet, size_t length)
 		cell_net.rx_dropped++;
 		return;
 	}
-	cell_net_ping_input(packet, total);
+	if (cell_probe_udp_dns == 1) {
+		if (cell_net_dns_input(packet,total)) return;
+	} else cell_net_ping_input(packet, total);
 	ifp = cell_net.ifp;
 	if (ifp == NULL || total > ifnet_mtu(ifp) ||
 	    (ifnet_flags(ifp) & (IFF_UP | IFF_RUNNING)) != (IFF_UP | IFF_RUNNING)) {

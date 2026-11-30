@@ -8,9 +8,8 @@
  */
 /*
  * VAYU (POCO X3 Pro, SM8150, GIC-600): device interrupts (SPIs) for the vayu drivers, the stop SGI, and what a CPU
- * leaving the kernel owes the interrupt controller. K24 (K2 of plans/ios27-macos, SPEC-K2.md 5-8).
+ * leaving the kernel owes the interrupt controller. A-K24 (A-K2 of plans/ios27-macos, SPEC-A-K2.md 5-8).
  *
- * Origin: the C ABI and the GIC sequences of the iOS 16.5 line (tree 6a36d992) osfmk/arm64/gic_v3_irq.c (the 8796 line, HakiOS,
  * no licence header of its own: this tree's APSL-2.0). Not taken from there: its interrupt handler (Scion's sleh_irq()
  * is the one owner of ICC_IAR1_EL1/ICC_EOIR1_EL1 here), its own GIC set-up and mapping (pexpert/arm/pe_fiq.c's is the
  * one), and its SPI table's lifetime (between its handler's load of the INTID and busy++ a detach and a new attach
@@ -29,6 +28,11 @@
  * Off unless vayu27=1 vayu_spi=1: gic_v3_spi_attach() refuses, and sleh_irq() is Scion's (an unknown SGI is
  * cpu_signal(), an SPI without a handler is EOI'd). With them an SPI nobody attached is masked and counted (no storm
  * from a level line left on by the firmware), an SGI other than 1 and 2 is EOI'd and counted.
+ *
+ * vayu_gic_fix=1 (default 0: not read, nothing of this runs): vayu_gic_cpu_fixup(), once per CPU, after pe_init_fiq()
+ * has mapped its redistributor (osfmk/arm/arm_init.c) -- wakes it when the firmware left ProcessorSleep set, and ends
+ * the SGIs an earlier kernel left active or pending on this core. A core that keeps SGI 1 active never takes another,
+ * so cpu_signal() to it is lost.
  *
  * VAYU_GIC_HOST_TEST: built on the host by tools/vayu/test/gic_host_test.c with a fake distributor (the SPI lifetime
  * and the SGI1R encoding under threads).
@@ -87,6 +91,7 @@ static SIMPLE_LOCK_DECLARE(vayu_spi_lock, 0);
 #define GICR_SGI_ICENABLER0     0x10180
 #define GICR_SGI_ICPENDR0       0x10280
 #define GICR_SGI_ICACTIVER0     0x10380
+/* GICR_WAKER and its two bits are pexpert/pexpert/arm64/VAYU.h:89,97-98 (board_config.h, through VAYU.h) */
 
 #define VAYU_SPI_MIN            32
 #define VAYU_SPI_END            1020    /* 1020-1023: special INTIDs */
@@ -449,6 +454,67 @@ vayu_gic_spi_handle(uint32_t intid)
 }
 
 #if !defined(VAYU_GIC_HOST_TEST)
+/* ---- a CPU's redistributor ---- */
+
+static int vayu_gic_fix_on;     /* 0: not read yet; 1 on; -1 off */
+
+static bool
+vayu_gic_fix_enabled(void)
+{
+	int v = os_atomic_load(&vayu_gic_fix_on, relaxed);
+
+	if (v == 0) {
+		v = vayu_arg("vayu_gic_fix") ? 1 : -1;
+		os_atomic_store(&vayu_gic_fix_on, v, relaxed);
+	}
+	return v > 0;
+}
+
+/*
+ * vayu_gic_fix=1, this CPU only, after pe_init_fiq() has mapped its redistributor, interrupts still off. Two things the
+ * firmware and an earlier kernel can leave behind: ProcessorSleep still set (the wake in pe_fiq.c only looks at
+ * ChildrenAsleep, and only with vayu_smp=1; GICR_WAKER's bits are VAYU.h:97-98's 0x2 and 0x4, i.e. bit 1 and bit 2 as
+ * from a run that ended in the middle of one -- an SGI still active is never delivered again, so cpu_signal() to this
+ * core would be lost for good. Bounded wait: a redistributor that never wakes leaves the rest of its frame alone and
+ * says so once.
+ */
+void
+vayu_gic_cpu_fixup(void)
+{
+	unsigned int cpu;
+	vm_offset_t gicr;
+	uint32_t waker;
+	uint64_t deadline;
+
+	if (!vayu_gic_fix_enabled()) {
+		return;
+	}
+	cpu = ml_get_cpu_number_local();
+	gicr = vayu_gic_gicr_base(cpu);
+	if (gicr == 0) {
+		return;                 /* not mapped yet: nothing of it was set up */
+	}
+	waker = GIC_R32(gicr + GICR_WAKER);
+	if (waker & GICR_WAKER_PROCESSORSLEEP) {
+		nanoseconds_to_deadline(VAYU_RWP_TIMEOUT_NS, &deadline);
+		GIC_W32(gicr + GICR_WAKER, waker & ~GICR_WAKER_PROCESSORSLEEP);
+		GIC_DSB();
+		while (GIC_R32(gicr + GICR_WAKER) & GICR_WAKER_CHILDRENASLEEP) {
+			if (mach_absolute_time() > deadline) {
+				printf("VAYU GIC: cpu %u: redistributor stays asleep (vayu_gic_fix=1)\n", cpu);
+				return;
+			}
+		}
+	}
+	if (ml_get_cpu_count() > 1) {
+		uint32_t sgis = (1u << VAYU_SGI_SIGNAL) | (1u << VAYU_SGI_STOP);
+
+		GIC_W32(gicr + GICR_SGI_ICACTIVER0, sgis);
+		GIC_W32(gicr + GICR_SGI_ICPENDR0, sgis);
+		GIC_DSB();
+	}
+}
+
 /* ---- a CPU leaving the kernel ---- */
 
 void

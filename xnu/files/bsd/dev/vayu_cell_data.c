@@ -88,14 +88,29 @@
  *   - vayu_cell_wait_modem_init=1 (a11 o-series): no WDS Start until the modem's IPA DRIVER_INIT_COMPLETE
  *     (0x35) was answered: INIT_MODEM_DRIVER says "init pending 1" and every Start so far came before a
  *     0x35 that never came (n0/n1).
+ *   - vayu_cell_no_start=1 (c-cell, default 0): the data client runs as usual (DPM, WDA, Bind Mux, IP family)
+ *     and then never sends WDS Start; "WDS Start held" once a minute. For the observation run of the
+ *     cold IPA handshake (vayu_ipa_timeline=1), where a Start that crashes the modem would end it.
  *   - vayu_cell_wda_dl_datagrams=N / vayu_cell_wda_dl_size=B (defaults 16 / 0x3800, the AP's EP11
  *     aggregation: 16 packets, 14 KiB, in 16 KiB receive buffers) for a WDA probe that differs only there.
+ *
+ * vayu_cell_call_embedded=1 (default 0): optional WDS Start Call Type u8=1.
+ * vayu_cell_modem_policy_diag=1 (default 0): owner WDS reads + isolated DFS/DFC clients.
+ * vayu_cell_profile_check=1 (default 0): private profile1/APN check, blocks mismatched profile1 Start.
+ * vayu_cell_wda_get_first=1 (default 0): owner WDA GET after DPM, before unchanged SET.
+ * vayu_cell_session_diag=1 (default 0): owner-thread WDS event subscription, whitelisted
+ * status/bearer/dormancy/QoS reads and generation-tagged indications.
+ * vayu_ipa_dl_observe=1 (default 0): independent read-only WDA Get Data Format.
+ *
+ * vayu_cell_boundary_diag=1 (default 0): replace only the diagnostic statistics
+ * requests with masked, validity-aware reads before/after the probe on this owner.
  *
  * No storage is written by the host; the rmtfs overlay handles modem-side NV/EFS activity.
  * The APN is a boot arg only, not an identifier. All retries are bounded and each stage is
  * read from its reply.
  */
 #include <kern/clock.h>
+#include <kern/locks.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -109,10 +124,17 @@
 #include <sys/systm.h>
 #include <sys/vayu_cell_data.h>
 #include <sys/vayu_cell_data_qmi.h>
+#include <sys/vayu_cell_session_qmi.h>
+#include <sys/vayu_cell_policy_qmi.h>
 #include <sys/vayu_cell_net.h>
 #include <sys/vayu_ipa.h>
 #include <sys/vayu_ipa_data.h>
 #include <sys/vayu_pas.h>
+
+static uint32_t cell_call_embedded,cell_policy_diag,cell_profile_check;
+#define CELL_POLICY_PRIVATE (cell_call_embedded==1 || cell_policy_diag==1 || cell_profile_check==1)
+static void policy_snapshot(const char *);
+static bool policy_pre_start(void);
 
 #define DATA_REPLY_MS           5000
 #define DATA_STOP_MS            40000
@@ -231,6 +253,7 @@ static struct {
 	uint32_t sub_first;            /* 1 before Bind Mux, 2 before and after it */
 	uint32_t wda_ul_agg, wda_dl_datagrams, wda_dl_size;
 	bool wait_modem_init;
+	bool no_start;                 /* vayu_cell_no_start=1: DPM/WDA/Bind as usual, WDS Start never sent */
 	bool raw_want;                 /* data_request_ms keeps the reply datagram in raw_reply */
 	uint8_t raw_reply[160];
 	size_t raw_length;
@@ -391,6 +414,9 @@ data_request(const char *what, uint32_t node, uint32_t port, uint16_t message,
 {
 	return data_request_ms(what, node, port, message, req_ei, req, resp_ei, resp, result, DATA_REPLY_MS);
 }
+
+#include "vayu_cell_session.inc"
+#include "vayu_cell_policy.inc"
 
 static void
 data_clear_sysctls(void)
@@ -591,6 +617,7 @@ data_wda(void)
 	req.downlink_max_size = data.wda_dl_size;
 	req.endpoint.endpoint_type = VAYU_CELL_ENDPOINT_EMBEDDED;
 	req.endpoint.interface_number = VAYU_CELL_ENDPOINT_INTERFACE;
+	if (cell_wda_get_first == 1 && data.stage_attempts == 0 && !session_wda_pre_get()) return;
 	data.stage_attempts++;
 	say("vayu-cell-data: WDA Set Data Format: raw IP in QMAP, no checksum offload\n");
 	{
@@ -604,6 +631,10 @@ data_wda(void)
 	ret = data_request("WDA Set Data Format", data.wda_node, data.wda_port, VAYU_CELL_WDA_SET_DATA_FORMAT,
 	    vayu_cell_wda_set_format_req_ei, &req, vayu_cell_wda_set_format_resp_ei, &resp, &resp.result);
 	data.raw_want = false;
+	if (cell_dl_observe == 1) {
+		session_wda_set = resp; session_wda_generation = data.wds_generation; session_wda_cleanup = data.cleanup_seq;
+		session_wda_valid = ret == 0 && !data.cleanup && !data.stop;
+	}
 	if (data.raw_length > 0) data_say_hex("WDA rx", data.raw_reply, data.raw_length);
 	else say("vayu-cell-data: WDA rx: no raw reply kept (ret %d)\n", ret);
 	say("vayu-cell-data: WDA applied: link %s%u, UL agg %s%u (max %s%u x %s%u), DL agg %s%u (max %s%u x %s%#x), "
@@ -760,8 +791,8 @@ data_profile_read(void)
 	    vayu_cell_wds_profile_req_ei, &preq, vayu_cell_wds_profile_resp_ei, &presp, &presp.result);
 	if (ret != 0) return;
 	say("vayu-cell-data: WDS profile 3GPP #%u: name \"%s\", PDP type %s%u (0 IPv4, 2 IPv6, 3 IPv4v6), APN \"%s\", "
-	    "authentication %s%u (0 none, 1 PAP, 2 CHAP)\n", (unsigned)index, presp.name_valid ? presp.name : "",
-	    presp.pdp_type_valid ? "" : "absent ", (unsigned)presp.pdp_type, presp.apn_valid ? presp.apn : "",
+	    "authentication %s%u (0 none, 1 PAP, 2 CHAP)\n", (unsigned)index, presp.name_valid ? (CELL_POLICY_PRIVATE ? "<private>" : presp.name) : "",
+	    presp.pdp_type_valid ? "" : "absent ", (unsigned)presp.pdp_type, presp.apn_valid ? (CELL_POLICY_PRIVATE ? "<private>" : presp.apn) : "",
 	    presp.auth_valid ? "" : "absent ", (unsigned)presp.auth);
 }
 
@@ -845,6 +876,7 @@ data_start_session(void)
 	uint32_t node = data.wds_node, port = data.wds_port, generation = data.wds_generation;
 
 	req.ip_family = VAYU_CELL_IPV4;
+	if (cell_call_embedded == 1) { req.call_type_valid=1;req.call_type=1; }
 	if (data.apn[0] != 0) {
 		req.apn_valid = 1;
 		strlcpy(req.apn, data.apn, sizeof(req.apn));
@@ -863,12 +895,33 @@ data_start_session(void)
 		data.next_ms = now_ms() + 1000;
 		return;
 	}
+	if (data.no_start) {
+		static uint64_t last;
+		static bool told;
+
+		if (!told) {
+			told = true;
+			vayu_ipa_tl("WDS Start held (vayu_cell_no_start=1)");
+		}
+		if (last == 0 || now_ms() - last > 60000) {
+			last = now_ms();
+			say("vayu-cell-data: WDS Start held: vayu_cell_no_start=1 (an observation run: the IPA handshake, "
+			    "DPM, WDA and Bind Mux only; IPA ready %s, 0x35 %s)\n", vayu_ipa_ready() ? "yes" : "no",
+			    vayu_ipa_modem_init_complete() ? "answered" : "not yet");
+		}
+		data.next_ms = now_ms() + 1000;
+		return;
+	}
 	if ((data.profile_log || data.start_profile == 255) && !data.profile_done) {
-		data_profile_read();
+		if (cell_policy_diag == 1 || cell_profile_check == 1) data.profile_done=true;
+		else data_profile_read();
 	}
 	if (data.wds_sub != 0 && !data.sub_done) {
 		data_wds_bind_subscription();
 	}
+	if ((cell_policy_diag == 1 || cell_profile_check == 1) && !policy_pre_start()) return;
+	if (cell_session_diag == 1) session_prepare();
+	if (cell_session_diag == 1 && (generation != data.wds_generation || node != data.wds_node || port != data.wds_port || data.cleanup || data.stop || data.session_uncertain)) return;
 	if (data.stage_attempts == 0) {
 		data_wds_diag("before the first Start");
 	}
@@ -922,7 +975,7 @@ data_start_session(void)
 	if (hakios_ipv4_only != 0) {
 		say("vayu-cell-data: vayu_ipv4_only=1: WDS Start asks for PDP IPv4 only, APN %s; no IPv6 "
 		    "address is requested and pdp_ip0 must show no inet6\n",
-		    data.apn[0] != 0 ? data.apn : "(SIM default profile)");
+		    data.apn[0] != 0 ? (CELL_POLICY_PRIVATE ? "<private>" : data.apn) : "(SIM default profile)");
 	}
 	if (req.profile_valid) {
 		say("vayu-cell-data: WDS Start Network Interface: IPv4, 3GPP profile #%u (vayu_cell_start_profile=%u, "
@@ -930,13 +983,19 @@ data_start_session(void)
 		    data_packet_path_ready() ? "full path" : "control only", data.stage_attempts);
 	} else {
 		say("vayu-cell-data: WDS Start Network Interface: IPv4, APN %s (%s), mode %s\n",
-		    data.apn[0] != 0 ? data.apn : "(SIM default profile)",
+		    data.apn[0] != 0 ? (CELL_POLICY_PRIVATE ? "<private>" : data.apn) : "(SIM default profile)",
 		    data.apn[0] != 0 ? "boot arg" : "no APN given",
 		    data_packet_path_ready() ? "full path" : "control only");
 	}
+	vayu_ipa_tl("WDS Start sent (attempt %u, IPA ready %s, 0x35 %s, GSI %s)", data.stage_attempts,
+	    vayu_ipa_ready() ? "yes" : "no", vayu_ipa_modem_init_complete() ? "answered" : "no",
+	    vayu_ipa_data_ready() ? "ready" : "not ready");
 	ret = data_request_ms("WDS Start Network Interface", node, port,
 	    VAYU_CELL_WDS_START_NETWORK_INTERFACE, vayu_cell_wds_start_req_ei, &req,
 	    vayu_cell_wds_start_resp_ei, &resp, &resp.result, data.start_timeout_ms);
+	vayu_ipa_tl("WDS Start: %s (ret %d, result %u error %u)", ret == -ETIMEDOUT ? "TIMEOUT" : "answered", ret,
+	    (unsigned)resp.result.result, (unsigned)resp.result.error);
+	vayu_ipa_tl_summary("after a WDS Start");
 	if (ret == -ETIMEDOUT && data.adopt) {
 		vayu_ipa_modem_snapshot("after a WDS Start timeout");
 		if (data_adopt_poll()) {
@@ -1019,11 +1078,15 @@ data_start_session(void)
 		say("vayu-cell-data: WDS data session accepted, handle %#x; asking for settings\n", data.wds_handle);
 		if (data.wds) {
 			say("vayu-wds: start ok handle %#x (IPv4, APN %s)\n", data.wds_handle,
-			    data.apn[0] != 0 ? data.apn : "SIM default");
+			    data.apn[0] != 0 ? (CELL_POLICY_PRIVATE ? "<private>" : data.apn) : "SIM default");
 		}
 		data_stage_line(7, "WDS START", "OK", "IPv4 %s, handle %#x",
 		    data.apn[0] != 0 ? "boot-arg APN" : "SIM default profile", data.wds_handle);
 		data_advance(DATA_SETTINGS);
+		if (cell_dl_observe == 1) vayu_ipa_dl_observe_request(1);
+		if (cell_session_diag == 1) session_snapshot("after-start");
+		if (cell_dl_observe == 1) session_wda_snapshot("after-start");
+		if (cell_policy_diag == 1) policy_snapshot("after-start");
 	} else {
 		if (ret == 0) {
 			say("vayu-cell-data: WDS Start Network Interface returned no packet-data handle; not retried\n");
@@ -1070,9 +1133,94 @@ ip4_masked(char *to, size_t size, uint32_t address)
 
 /* The modem's own counters (WDS 0x24). They say whether a packet crossed the modem, which the
  * GSI ring alone cannot prove. Logged only when a counter changed, or when force is set. */
+/* Only the existing WDS owner sends these diagnostic reads. */
+static uint32_t cell_boundary_diag;
+static LCK_GRP_DECLARE(probe_stats_group, "vayu-probe-stats");
+static LCK_MTX_DECLARE(probe_stats_lock, &probe_stats_group);
+static struct {
+	bool pending, after, ok;
+	uint32_t serial, done;
+	bool before_valid[8];
+	uint64_t before[8];
+	uint32_t handle, generation, cleanup_seq;
+} probe_stats;
+
+bool
+vayu_cell_data_probe_stats(bool after)
+{
+	uint32_t serial;
+	if (cell_boundary_diag != 1) return false;
+	lck_mtx_lock(&probe_stats_lock);
+	if (probe_stats.pending) { lck_mtx_unlock(&probe_stats_lock); return false; }
+	serial = ++probe_stats.serial; probe_stats.after = after; probe_stats.pending = true; probe_stats.ok = false;
+	if (!after) memset(probe_stats.before_valid, 0, sizeof(probe_stats.before_valid));
+	lck_mtx_unlock(&probe_stats_lock);
+	for (unsigned ms = 0; ms < 4000; ms += 100) {
+		delay_for_interval(100, NSEC_PER_MSEC);
+		lck_mtx_lock(&probe_stats_lock);
+		if (probe_stats.done == serial) {
+			bool ok = probe_stats.ok; lck_mtx_unlock(&probe_stats_lock); return ok;
+		}
+		lck_mtx_unlock(&probe_stats_lock);
+	}
+	lck_mtx_lock(&probe_stats_lock);
+	if (probe_stats.serial == serial) probe_stats.pending = false;
+	lck_mtx_unlock(&probe_stats_lock);
+	vayu_cell_boundary_log("vayu-boundary: WDS stats %s owner_wait=TIMEOUT INVALID\n",after?"after":"before");
+	return false;
+}
+
+static void
+probe_stats_service(void)
+{
+	bool after;
+	uint32_t serial;
+	lck_mtx_lock(&probe_stats_lock);
+	if (!probe_stats.pending) { lck_mtx_unlock(&probe_stats_lock); return; }
+	serial = probe_stats.serial; after = probe_stats.after;
+	lck_mtx_unlock(&probe_stats_lock);
+	struct vayu_cell_wds_stats_req request = { .mask = VAYU_CELL_WDS_STATS_MASK };
+	struct vayu_cell_wds_stats_resp response = { .result = { 0xffff, 0xffff } };
+	uint32_t handle = data.wds_handle, generation = data.wds_generation, cleanup = data.cleanup_seq;
+	bool eligible = data.stage == DATA_UP && handle && data.wds_there && !data.cleanup && !data.stop && !data.session_uncertain;
+	int ret = -ECANCELED;
+	if (eligible) ret = data_request_ms("WDS Get Packet Statistics (boundary)",data.wds_node,data.wds_port,
+	    VAYU_CELL_WDS_GET_PACKET_STATISTICS,vayu_cell_wds_stats_req_ei,&request,vayu_cell_wds_stats_resp_ei,&response,&response.result,2000);
+	bool current = eligible && handle == data.wds_handle && generation == data.wds_generation && cleanup == data.cleanup_seq && !data.cleanup && !data.stop && !data.session_uncertain;
+	bool valid[8] = { response.tx_packets_valid,response.rx_packets_valid,response.tx_errors_valid,response.rx_errors_valid,
+	    response.tx_dropped_valid,response.rx_dropped_valid,response.tx_bytes_valid,response.rx_bytes_valid };
+	uint64_t values[8] = { response.tx_packets,response.rx_packets,response.tx_errors,response.rx_errors,
+	    response.tx_dropped,response.rx_dropped,response.tx_bytes,response.rx_bytes };
+	bool paired = false, delta_valid[8] = { false }; uint64_t delta[8] = { 0 };
+	lck_mtx_lock(&probe_stats_lock);
+	bool accepted = probe_stats.pending && probe_stats.serial == serial;
+	if (accepted) {
+		paired = after && probe_stats.handle == handle && probe_stats.generation == generation && probe_stats.cleanup_seq == cleanup;
+		for (unsigned i = 0; i < 8; i++) {
+			valid[i] = valid[i] && ret == 0 && current;
+			if (!after) { probe_stats.before_valid[i] = valid[i]; probe_stats.before[i] = values[i]; }
+			else if (paired && valid[i] && probe_stats.before_valid[i] && values[i] >= probe_stats.before[i]) {
+				delta_valid[i] = true; delta[i] = values[i] - probe_stats.before[i];
+			}
+		}
+		if (!after) { probe_stats.handle = handle; probe_stats.generation = generation; probe_stats.cleanup_seq = cleanup; }
+		probe_stats.ok = ret == 0 && current; probe_stats.done = serial; probe_stats.pending = false;
+	}
+	lck_mtx_unlock(&probe_stats_lock);
+	vayu_cell_boundary_log("vayu-boundary: WDS stats %s ret=%d result=%u error=%u current=%u accepted=%u mask=0x3cf\n",
+	    after?"after":"before",ret,response.result.result,response.result.error,current,accepted);
+	static const char *const names[] = { "tx_ok","rx_ok","tx_err","rx_err","tx_drop","rx_drop","tx_bytes","rx_bytes" };
+	for (unsigned i = 0; i < 8; i++) {
+		if (!accepted || !valid[i]) vayu_cell_boundary_log("vayu-boundary: WDS %s %s valid=0 delta_valid=0\n",after?"after":"before",names[i]);
+		else if (after && delta_valid[i]) vayu_cell_boundary_log("vayu-boundary: WDS after %s valid=1 value=%llu delta_valid=1 delta=%llu\n",names[i],(unsigned long long)values[i],(unsigned long long)delta[i]);
+		else vayu_cell_boundary_log("vayu-boundary: WDS %s %s valid=1 value=%llu delta_valid=0\n",after?"after":"before",names[i],(unsigned long long)values[i]);
+	}
+}
+
 static void
 data_stats(const char *when, bool force)
 {
+	if (cell_boundary_diag == 1) return; /* Explicit before/after reads on the owner thread. */
 	struct vayu_cell_wds_stats_resp resp = { 0 };
 	int ret;
 
@@ -1298,7 +1446,7 @@ data_thread(void *argument __unused, wait_result_t wait __unused)
 	uint64_t waited_ms = 0;
 	int ret;
 
-	ret = qmi_handle_init(&data.qmi, DATA_HANDLE_MAX, &data_qmi_ops, NULL);
+	ret = qmi_handle_init(&data.qmi, DATA_HANDLE_MAX, &data_qmi_ops, cell_session_diag == 1 ? session_handlers : NULL);
 	if (ret < 0) {
 		say("vayu-cell-data: qmi_handle_init: %d\n", ret);
 		goto out;
@@ -1353,6 +1501,8 @@ data_thread(void *argument __unused, wait_result_t wait __unused)
 			data.cleanup = true;
 			data.cleanup_seq++;
 		}
+		if (cell_session_diag == 1 || cell_dl_observe == 1 || cell_policy_diag == 1) session_service();
+		if (cell_boundary_diag == 1) probe_stats_service();
 		data_round();
 		if (data.stop && !data.cleanup) {
 			break;
@@ -1445,6 +1595,31 @@ vayu_cell_data_start(struct vayu_qrtr *q)
 	if (wait_s < 1 || wait_s > 120) {
 		wait_s = 60;
 	}
+	PE_parse_boot_argn("vayu_cell_boundary_diag", &cell_boundary_diag, sizeof(cell_boundary_diag));
+	if (cell_boundary_diag > 1) cell_boundary_diag = 0;
+	PE_parse_boot_argn("vayu_cell_call_embedded", &cell_call_embedded, sizeof(cell_call_embedded));
+	PE_parse_boot_argn("vayu_cell_modem_policy_diag", &cell_policy_diag, sizeof(cell_policy_diag));
+	PE_parse_boot_argn("vayu_cell_profile_check", &cell_profile_check, sizeof(cell_profile_check));
+	if (cell_call_embedded > 1) cell_call_embedded=0;
+	if (cell_policy_diag > 1) cell_policy_diag=0;
+	if (cell_profile_check > 1) cell_profile_check=0;
+	if (CELL_POLICY_PRIVATE) {
+		memset(&policy_profile,0,sizeof(policy_profile));
+		policy_log("cell-policy: [cell176] policy_diag=%u embedded=%u profile_check=%u no-policy-SET owner-only\n",cell_policy_diag,cell_call_embedded,cell_profile_check);
+	}
+	PE_parse_boot_argn("vayu_cell_wda_get_first", &cell_wda_get_first, sizeof(cell_wda_get_first));
+	if (cell_wda_get_first > 1) cell_wda_get_first = 0;
+	PE_parse_boot_argn("vayu_cell_session_diag", &cell_session_diag, sizeof(cell_session_diag));
+	PE_parse_boot_argn("vayu_ipa_dl_observe", &cell_dl_observe, sizeof(cell_dl_observe));
+	if (cell_session_diag > 1) cell_session_diag = 0;
+	if (cell_dl_observe > 1) cell_dl_observe = 0;
+	if (cell_session_diag == 1 || cell_dl_observe == 1) {
+		session_registered = session_wda_valid = false;
+		lck_mtx_lock(&cell_session_lock);
+		session_read = session_write = session_seen = session_lost = 0; memset(&session_probe,0,sizeof(session_probe));
+		lck_mtx_unlock(&cell_session_lock);
+		session_log("cell-session: [cell173] session_diag=%u dl_observe=%u owner-only, metadata-only t=%llu\n",cell_session_diag,cell_dl_observe,(unsigned long long)now_ms());
+	}
 	memset(&data, 0, sizeof(data));
 	data_clear_sysctls();
 	data.wait_s = wait_s;
@@ -1498,6 +1673,9 @@ vayu_cell_data_start(struct vayu_qrtr *q)
 		v = 0;
 		data.wait_modem_init = PE_parse_boot_argn("vayu_cell_wait_modem_init", &v, sizeof(v)) && v == 1;
 		if (data.wait_modem_init) say("vayu-cell-data: a11: WDS Start waits for the modem's 0x35\n");
+		v = 0;
+		data.no_start = PE_parse_boot_argn("vayu_cell_no_start", &v, sizeof(v)) && v == 1;
+		if (data.no_start) say("vayu-cell-data: c-cell: vayu_cell_no_start=1: WDS Start is never sent\n");
 		data.wda_dl_datagrams = 16;
 		data.wda_dl_size = 0x3800;
 		if (PE_parse_boot_argn("vayu_cell_wda_dl_datagrams", &v, sizeof(v)) && v >= 1 && v <= 64) {
@@ -1537,14 +1715,14 @@ vayu_cell_data_start(struct vayu_qrtr *q)
 	if (want_wds) {
 		say("vayu-wds: vayu_wds=1: APN %s, control-only %u, pdp_ip0; WDS Start requires "
 		    "vayu_ipa_ready(); packets and pdp_ip0 need vayu_ipa_data=1 and GSI\n",
-		    data.apn[0] != 0 ? data.apn : "(SIM default profile)", data.control_only ? 1 : 0);
+		    data.apn[0] != 0 ? (CELL_POLICY_PRIVATE ? "<private>" : data.apn) : "(SIM default profile)", data.control_only ? 1 : 0);
 	} else if (want_lte) {
 		say("vayu-cell-data: vayu_cell_lte=1: APN %s, control-only %u; WDS Start still requires "
 		    "vayu_ipa_ready() (firmware + INIT_MODEM_DRIVER + INIT_COMPLETE)\n",
-		    data.apn[0] != 0 ? data.apn : "(SIM default profile)", data.control_only ? 1 : 0);
+		    data.apn[0] != 0 ? (CELL_POLICY_PRIVATE ? "<private>" : data.apn) : "(SIM default profile)", data.control_only ? 1 : 0);
 		if (hakios_ipv4_only != 0) {
 			say("vayu-cell-data: vayu_ipv4_only=1: APN %s, WDS PDP IPv4 only; en1 and pdp_ip0 must "
-			    "show no inet6\n", data.apn[0] != 0 ? data.apn : "(SIM default profile)");
+			    "show no inet6\n", data.apn[0] != 0 ? (CELL_POLICY_PRIVATE ? "<private>" : data.apn) : "(SIM default profile)");
 		}
 	} else {
 		say("vayu-cell-data: vayu_cell_data=1 (legacy full-path gate): DPM/WDA/WDS only after IPA "

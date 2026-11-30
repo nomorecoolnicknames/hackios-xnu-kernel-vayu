@@ -14,26 +14,35 @@
  * partitions, a request, an answer and a buffer; this driver writes a request -- which partition, which blocks -- and
  * the loader reads them with UFSDxe's ReadBlocks into the buffer. Nothing in this kernel touches the controller.
  *
- * Origin: the iOS 16.5 line (tree 6a36d992) bsd/dev/hakios.ufs.c (the 8796 line; its request, its reads, its BCB). Ported to
- * xnu-12377 (K6) as the read-only core of it, in a file of its own (Scion's bsd/dev/hakios.ufs.c is FRANKEL's):
+ * xnu-12377 as the read-only core of it, in a file of its own (Scion's bsd/dev/hakios.ufs.c is FRANKEL's):
  *  - two steps, as the root needs: before the root (VAYU_PHASE_BEFORE_ROOT) the page is checked, its table copied out
  *    and the block and character majors registered -- enough for rd=ufsroot0 (sweet_ufs_rootdev() below) -- and after
  *    devfs the /dev nodes; each step once;
- *  - nothing writes: no block device and no character device takes a write (EROFS), whatever ufs_write= says. The 8796
+ *  - partition nodes never write (EROFS), whatever ufs_write= says. The separate ufsroot0 minor can overlay
+ *    exactly ios27 in RAM (vayu_ufs_ramcow=1 and nonzero vayu_ufs_ramcow_mb=); it never writes to the loader. The 8796
  *    line's writes of darwin (ufs_write=1, /dev/ufs_var, var_store, var_fsck), its count of starts (ufs_tries_block),
  *    its native UFS driver (ufs_native, ufs=3: hakios.ufshc.c) and its benches are not ported;
  *  - the one exception, off unless bcb_reboot=1 and the loader offers misc by its identity (loader 2.6): misc's first
  *    block, its command alone -- "boot-recovery" or nothing -- for the USB command port (vayu_ufs_bcb_set);
- *  - the page is read through aligned volatile loads only (a mapping that may be Device memory, K3's vayu_wcomb_safe=1):
+ *  - the page is read through aligned volatile loads only (a mapping that may be Device memory, A-K3's vayu_wcomb_safe=1):
  *    the table is copied out once and checked (names, block sizes, sizes) before anything uses it.
  *
  * Boot-args (vayu27=1 for any of it):
  *   ufs=2               the driver (the loader puts ufs_shared_pa= on the command line when asked for ufs=2)
- *   ufsroot=NAME        rd=ufsroot0's partition: exactly one partition of that name, not a whole unit (else the root
- *                       is refused: no default, never Android's userdata)
+ *   ufsroot=ios27       the alias's exact partition name (independent of rd=): one match, never userdata/darwin/whole units
+ *   vayu_ufs_ramcow=1   volatile read/write root; requires a nonzero vayu_ufs_ramcow_mb= (default 0: off)
+ *   vayu_ufs_ramcow_mb=  RAM budget including bitmap, page index and 16K data pages, at most 4096 MiB
+ *                       exhaustion returns ENOSPC; no eviction, panic, or UFS write; reboot loses all changes
  *   ufs_selftest=1      after devfs: each unit's GPT read through the loader, its header's and its entries' CRC-32
  *                       checked, the SHA-256 of the unit's first 64 KiB; and the refusal of a write, both devices
  *   bcb_reboot=1        misc's command may be written (above)
+ *   vayu_ufs_buf_guard=1  answer.taken = the request this core has copied out of the loader's data buffer, so that the
+ *                       loader can tell its own log write back through that buffer from the kernel's request
+ *                       (vayu_ufs_mailbox.h); default 0: the field is left alone and the page is as it was
+ *   vayu_media27_fix=1  after devfs: "disk0" in the IORegistry with the size of the logical unit the root partition
+ *                       lies on (iokit/Kernel/arm/SweetMedia.cpp: MobileGestalt's NANDSize(), Settings > General >
+ *                       About and the media stack's volume). Registry entry only: nothing is read or written here.
+ *                       Default 0: no node, as in the base kernel.
  *
  * One request at a time (the page has one): requests are serialized by a mutex and split into pieces of the buffer's
  * size. The kernel writes only the request's cache lines and the loader only the answer's. The data buffer, which the
@@ -60,11 +69,14 @@
 #include <sys/vayu_12377_abi.h>
 #include <sys/vayu_storage.h>
 #include <sys/vayu_ufs_mailbox.h>
+#include <sys/vayu_ufs_ramcow.h>
+#include <sys/vayu_ufs_root.h>
 #include <vm/memory_types.h>
 
 extern void IOSleep(unsigned int milliseconds);
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);   /* arm/machine_routines.h */
 extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
+extern void sweet_media_publish(uint64_t bytes);        /* iokit/Kernel/arm/SweetMedia.cpp */
 
 #define UFS_PAGE           0x4000UL     /* the kernel's page (16K): what a mapping is rounded to */
 #define UFS_TIMEOUT_MS     20000        /* the loader answers in well under a second; this is for a dead loader */
@@ -74,14 +86,21 @@ static volatile struct loader_block *ufs_page;
 static struct loader_block_part ufs_table[BLOCK_MAX_PARTS];     /* the page's table, copied out and checked */
 static uint8_t *ufs_buffer;
 static uint32_t ufs_buffer_size, ufs_parts, ufs_seq;
-static uint32_t ufs_bsize[BLOCK_MAX_PARTS];     /* what each device is counted in (spec_open sets 512) */
+static uint32_t ufs_bsize[BLOCK_MAX_PARTS + 1];     /* what each device is counted in (spec_open sets 512) */
 static int ufs_bmajor = -1, ufs_cmajor = -1;
 static bool ufs_ready, ufs_nodes, ufs_dead;
 static uint64_t ufs_requests, ufs_errors, ufs_bytes;
 static int ufs_bcb_part = -1;
+static bool ufs_buf_guard;              /* vayu_ufs_buf_guard=1: answer.taken, see ufs_buffer_taken() */
+#define UFS_ROOT_MINOR BLOCK_MAX_PARTS
+#define UFS_COW_MAX_MB 4096u
+static uint32_t ufs_root_part = BLOCK_MAX_PARTS;
+static struct ufs_cow ufs_ramcow;
+static bool ufs_cow_on, ufs_cow_full_logged;
 
 static LCK_GRP_DECLARE(ufs_lck_grp, "vayu-ufs");
 static LCK_MTX_DECLARE(ufs_lock, &ufs_lck_grp);         /* the page: one request at a time */
+static LCK_MTX_DECLARE(ufs_cow_lock, &ufs_lck_grp);     /* acquired before ufs_lock */
 static LCK_MTX_DECLARE(ufs_bcb_lock, &ufs_lck_grp);     /* ufs_bcb_block */
 
 /* ---- the page ---------------------------------------------------------------------------------- */
@@ -93,16 +112,65 @@ ufs_part_bytes(uint32_t part)
 }
 
 /*
+ * vayu_ufs_buf_guard=1: the loader's data buffer is this core's no longer -- what it wanted of it has been copied out,
+ * or there was nothing to copy. The loader reads the log back through that same buffer from its own core while this
+ * kernel runs, and the field is how it tells a read back that overlapped a request from one that did not.
+ */
+static void
+ufs_buffer_taken(uint32_t seq)
+{
+	if (!ufs_buf_guard) {
+		return;
+	}
+	/* the loader flushes this line and reads it from another core: the store goes to memory first */
+	__asm__ volatile ("dmb sy" ::: "memory");
+	ufs_page->answer.taken = seq;
+}
+
+/*
+ * The size of the logical unit that carries partition `part`: the entry with BLOCK_PART_UNIT (the loader publishes
+ * one per unit, start_lba 0, its whole length). A loader that names no unit gets the first one; nothing at all, 0.
+ */
+static uint64_t
+ufs_unit_bytes(uint32_t part)
+{
+	uint16_t unit = part < ufs_parts ? ufs_table[part].unit : 0xffff;
+	uint32_t first = BLOCK_MAX_PARTS;
+
+	for (uint32_t i = 0; i < ufs_parts; i++) {
+		if ((ufs_table[i].flags & BLOCK_PART_UNIT) == 0) {
+			continue;
+		}
+		if (unit != 0xffff && ufs_table[i].unit == unit) {
+			return ufs_part_bytes(i);
+		}
+		if (first == BLOCK_MAX_PARTS) {
+			first = i;
+		}
+	}
+	return first < BLOCK_MAX_PARTS ? ufs_part_bytes(first) : 0;
+}
+
+/*
  * Native blocks [lba, lba + count) of partition part, one request of at most the buffer's size: read into dst, or
  * (BLOCK_OP_WRITE, misc's command only) written from src. Called with ufs_lock held.
  */
 static int
 ufs_request(uint32_t op, uint32_t part, uint64_t lba, uint64_t count, uint8_t *dst, const uint8_t *src)
 {
-	uint64_t bytes = count * ufs_table[part].block_size, started, waited_ms = 0;
+	uint64_t bytes, started, waited_ms = 0;
 	uint32_t seq = ++ufs_seq;
 	int64_t status;
 
+	if (part >= ufs_parts || !count || lba > ufs_table[part].blocks || count > ufs_table[part].blocks - lba ||
+	    count > ufs_buffer_size / ufs_table[part].block_size) {
+		return EINVAL;
+	}
+	/* RAM-COW never reaches a mailbox write. Preserve only the separately authorized BCB command. */
+	if (!ufs_mailbox_operation_allowed(op, part, lba, count, ufs_bcb_part)) {
+		return EROFS;
+	}
+	bytes = count * ufs_table[part].block_size;
 	if (ufs_dead) {
 		return EIO;
 	}
@@ -143,14 +211,17 @@ ufs_request(uint32_t op, uint32_t part, uint64_t lba, uint64_t count, uint8_t *d
 		printf("ufs: %s: blocks %llu..%llu: the loader's %s failed (status %llx)\n", ufs_table[part].name, lba,
 		    lba + count - 1, op == BLOCK_OP_READ ? "read" : "write", (uint64_t)status);
 		ufs_errors++;
+		ufs_buffer_taken(seq);          /* (nothing of it is wanted: the buffer is the loader's again) */
 		return EIO;
 	}
 	if (op != BLOCK_OP_READ) {
-		return 0;               /* the loader has flushed, read the block back and found it the same */
+		ufs_buffer_taken(seq);          /* the loader has flushed, read the block back and found it the same */
+		return 0;
 	}
 	/* whatever this core may hold of the buffer from before (a prefetch) goes before the copy */
 	FlushPoC_DcacheRegion((vm_offset_t)ufs_buffer, (size_t)bytes);
 	memcpy(dst, ufs_buffer, (size_t)bytes);
+	ufs_buffer_taken(seq);
 	ufs_requests++;
 	ufs_bytes += bytes;
 	return 0;
@@ -210,6 +281,56 @@ ufs_entry(const char *name)
 	return BLOCK_MAX_PARTS;
 }
 
+/* The root is a separate minor: the partition nodes and in-kernel readers always see the RO base. */
+static bool
+ufs_root_device(dev_t dev)
+{
+	return minor(dev) == UFS_ROOT_MINOR && ufs_root_part < ufs_parts;
+}
+
+bool
+vayu_ufs_root_writable(dev_t dev)
+{
+	return ufs_ready && major(dev) == ufs_bmajor && ufs_root_device(dev) && ufs_cow_on;
+}
+
+static void *
+ufs_cow_alloc(__unused void *context, size_t size)
+{
+	return kalloc_data(size, Z_NOPAGEWAIT);
+}
+
+static void
+ufs_cow_free(__unused void *context, void *data, size_t size)
+{
+	kfree_data(data, size);
+}
+
+static int
+ufs_cow_base(__unused void *context, uint64_t offset, void *dst, size_t len)
+{
+	return ufs_read(ufs_root_part, offset, dst, len);
+}
+
+static int
+ufs_device_io(dev_t dev, uint32_t part, uint64_t offset, void *data, size_t len, bool write)
+{
+	int error;
+
+	if (!ufs_root_device(dev) || !ufs_cow_on) {
+		return write ? EROFS : ufs_read(part, offset, data, len);
+	}
+	lck_mtx_lock(&ufs_cow_lock);
+	error = write ? ufs_cow_write(&ufs_ramcow, offset, data, len) : ufs_cow_read(&ufs_ramcow, offset, data, len);
+	if (error == ENOSPC && !ufs_cow_full_logged) {
+		printf("ufs: RAM-COW ENOSPC: used %llu, limit %llu bytes; write refused, base unchanged; existing pages remain writable\n",
+		    ufs_ramcow.used, ufs_ramcow.limit);
+		ufs_cow_full_logged = true;
+	}
+	lck_mtx_unlock(&ufs_cow_lock);
+	return error;
+}
+
 /* ---- the devices ------------------------------------------------------------------------------- */
 
 static bool
@@ -217,6 +338,10 @@ ufs_dev_part(dev_t dev, uint32_t *part)
 {
 	uint32_t m = (uint32_t)minor(dev);
 
+	if (ufs_ready && ufs_root_device(dev)) {
+		*part = ufs_root_part;
+		return true;
+	}
 	if (!ufs_ready || m >= ufs_parts || (ufs_table[m].flags & BLOCK_PART_UNIT)) {
 		return false;
 	}
@@ -232,8 +357,8 @@ ufs_open(dev_t dev, int flags, __unused int devtype, __unused proc_t p)
 	if (!ufs_dev_part(dev, &part)) {
 		return ENXIO;
 	}
-	if (flags & FWRITE) {
-		return EROFS;           /* nothing of this driver writes */
+	if ((flags & FWRITE) && !(ufs_root_device(dev) && ufs_cow_on)) {
+		return EROFS;
 	}
 	return 0;
 }
@@ -253,18 +378,32 @@ ufs_strategy(buf_t bp)
 	int error;
 
 	if (!ufs_dev_part(buf_device(bp), &part)) {
+		buf_setresid(bp, buf_count(bp));
 		buf_seterror(bp, ENXIO);
 		buf_biodone(bp);
 		return;
 	}
-	if ((buf_flags(bp) & B_READ) == 0) {
+	if ((buf_flags(bp) & B_READ) == 0 && !(ufs_root_device(buf_device(bp)) && ufs_cow_on)) {
+		buf_setresid(bp, buf_count(bp));
 		buf_seterror(bp, EROFS);
 		buf_biodone(bp);
 		return;
 	}
 	size = ufs_part_bytes(part);
+	if (buf_blkno(bp) < 0 || (uint64_t)buf_blkno(bp) > UINT64_MAX / ufs_bsize[m]) {
+		buf_seterror(bp, EINVAL);
+		buf_setresid(bp, buf_count(bp));
+		buf_biodone(bp);
+		return;
+	}
 	offset = (uint64_t)buf_blkno(bp) * ufs_bsize[m];
 	len = buf_count(bp);
+	if ((buf_flags(bp) & B_READ) == 0 && (offset > size || len > size - offset)) {
+		buf_seterror(bp, EINVAL);
+		buf_setresid(bp, buf_count(bp));
+		buf_biodone(bp);
+		return;
+	}
 	if (offset >= size) {
 		buf_seterror(bp, offset == size ? 0 : EINVAL);
 		buf_setresid(bp, buf_count(bp));
@@ -276,11 +415,12 @@ ufs_strategy(buf_t bp)
 	}
 	/* buf_map(): a cluster-layer buffer carries a UPL, not a kernel address, until it is mapped */
 	if (buf_map(bp, &va) != 0 || va == 0) {
+		buf_setresid(bp, buf_count(bp));
 		buf_seterror(bp, EIO);
 		buf_biodone(bp);
 		return;
 	}
-	error = ufs_read(part, offset, (uint8_t *)va, len);
+	error = ufs_device_io(buf_device(bp), part, offset, (uint8_t *)va, (size_t)len, (buf_flags(bp) & B_READ) == 0);
 	buf_unmap(bp);
 	buf_setresid(bp, (uint32_t)(buf_count(bp) - (error ? 0 : len)));
 	if (error) {
@@ -316,7 +456,12 @@ ufs_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused proc
 		*(uint64_t *)data = ufs_part_bytes(part) / ufs_bsize[m];
 		return 0;
 	case DKIOCISWRITABLE:
-		*(uint32_t *)data = 0;
+		*(uint32_t *)data = ufs_root_device(dev) && ufs_cow_on;
+		return 0;
+	case DKIOCSYNCHRONIZECACHE:
+		/* All writes complete under this mutex. No flush or write is sent to the loader. */
+		lck_mtx_lock(&ufs_cow_lock);
+		lck_mtx_unlock(&ufs_cow_lock);
 		return 0;
 	case DKIOCGETMAXBLOCKCOUNTWRITE:
 	case DKIOCGETMAXBLOCKCOUNTREAD:
@@ -364,7 +509,7 @@ ufs_cread(dev_t dev, struct uio *uio, __unused int ioflag)
 		if (want > size - at) {
 			want = size - at;
 		}
-		error = ufs_read(part, at, bounce, want);
+		error = ufs_device_io(dev, part, at, bounce, (size_t)want, false);
 		if (error == 0) {
 			error = uiomove((caddr_t)bounce, (int)want, uio);
 		}
@@ -374,9 +519,41 @@ ufs_cread(dev_t dev, struct uio *uio, __unused int ioflag)
 }
 
 static int
-ufs_cwrite(__unused dev_t dev, __unused struct uio *uio, __unused int ioflag)
+ufs_cwrite(dev_t dev, struct uio *uio, __unused int ioflag)
 {
-	return EROFS;
+	uint32_t part;
+	uint8_t *bounce;
+	int error = 0;
+
+	if (!ufs_dev_part(dev, &part)) {
+		return ENXIO;
+	}
+	if (!ufs_root_device(dev) || !ufs_cow_on) {
+		return EROFS;
+	}
+	if (uio_offset(uio) < 0 || (uint64_t)uio_offset(uio) > ufs_part_bytes(part) ||
+	    (uint64_t)uio_resid(uio) > ufs_part_bytes(part) - (uint64_t)uio_offset(uio)) {
+		return EINVAL;
+	}
+	bounce = kalloc_data(ufs_buffer_size, Z_NOPAGEWAIT);
+	if (!bounce) {
+		return ENOMEM;
+	}
+	while (!error && uio_resid(uio) > 0) {
+		uint64_t offset = uio_offset(uio), residual = uio_resid(uio);
+		size_t take = (uint64_t)uio_resid(uio) < ufs_buffer_size ? (size_t)uio_resid(uio) : ufs_buffer_size;
+
+		error = uiomove((caddr_t)bounce, (int)take, uio);
+		if (!error) {
+			error = ufs_device_io(dev, part, offset, bounce, take, true);
+		}
+		if (error) {
+			uio_setoffset(uio, offset);
+			uio_setresid(uio, residual);
+		}
+	}
+	kfree_data(bounce, ufs_buffer_size);
+	return error;
 }
 
 static const struct bdevsw ufs_bdevsw = {
@@ -446,43 +623,64 @@ vayu_ufs_dev(dev_t dev)
 	return ufs_ready && ((ufs_bmajor >= 0 && major(dev) == ufs_bmajor) || (ufs_cmajor >= 0 && major(dev) == ufs_cmajor));
 }
 
-/* ---- the root: rd=ufsroot0 (iokit/bsddev/IOKitBSDInit.cpp asks; sys/vayu_12377_abi.h) ------------------------ */
+/* The alias can be mounted by the bootstrap or selected directly by IOFindBSDRoot. */
 
 int
 sweet_ufs_rootdev(dev_t *dev)
 {
 	char name[sizeof(ufs_table[0].name)] = "";
-	uint32_t index = BLOCK_MAX_PARTS, found = 0;
+	uint32_t index = BLOCK_MAX_PARTS;
 
 	if (!vayu27_enabled()) {
-		printf("VAYU: rd=ufsroot0: the UFS root is a vayu27=1 path: refused\n");
+		printf("VAYU: ufsroot0: the UFS root is a vayu27=1 path: refused\n");
 		return ENODEV;
 	}
 	if (!ufs_ready) {
-		printf("VAYU: rd=ufsroot0: no UFS mailbox in this run (ufs=2, and the loader's ufs_shared_pa=): refused\n");
+		printf("VAYU: ufsroot0: no UFS mailbox in this run (ufs=2, and the loader's ufs_shared_pa=): refused\n");
 		return ENODEV;
 	}
 	if (!PE_parse_boot_arg_str("ufsroot", name, sizeof(name)) || name[0] == 0) {
-		printf("VAYU: rd=ufsroot0 without ufsroot=NAME: no partition is taken by default: refused\n");
+		printf("VAYU: ufsroot0 without ufsroot=NAME: no partition is taken by default: refused\n");
 		return EINVAL;
 	}
-	for (uint32_t i = 0; i < ufs_parts; i++) {
-		if (strcmp(ufs_table[i].name, name) == 0 && !(ufs_table[i].flags & BLOCK_PART_UNIT)) {
-			index = i;
-			found++;
+	int error = ufs_root_partition(ufs_table, ufs_parts, name, &index);
+	if (error) {
+		printf("VAYU: ufsroot0: ufsroot=%s refused (%d); exactly one ios27 partition required; userdata/darwin forbidden\n",
+		    name, error);
+		return error;
+	}
+	if (ufs_root_part == BLOCK_MAX_PARTS) {
+		uint32_t on = 0, mb = 0;
+
+		ufs_root_part = index;
+		ufs_bsize[UFS_ROOT_MINOR] = ufs_table[index].block_size;
+		PE_parse_boot_argn("vayu_ufs_ramcow", &on, sizeof(on));
+		PE_parse_boot_argn("vayu_ufs_ramcow_mb", &mb, sizeof(mb));
+		if (on == 1 && mb != 0) {
+			if (mb > UFS_COW_MAX_MB) {
+				printf("ufs: RAM-COW limit %u MB exceeds maximum %u MB: root refused\n", mb, UFS_COW_MAX_MB);
+				ufs_root_part = BLOCK_MAX_PARTS;
+				return EINVAL;
+			}
+			ufs_ramcow.alloc = ufs_cow_alloc;
+			ufs_ramcow.release = ufs_cow_free;
+			ufs_ramcow.read_base = ufs_cow_base;
+			error = ufs_cow_init(&ufs_ramcow, ufs_part_bytes(index), (uint64_t)mb << 20);
+			if (error) {
+				printf("ufs: RAM-COW initialization failed (%d), limit %u MB: root refused\n", error, mb);
+				ufs_root_part = BLOCK_MAX_PARTS;
+				return error;
+			}
+			ufs_cow_on = true;
+			printf("ufs: RAM-COW enabled: limit %u MB including %llu bytes metadata; 16K pages, volatile, backend read only\n",
+			    mb, ufs_ramcow.used);
+		} else {
+			printf("ufs: RAM-COW off (requires vayu_ufs_ramcow=1 and nonzero vayu_ufs_ramcow_mb=); root read only\n");
 		}
 	}
-	if (found != 1) {
-		printf("VAYU: rd=ufsroot0: %u partitions named \"%s\" (exactly one wanted): refused\n", found, name);
-		return found == 0 ? ENOENT : EEXIST;
-	}
-	if (ufs_table[index].block_size != 4096 || ufs_part_bytes(index) < (1u << 20)) {
-		printf("VAYU: rd=ufsroot0: %s has blocks of %u, %llu bytes: not a root's partition: refused\n", name,
-		    ufs_table[index].block_size, ufs_part_bytes(index));
-		return EINVAL;
-	}
-	*dev = makedev(ufs_bmajor, index);
-	printf("VAYU: rd=ufsroot0 is %s, %llu MB, read only through the loader\n", name, ufs_part_bytes(index) >> 20);
+	*dev = makedev(ufs_bmajor, UFS_ROOT_MINOR);
+	printf("VAYU: ufsroot0 is %s, %llu MB, %s through the loader\n", name, ufs_part_bytes(index) >> 20,
+	    ufs_cow_on ? "RAM-COW read/write, base read only" : "read only");
 	return 0;
 }
 
@@ -717,7 +915,7 @@ static void
 vayu_ufs_early(void)
 {
 	uint64_t pa = 0, buffer_pa;
-	uint32_t mode = 0;
+	uint32_t mode = 0, guard = 0;
 	vm_offset_t base, buffer;
 
 	if (!PE_parse_boot_argn("ufs", &mode, sizeof(mode)) || mode == 0) {
@@ -726,6 +924,10 @@ vayu_ufs_early(void)
 	if (mode != 2) {
 		printf("ufs: ufs=%u: only the loader's service (ufs=2) is in this kernel: no storage\n", mode);
 		return;
+	}
+	ufs_buf_guard = PE_parse_boot_argn("vayu_ufs_buf_guard", &guard, sizeof(guard)) && guard != 0;
+	if (ufs_buf_guard) {
+		printf("ufs: vayu_ufs_buf_guard=1: answer.taken says when the loader's buffer is free again\n");
 	}
 	if (!PE_parse_boot_argn("ufs_shared_pa", &pa, sizeof(pa)) || pa == 0 || (pa & 7) != 0) {
 		printf("ufs: ufs=2 without the loader's ufs_shared_pa=: no storage\n");
@@ -775,6 +977,15 @@ vayu_ufs_early(void)
 		return;
 	}
 	ufs_ready = true;
+	char root_name[sizeof(ufs_table[0].name)];
+	if (PE_parse_boot_arg_str("ufsroot", root_name, sizeof(root_name))) {
+		dev_t root_alias;
+		int error = sweet_ufs_rootdev(&root_alias);
+
+		if (error) {
+			printf("ufs: ufsroot0 alias unavailable (%d)\n", error);
+		}
+	}
 	printf("ufs: the loader's page at %llx: %u entries, a %u KB buffer; block major %d, read only\n", pa, ufs_parts,
 	    ufs_buffer_size >> 10, ufs_bmajor);
 }
@@ -791,6 +1002,10 @@ vayu_ufs_init(void)
 		return;
 	}
 	ufs_nodes = true;
+	if (ufs_root_part < ufs_parts) {
+		(void)devfs_make_node(makedev(ufs_bmajor, UFS_ROOT_MINOR), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "ufsroot0");
+		(void)devfs_make_node(makedev(ufs_cmajor, UFS_ROOT_MINOR), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rufsroot0");
+	}
 	for (uint32_t i = 0; i < ufs_parts; i++) {
 		char name[48], suffix[8] = "";
 
@@ -813,6 +1028,13 @@ vayu_ufs_init(void)
 	}
 	printf("ufs: %u partitions of the phone's storage as /dev/ufs_NAME and /dev/rufs_NAME, read only, through the "
 	    "loader's %u KB buffer\n", made, ufs_buffer_size >> 10);
+
+	/*
+	 * "disk0" in the IORegistry, the whole logical unit the root lies on: MobileGestalt's NANDSize() and Settings >
+	 * General > About read its size there, and so does the media stack's volume (SweetMedia.cpp). The node is made
+	 * only under vayu_media27_fix=1, and that gate is there, in the file that owns the node.
+	 */
+	sweet_media_publish(ufs_unit_bytes(ufs_root_part));
 
 	if (PE_parse_boot_argn("bcb_reboot", &on, sizeof(on)) && on == 1) {
 		uint32_t offered = ufs_page->bcb_part_plus_one;

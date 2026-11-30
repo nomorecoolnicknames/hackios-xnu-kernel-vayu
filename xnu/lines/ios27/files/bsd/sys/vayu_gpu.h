@@ -7,7 +7,7 @@
  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
  */
 /*
- * VAYU, K8: the Adreno 640 (bsd/dev/vayu_adreno.c), the msm-shaped calls of the service HakiosGPU
+ * VAYU, A-K8: the Adreno 640 (bsd/dev/vayu_adreno.c), the msm-shaped calls of the service HakiosGPU
  * (iokit/Kernel/hakios.gpu.cpp) and the narrow layer between them (bsd/dev/vayu_gpu_abi.c). The 8796 line declared
  * these in its bsd/sys/hakios.input.h, which on this tree is Scion's and is left alone.
  */
@@ -67,7 +67,7 @@ uint32_t vayu_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint3
 void vayu_gpu_report(const char *why);
 bool vayu_gpu_recover(void);
 void vayu_gpu_stop(void);
-/* is the display putting frames on the panel just now (K5 may set it; NULL: no) */
+/* is the display putting frames on the panel just now (A-K5 may set it; NULL: no) */
 extern uint32_t (*hakios_display_frames)(void);
 
 /* iokit/Kernel/hakios.gpu.cpp */

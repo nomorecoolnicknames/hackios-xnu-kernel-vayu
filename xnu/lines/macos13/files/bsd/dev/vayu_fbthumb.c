@@ -7,7 +7,7 @@
  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
  */
 /*
- * VAYU diagnostics: a thumbnail of the screen in the log, for when nobody is looking at the phone (U3G1).
+ * VAYU diagnostics: a thumbnail of the screen in the log, for when nobody is looking at the phone (A-U3G1).
  *
  * Every N seconds the buffer on scanout -- what hakios_fb_scanned() names: the panel's memory, the boot framebuffer
  * MiniIOMobileFramebuffer puts every frame into (iokit/Kernel/MiniIOMobileFramebuffer.cpp; with fb_zero=1 a frame
@@ -21,7 +21,6 @@
  *
  * The thumbnail is taken at once (a few ms of uncached reads) and printed afterwards a line at a time with a pause
  * between lines, so the log keeps flowing: 1080x2400 / 8 = 135x300 in RGB565 is 81000 bytes, 563 lines of 192
- * characters, about 11 s at the default 20 ms a line. tools/fbthumb2png.py (in the repository) turns a log back into PNGs.
  *
  * The same file as the xnu-12377 tree's (vayu/u3g1-fbthumb), the same lines and boot-args; here the framebuffer's
  * start() starts it (vayu_fbthumb_start()).

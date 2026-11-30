@@ -220,7 +220,7 @@ minisandbox_container_path(user_addr_t arg)
 	 * (macos_abi=1) A process without a container is told so (ENOENT): libxpc's _xpc_runtime_is_app_sandboxed()
 	 * takes success and a buffer that does not start with a NUL -- the buffer it filled with 0xaa itself -- for an
 	 * app sandbox, and Security then asked XPCKeychainSandboxCheck for the keychain paths of every daemon
-	 * (authorizationhost's builtin:auto-login waited on it for good, QEMU AQUA r13).
+	 * (authorizationhost's builtin:auto-login waited on it for good, QEMU B-AQUA r13).
 	 */
 	error = hakios_macos_abi != 0 ? ENOENT : 0;
 	for (s = end - argslen; s < end; s += len + 1) {
@@ -321,7 +321,7 @@ minisandbox_policy_syscall(struct proc *p, int call, user_addr_t arg)
  * mkstemp() of Security's AtomicFile, CoreFoundation's and Foundation's atomic writes -- reads it and makes
  * "<path><sentinel>-XXXXXX"; without the sysctl it makes no file at all. securityd's MDS install wrote its databases
  * that way and failed (CSSMERR_DL_MDS_ERROR), securityd aborted, and trustd, LaunchServices and loginwindow waited
- * on it (QEMU AQUA r5, r7). The stand-in confines nothing, so the name only has to be stable for a boot: ".sb-"
+ * on it (QEMU B-AQUA r5, r7). The stand-in confines nothing, so the name only has to be stable for a boot: ".sb-"
  * and eight hex digits, as a Mac's are. Without macos_abi: ENOENT, as before.
  */
 #include <sys/sysctl.h>
@@ -496,7 +496,7 @@ SECURITY_READ_ONLY_LATE(static mac_policy_handle_t) minisandbox_handle;
  *         say whose a request is.
  *   0x54  the caller's own process quarantine (qtn_proc_init_with_self), 0x55 another process's
  *   0x57  quarantine a process (qtn_proc_apply_to_self: { pid, the qtn_proc's words... })
- *         (boot-arg qtn_proc=1 only, AQUA aq16) No process here is quarantined and none is made so: 0x54/0x55
+ *         (boot-arg qtn_proc=1 only, B-AQUA aq16) No process here is quarantined and none is made so: 0x54/0x55
  *         answer ENOATTR, what the kext says of a process without one (libquarantine: QTN_NOT_QUARANTINED), and 0x57
  *         is taken and not kept. iconservicesagent applies a quarantine to itself at its start and exit(1)s when it
  *         cannot ("Failed to enable quarantine."); the Dock waits on it with its main thread

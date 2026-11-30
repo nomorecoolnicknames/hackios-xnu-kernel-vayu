@@ -42,11 +42,11 @@ enum vayu_cpu_state {
 	VAYU_CPU_OFF_FAILED,    /* CPU_OFF came back: parked in WFE, NOT off */
 	VAYU_CPU_UNKNOWN,       /* CPU_ON said ALREADY_ON / ON_PENDING: running something, not ours to stop */
 	VAYU_CPU_ABANDONED,     /* CPU_ON 0, but no checkpoint at all in vayu_smp_arrive_ms: it never ran kernel code, and
-	                         * if it comes now, its first instructions see the gate and switch it off (K2b) */
+	                         * if it comes now, its first instructions see the gate and switch it off (A-K2b) */
 };
 
 /*
- * K2b: the checkpoints a secondary leaves on its way in, from its first instruction (start.s sweet_secondary_entry,
+ * A-K2b: the checkpoints a secondary leaves on its way in, from its first instruction (start.s sweet_secondary_entry,
  * MMU off: straight to memory) to SweetCPU::initCPU, in its slot of vayu_smp_slot[] (psci_smp.c). The boot CPU
  * watches them while it waits (vayu_smp_arrival) and says each one it sees, so the log has how far a CPU came even
  * when it never comes back. VAYU_CRUMB(step) is what is stored; start.s writes the same numbers.

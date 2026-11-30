@@ -1,9 +1,7 @@
 /*
  * W25: the WPA2-PSK 4-way handshake of the vayu station (see sys/vayu_wifi_rsn.h).
  *
- * The PMK is read from /redwood/etc/vayu-wifi/wifi.pmk (the payload image, md1) (boot-arg vayu_wifi_pmk_file=1; another
- * file of that directory: vayu_wifi_pmk_name=NAME), never from a boot argument: boot arguments are logged by the loader,
- * the kernel, launchd and panics.
+ * from a boot argument: boot arguments are logged by the loader, the kernel, launchd and panics.
  *
  * Flow: message 1/4 (pairwise, ack, no MIC) -> SNonce random, PTK = PRF-384(PMK, "Pairwise key
  * expansion", AA|SPA|ANonce|SNonce ordered the standard's way) -> 2/4 with the RSN IE of our
@@ -56,9 +54,7 @@
 #define WMI_CIPHER_TKIP         2U
 #define WMI_CIPHER_CCMP         4U
 
-#define PMK_DIR                 "/redwood/etc/vayu-wifi/"
-#define PMK_NAME                "wifi.pmk"      /* vayu_wifi_pmk_name=NAME: another file of PMK_DIR */
-#define PMK_NAME_MAX            64U
+#define PMK_PATH                "/redwood/etc/vayu-wifi/gunwest.pmk"
 #define PMK_LEN                 32U
 #define PTK_LEN                 48U
 #define KCK_LEN                 16U
@@ -72,7 +68,6 @@ enum rsn_state { RSN_OFF, RSN_WAIT_M1, RSN_WAIT_M3, RSN_KEYED, RSN_FAILED };
 
 static struct {
 	bool pmk_set, pmk_file, tested, armed, started;
-	char pmk_path[sizeof(PMK_DIR) + PMK_NAME_MAX];
 	uint32_t state;
 	uint8_t pmk[PMK_LEN];
 	uint8_t ptk[PTK_LEN], snonce[NONCE_LEN], anonce[NONCE_LEN];
@@ -338,8 +333,8 @@ pmk_read_file(void)
 		rsn.log("vayu-wifi: W25 S0 pmk: ERROR no root volume\n");
 		return false;
 	}
-	if (vnode_lookup(rsn.pmk_path, 0, &vnode, context) != 0) {
-		rsn.log("vayu-wifi: W25 S0 pmk: ERROR %s not found\n", rsn.pmk_path);
+	if (vnode_lookup(PMK_PATH, 0, &vnode, context) != 0) {
+		rsn.log("vayu-wifi: W25 S0 pmk: ERROR " PMK_PATH " not found\n");
 		return false;
 	}
 	VATTR_INIT(&attributes);
@@ -393,47 +388,16 @@ pmk_read_file(void)
 	return true;
 }
 
-/* A file name for PMK_DIR: 1..PMK_NAME_MAX-1 of [A-Za-z0-9._-], not starting with a dot (no path, no ".."). */
-static bool
-pmk_name_ok(const char *name)
-{
-	uint32_t i, len = (uint32_t)strlen(name);
-
-	if (len == 0 || len >= PMK_NAME_MAX || name[0] == '.') {
-		return false;
-	}
-	for (i = 0; i < len; i++) {
-		char c = name[i];
-
-		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-		    c == '.' || c == '_' || c == '-')) {
-			return false;
-		}
-	}
-	return true;
-}
-
 void
 vayu_rsn_reset(int (*log)(const char *format, ...) __printflike(1, 2))
 {
 	uint32_t enabled = 0;
-	char name[PMK_NAME_MAX + 1];
 
 	memset(&rsn, 0, sizeof(rsn));
 	rsn.log = log;
 	rsn.state = RSN_OFF;
-	snprintf(rsn.pmk_path, sizeof(rsn.pmk_path), "%s%s", PMK_DIR, PMK_NAME);
 	if (log == NULL) {
 		return;
-	}
-	if (PE_parse_boot_arg_str("vayu_wifi_pmk_name", name, sizeof(name))) {
-		if (pmk_name_ok(name)) {
-			snprintf(rsn.pmk_path, sizeof(rsn.pmk_path), "%s%s", PMK_DIR, name);
-			rsn.log("vayu-wifi: W25 S0 pmk: the file is %s (vayu_wifi_pmk_name)\n", rsn.pmk_path);
-		} else {
-			rsn.log("vayu-wifi: W25 S0 pmk: vayu_wifi_pmk_name is not a file name (1..%u of A-Z a-z 0-9 . _ -, "
-			    "no leading dot); %s stays\n", PMK_NAME_MAX - 1, rsn.pmk_path);
-		}
 	}
 	PE_parse_boot_argn("vayu_wifi_pmk_file", &enabled, sizeof(enabled));
 	rsn.pmk_file = enabled != 0;

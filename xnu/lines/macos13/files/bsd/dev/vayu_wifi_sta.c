@@ -1,5 +1,4 @@
 /*
- * W23a: open-system AUTH + ASSOC to the test AP (vayu_wifi_ssid) after the W22 scan
  * (boot-arg vayu_wifi_join=1, only with vayu_wifi_scan=1).  Ported from ios-flame
  * phone/wifi/radio.c (commit 745c4341): w_channel, w_vdev_start, w_vdev_simple,
  * w_peer, w_ps_off, w_mgmt_tx, w_ap_rates, w_mgmt_hdr, w_send_auth,
@@ -7,8 +6,7 @@
  * and its completion event as Linux ath10k wmi-tlv.c / wmi-tlv.h
  * (wmi_tlv_mgmt_tx_cmd, WMI_TLV_MGMT_TX_COMPLETION_EVENTID 0x7006,
  * WMI_TLV_VDEV_STOPPED_EVENTID 0x5002).
- * Changes: synchronous and bounded; only a 5 GHz beacon with the SSID of vayu_wifi_ssid (and, with
- * vayu_wifi_bssid_tail=XX:XX, a BSSID ending in those two bytes) is a target (nothing is sent otherwise);
+ * channel 64 whose BSSID ends in d3:a0 is a target (nothing is sent otherwise);
  * no PEER_ASSOC / VDEV_UP / EAPOL / keys: after "assoc status 0" the RX is counted
  * for 3 s, then DEAUTH (reason 3), PEER_DELETE, VDEV_STOP.  BSSIDs masked in the log.
  *
@@ -118,13 +116,12 @@ extern uint32_t vayu_net_keep_secs(void);
 #define TX_LOG_MAX              16U
 #define RX_LOG_MAX              8U
 #define IE_MAX                  768U
-/* The only AP the boot join may talk to: its SSID (vayu_wifi_ssid=; none, no boot join) and, if
- * vayu_wifi_bssid_tail=XX:XX is given, the last two bytes of its BSSID.  A network's name and its
- * router are the owner's, not the code's, so neither has a default. */
-static char target_ssid[33];
-static uint32_t target_ssid_len;
-static uint8_t target_tail[2];
-static bool target_tail_set;
+/* the only AP this code may talk to (the owner's network) */
+#define TARGET_CHAN             64U
+#define TARGET_B4               0xd3U
+#define TARGET_B5               0xa0U
+static char target_ssid[33] = "Gunwest";
+static uint32_t target_ssid_len = 7U;
 
 enum { ST_IDLE, ST_START, ST_AUTH, ST_ASSOC, ST_WINDOW, ST_DONE };
 
@@ -266,39 +263,14 @@ find_ie(const uint8_t *ies, uint32_t len, uint8_t id)
 	return NULL;
 }
 
-/* "XX:XX" (hex, either case) -> two bytes */
-static bool
-parse_tail(const char *text, uint8_t out[2])
-{
-	uint32_t i, v[4];
-
-	if (strlen(text) != 5 || text[2] != ':') {
-		return false;
-	}
-	for (i = 0; i < 4; i++) {
-		char c = text[i < 2 ? i : i + 1];
-
-		v[i] = (c >= '0' && c <= '9') ? (uint32_t)(c - '0') :
-		    ((c | 0x20) >= 'a' && (c | 0x20) <= 'f') ? (uint32_t)((c | 0x20) - 'a' + 10) : 0xffU;
-		if (v[i] == 0xffU) {
-			return false;
-		}
-	}
-	out[0] = (uint8_t)(v[0] << 4 | v[1]);
-	out[1] = (uint8_t)(v[2] << 4 | v[3]);
-	return true;
-}
-
 void
 vayu_sta_reset(int (*log)(const char *format, ...))
 {
 	uint32_t mode = 0;
 	char ssid[sizeof(target_ssid) + 1];
-	char tail[8];
 
-	target_ssid[0] = 0;
-	target_ssid_len = 0;
-	target_tail_set = false;
+	strlcpy(target_ssid, "Gunwest", sizeof(target_ssid));
+	target_ssid_len = 7U;
 	zero(&st, (uint32_t)sizeof(st));
 	tlog = log;
 	vayu_sta_mode = 0;
@@ -319,26 +291,12 @@ vayu_sta_reset(int (*log)(const char *format, ...))
 			tlog("vayu-wifi: w23: vayu_wifi_ssid='%s' (%u bytes) from the boot arguments\n",
 			    target_ssid, target_ssid_len);
 		} else {
-			tlog("vayu-wifi: w23: vayu_wifi_ssid of %u bytes is not 1..%u; no SSID\n",
-			    len, (uint32_t)sizeof(target_ssid) - 1);
-		}
-	}
-	if (PE_parse_boot_arg_str("vayu_wifi_bssid_tail", tail, sizeof(tail))) {
-		if (parse_tail(tail, target_tail)) {
-			target_tail_set = true;
-			tlog("vayu-wifi: w23: vayu_wifi_bssid_tail: only a BSSID ending in ..%02x:%02x\n",
-			    target_tail[0], target_tail[1]);
-		} else {
-			tlog("vayu-wifi: w23: vayu_wifi_bssid_tail='%s' is not XX:XX; any BSSID of the SSID\n", tail);
+			tlog("vayu-wifi: w23: vayu_wifi_ssid of %u bytes is not 1..%u; the default '%s' stays\n",
+			    len, (uint32_t)sizeof(target_ssid) - 1, target_ssid);
 		}
 	}
 	PE_parse_boot_argn("vayu_wifi_join", &mode, sizeof(mode));
 	if (mode == 0) {
-		return;
-	}
-	if (target_ssid_len == 0) {
-		tlog("vayu-wifi: w23: vayu_wifi_join=%u without vayu_wifi_ssid: no boot join; joins iOS asks for "
-		    "are served\n", mode);
 		return;
 	}
 	vayu_sta_mode = (mode == 1 && vayu_scan_mode != 0) ? 1 : 0;
@@ -355,7 +313,7 @@ capture(const uint8_t *f, uint32_t flen, uint32_t chan, int32_t rssi)
 	const uint8_t *s, *ht;
 	uint32_t i, n;
 
-	if (flen < 36 || target_ssid_len == 0) {
+	if (flen < 36) {
 		return;
 	}
 	s = find_ie(f + 36, flen - 36, 0);
@@ -371,11 +329,11 @@ capture(const uint8_t *f, uint32_t flen, uint32_t chan, int32_t rssi)
 	if (ht != NULL && ht[1] >= 1) {
 		chan = ht[2];           /* HT operation: primary channel */
 	}
-	if ((target_tail_set && (f[20] != target_tail[0] || f[21] != target_tail[1])) || chan < 36U || chan > 177U) {
+	if (f[20] != TARGET_B4 || f[21] != TARGET_B5 || chan < 36U || chan > 177U) {
 		if (st.mismatch++ < 2) {
-			tlog("vayu-wifi: w23: '%s' heard on ch %u bssid xx:xx:xx:xx:%02x:%02x: not the target "
-			    "(want 5 GHz%s); ignored\n", target_ssid, chan, f[20], f[21],
-			    target_tail_set ? ", vayu_wifi_bssid_tail" : "");
+			tlog("vayu-wifi: w23: '%s' heard on ch %u bssid xx:xx:xx:xx:%02x:%02x: not the owner's "
+			    "AP (want 5 GHz, ..%02x:%02x); ignored\n", target_ssid, chan, f[20], f[21],
+			    TARGET_B4, TARGET_B5);
 		}
 		return;
 	}
@@ -1473,8 +1431,8 @@ vayu_sta_run(const struct vayu_scan_ops *o)
 
 	if (vayu_sta_mode != 0) {
 		if (!st.have) {
-			o->log("vayu-wifi: W25 S2 join: ERROR no beacon from '%s' on 5 GHz%s in the scan\n",
-			    target_ssid, target_tail_set ? " with that vayu_wifi_bssid_tail" : "");
+			o->log("vayu-wifi: W25 S2 join: ERROR no beacon from '%s' (ch %u) bssid ..%02x:%02x in the scan\n",
+			    target_ssid, TARGET_CHAN, TARGET_B4, TARGET_B5);
 		} else if (rsn_parse(o) != 0 || !vayu_rsn_armed()) {
 			o->log("vayu-wifi: W25 S2 join: ERROR rsn/mgmt pool or no PMK\n");
 		} else if (sta_join_do(o) == 0) {

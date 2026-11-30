@@ -7,7 +7,7 @@
  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
  */
 /*
- * VAYU, K7 (touch): what the touch driver (bsd/dev/vayu_nvt.c), its bus (vayu_qup_spi.c) and the bridge into iOS's
+ * VAYU, A-K7 (touch): what the touch driver (bsd/dev/vayu_nvt.c), its bus (vayu_qup_spi.c) and the bridge into iOS's
  * HID (bsd/dev/vayu_input.c -> SweetHID's digitizer) say to each other. A header of the port's own: Scion's
  * sys/hakios.input.h stays Scion's (its HAKIOS_TOUCH_* numbers are the same as these).
  */

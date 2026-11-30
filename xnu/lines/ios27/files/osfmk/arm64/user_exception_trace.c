@@ -10,14 +10,13 @@
  * Bring-up aid: with boot-arg systrace set, describe every fatal-looking exception a user thread takes, before it is
  * delivered; with ustacks=NAME, where the threads of a process are. There is no crash reporter in this system.
  *
- * Origin: the iOS 16.5 line (tree 6a36d992) osfmk/arm64/user_exception_trace.c (the 8796 line; its systrace_log=1 from another
- * HakiOS port, APSL-2.0: Scion-Project/scion-kernel, branch main, commit 8042def0c06d). Ported to xnu-12377 by K1:
+ * HakiOS port, APSL-2.0: Scion-Project/scion-kernel, branch main, commit 8042def0c06d). Ported to xnu-12377 by A-K1:
  * find_user_regs(), vm_map_switch_to()/vm_map_switch_back(), vm_shared_region_xnu.h. Scion's own crash report
  * (sweet_crash_log(), osfmk/kern/exception.c, at the process's exit) stays as it is; this one is earlier (at the
  * exception, so a crash that a handler turns into abort() is seen where it happened) and adds the text a register
  * points at.
  *
- * Callers (K24): user_exception_trace() from exception_triage_thread() (osfmk/kern/exception.c), user_abort_trace()
+ * Callers : user_exception_trace() from exception_triage_thread() (osfmk/kern/exception.c), user_abort_trace()
  * from __pthread_kill(SIGABRT) in bsd/kern/kern_sig.c; both say nothing without systrace. ustacks= is a timer of its own.
  *
  * Besides the registers it prints the shared cache slide (most crashes are inside system libraries: subtract the slide

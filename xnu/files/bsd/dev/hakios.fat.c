@@ -7,7 +7,7 @@
  * (< 4085, < 65525, else), the long-name entries (attribute 0x0F, ordinal in bits 0-5 of byte 0, 0x40 on
  * the last, 13 UCS-2 characters at bytes 1, 14 and 28, the short name's checksum at byte 13). vayu's
  * "modem" and "bluetooth" partitions are FAT16 with 4096-byte sectors and 4 sectors to a cluster
- * (`file` and mtools on copies of the partitions, 18.11.2026); a long name is what holds
+ * (`file` and mtools on the copies in local UFS partition backup, 18.11.2026); a long name is what holds
  * the lower case there ("modem.mdt" next to a short "MODEM.MDT").
  *
  * Every number read from the volume is checked before it is used as an offset: the clusters against

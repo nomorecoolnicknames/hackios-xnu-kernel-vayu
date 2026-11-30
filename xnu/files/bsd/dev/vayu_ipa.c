@@ -99,6 +99,19 @@
  * No NoC error-logger addresses for SM8150 are in this tree, the lab notes or mainline; they are
  * not read.
  *
+ * c-cell (after the reddit-dive comparison with hackios-raphael, the same SM8150): the cold-boot order
+ * of the handshake was never seen in one place; the lines were there, scattered and without a common
+ * time base. One switch, default 0, logging and reads only:
+ *   vayu_ipa_timeline=1   "ipa-tl: +N ms: <event>", N from MPSS up: our 0x31/1 published, the modem's
+ *                         0x31/2 found, 0x20 INDICATION_REGISTER, each 0x21 INIT_MODEM_DRIVER sent and
+ *                         its answer, 0x35 MODEM_INIT_CMPLT, 0x22 INIT_COMPLETE_IND sent or held,
+ *                         0x23/0x24/0x27, GSI EE0 STATUS (0x1e23000, read every 500 ms after IPA_VERSION
+ *                         answers), every change of the uC area (with vayu_ipa_uc_watch=1), every change
+ *                         of the IPA streams' SMMU fault words, and WDS Start (vayu_cell_data.c). A ring
+ *                         of 64 events, repeated as "ipa-tl: SUMMARY" every 120 s for 30 minutes and
+ *                         right after 0x22 and after a WDS Start. vayu_cell_no_start=1 (vayu_cell_data.c)
+ *                         is the switch that keeps WDS Start from being sent in such a run.
+ *
  * It does not start a WDS data session and it does not claim a GSI packet path yet.
  * vayu_ipa_firmware_ready() is set only after PAS reports the IPA processor ready. The separate
  * vayu_ipa_qmi.c completes INIT_MODEM_DRIVER/INIT_COMPLETE after QRTR is up.
@@ -113,6 +126,7 @@
 #include <pexpert/pexpert.h>
 #include <stdbool.h>
 #include <sys/sysctl.h>
+#include <sys/errno.h>
 #include <sys/systm.h>
 #include <vm/memory_types.h>
 #include <sys/vayu_ipa.h>
@@ -127,6 +141,9 @@
 #define IPA_FILTER_TABLE_SIZE   0x2000   /* vayu default: no qcom,ipa-q6-smem-size in DT */
 #define IPA_SRAM_V41            0x1e47000u      /* 0x1e00000 + 0x40000 + IPA_SW_AREA_RAM_DIRECT_ACCESS_n v3.0..v4.2 */
 #define IPA_SRAM_OLD            0x1e50000u      /* + 0x10000: the IPA v4.5 offset */
+#define IPA_IRQ_AP_PAGE         0x1e43000u
+#define IPA_IRQ_STATUS          0x08u
+#define IPA_IRQ_ENABLE          0x0cu
 
 extern void loader_log_putc(char c);
 extern void loader_checkpoint(uint64_t n);      /* osfmk/arm64/loader_return.c: "xl run N" stops there */
@@ -154,6 +171,7 @@ static struct vayu_rproc ipa_uc_fw = {
 /* a11-qmi (see the top of this file): ipa_smp2p_ready means "our own 428 entry verified", nothing of
  * the modem. vayu_ipa_smp2p_watch / vayu_ipa_smp2p_mainline, both default 0. */
 static uint32_t ipa_smp2p_watch, ipa_smp2p_mainline, ipa_uc_watch;
+static uint32_t ipa_smp2p_early, ipa_gsi_late;
 static volatile bool ipa_watch_running, ipa_watch_stop;
 #define IPA_SMP2P_THEIRS        435
 #define IPA_APCS_MODEM          14      /* dt: the modem's APCS IPC bit (vayu_modem.c .apcs_smp2p) */
@@ -803,6 +821,7 @@ ipa_xbus_vote(const char *why, bool verbose, unsigned *failed)
 	for (unsigned i = 0; i < sizeof(ipa_xbus) / sizeof(ipa_xbus[0]); i++) {
 		struct ipa_xbus *b = &ipa_xbus[i];
 		bool done;
+		uint64_t started;
 
 		if (!(ipa_extra_bus & b->bit)) continue;
 		if (!ipa_xbus_prepare(b)) {
@@ -810,6 +829,7 @@ ipa_xbus_vote(const char *why, bool verbose, unsigned *failed)
 			continue;
 		}
 		ipa_pc(IPA_PS_VOTE, b->name, b->address, IPA_PO_TCS, false);
+		started = ipa_now_ms();
 		done = vayu_rpmh_send_now(&b->address, &b->word, 1, "ipa xbus");
 		ipa_pc_after();
 		if (!done) {
@@ -821,7 +841,8 @@ ipa_xbus_vote(const char *why, bool verbose, unsigned *failed)
 		}
 		sent++;
 		if (verbose) {
-			say("ipa-xbus: %s: %s %#x = %#x: TCS done\n", why, b->name, b->address, b->word);
+			say("ipa-xbus: %s: %s %#x = %#x: TCS done in %llu ms\n", why, b->name, b->address, b->word,
+			    ipa_now_ms() - started);
 		}
 	}
 	return sent;
@@ -1268,6 +1289,195 @@ ipa_post_auth_look(void)
 	    (status & 1) ? "READY" : "NOT ENABLED");
 }
 
+/* CELL5: no clock votes or persist breadcrumbs in the read-only path. */
+static uint32_t ipa_diag5, ipa_rsrc_v41;
+static uint32_t ipa_excp_route; /* vayu_ipa_excp_route=1, default 0 */
+#define IPA_DIAG5_SIZE 65536
+static char ipa_diag5_text[IPA_DIAG5_SIZE];
+static unsigned ipa_diag5_used, ipa_diag5_dropped;
+static LCK_GRP_DECLARE(ipa_diag5_group, "ipa-diag5");
+static LCK_MTX_DECLARE(ipa_diag5_lock, &ipa_diag5_group);
+
+bool
+vayu_ipa_diag5_enabled(void)
+{
+	return ipa_diag5 == 1;
+}
+
+static void ipa_diag5_log(const char *format, ...) __printflike(1, 2);
+static void
+ipa_diag5_log(const char *format, ...)
+{
+	char line[300];
+	va_list list;
+
+	va_start(list, format);
+	vsnprintf(line, sizeof(line), format, list);
+	va_end(list);
+	say("%s", line);
+	lck_mtx_lock(&ipa_diag5_lock);
+	size_t n = strlen(line);
+	if (n < sizeof(ipa_diag5_text) - ipa_diag5_used) {
+		memcpy(ipa_diag5_text + ipa_diag5_used, line, n + 1);
+		ipa_diag5_used += (unsigned)n;
+	} else {
+		ipa_diag5_dropped++;
+	}
+	lck_mtx_unlock(&ipa_diag5_lock);
+}
+
+static int
+ipa_diag5_sysctl SYSCTL_HANDLER_ARGS
+{
+	const size_t size = sizeof(ipa_diag5_text) + 128;
+	char *copy = kalloc_data(size, Z_WAITOK | Z_ZERO);
+	int error;
+
+	if (copy == NULL) return ENOMEM;
+	lck_mtx_lock(&ipa_diag5_lock);
+	snprintf(copy, size, "diag5=%u rsrc_v41=%u dropped=%u\n%s",
+	    ipa_diag5, ipa_rsrc_v41, ipa_diag5_dropped, ipa_diag5_text);
+	lck_mtx_unlock(&ipa_diag5_lock);
+	error = sysctl_handle_string(oidp, copy, size, req);
+	kfree_data(copy, size);
+	return error;
+}
+SYSCTL_PROC(_kern, OID_AUTO, vayu_ipa_diag5_trace, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, ipa_diag5_sysctl, "A", "CELL5 read-only resource/endpoint/SRAM/QRTR trace");
+
+void
+vayu_ipa_diag5_qrtr(uint32_t command, uint32_t node, uint32_t port,
+    uint32_t service, uint32_t instance, uint32_t server_node, uint32_t server_port)
+{
+	if (!vayu_ipa_diag5_enabled()) return;
+	ipa_diag5_log("ipa-diag5: QRTR %s from %u:%u service %#x version %u instance %u word %#x server %u:%u\n",
+	    command == 10 ? "NEW_LOOKUP" : "NEW_SERVER", node, port, service,
+	    instance & 0xff, instance >> 8, instance, server_node, server_port);
+}
+
+void
+vayu_ipa_diag5_probe_result(int ret, uint16_t result, uint16_t error)
+{
+	if (!vayu_ipa_diag5_enabled()) return;
+	ipa_diag5_log("ipa-diag5: PROBE 0x7fff ret=%d result=%u error=%u (positive: loop answered)\n", ret, result, error);
+}
+
+static void
+ipa_diag5_resource(uint32_t off, uint32_t value)
+{
+	bool src = off < 0x500;
+	unsigned at = off - (src ? 0x400 : 0x500), type = at / 0x20, pair = at % 0x20;
+	static const char *const src_types[] = { "PKT_CONTEXTS", "DESC_LISTS", "DESC_BUFF", "HPS_DMARS", "ACK_ENTRIES" };
+	static const char *const dst_types[] = { "DATA_SECTORS", "DPS_DMARS" };
+
+	if (pair <= 0xc && type < (src ? 5u : 2u)) {
+		unsigned group = pair / 2;
+		ipa_diag5_log("ipa-diag5: %s rt%u %s +%#x=%#010x g%u=%u/%u g%u=%u/%u%s\n",
+		    src ? "SRC" : "DST", type, src ? src_types[type] : dst_types[type], off, value,
+		    group, value & 0x3f, (value >> 8) & 0x3f,
+		    group + 1, (value >> 16) & 0x3f, (value >> 24) & 0x3f,
+		    group >= 4 ? " (groups absent on v4.1)" : "");
+	} else {
+		ipa_diag5_log("ipa-diag5: %s +%#x=%#010x (reserved on v4.1)\n", src ? "SRC" : "DST", off, value);
+	}
+}
+
+static uint32_t
+ipa_diag5_crc(vm_offset_t base, uint32_t off, uint32_t size)
+{
+	uint32_t crc = ~0u;
+
+	for (uint32_t at = 0; at < size; at += 4) {
+		uint32_t word = *(volatile uint32_t *)(base + off + at);
+		for (unsigned byte = 0; byte < 4; byte++, word >>= 8) {
+			crc ^= word & 0xff;
+			for (unsigned bit = 0; bit < 8; bit++) crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1)));
+		}
+	}
+	return ~crc;
+}
+
+void
+vayu_ipa_diag5_snapshot(const char *phase)
+{
+	static vm_offset_t sram;
+	static const uint8_t eps[] = { 3, 4, 13, 14, 16, 5, 2, 10, 11 };
+	static const struct { const char *name; uint32_t off, size; } regions[] = {
+		{ "hdr", 0x688, 0x140 }, { "proc_ctx", 0x7d0, 0x200 }, { "modem_mem", 0x13f0, 0x100c },
+	};
+	uint32_t version;
+
+	if (!vayu_ipa_diag5_enabled()) return;
+	ipa_diag5_log("ipa-diag5: BEGIN %s rsrc_v41=%u\n", phase, ipa_rsrc_v41);
+	if (ipa_regs == 0) {
+		ipa_diag5_log("ipa-diag5: SKIP registers unmapped\n");
+		return;
+	}
+	version = *(volatile uint32_t *)(ipa_regs + 0x34);
+	if (version == 0 || version == ~0u) {
+		ipa_diag5_log("ipa-diag5: SKIP IPA_VERSION=%#x\n", version);
+		return;
+	}
+	for (uint32_t base = 0x400; base <= 0x500; base += 0x100) {
+		for (uint32_t off = base; off < base + 0x80; off += 4) {
+			ipa_diag5_resource(off, *(volatile uint32_t *)(ipa_regs + off));
+		}
+	}
+	/* The requested 0x400..0x47c window ends before source type 4. */
+	ipa_diag5_resource(0x480, *(volatile uint32_t *)(ipa_regs + 0x480));
+	ipa_diag5_resource(0x484, *(volatile uint32_t *)(ipa_regs + 0x484));
+	for (unsigned i = 0; i < sizeof(eps) / sizeof(eps[0]); i++) {
+		uint32_t base = 0x800 + 0x70 * eps[i];
+		static const uint8_t offsets[] = { 0, 8, 0xc, 0x10, 0x20, 0x24, 0x28, 0x38, 0x3c, 0x40 };
+		uint32_t v[10];
+
+		for (unsigned j = 0; j < 10; j++) v[j] = *(volatile uint32_t *)(ipa_regs + base + offsets[j]);
+		ipa_diag5_log("ipa-diag5: EP%u +%#x %s CTRL=%#x CFG=%#x NAT=%#x HDR=%#x MODE=%#x AGGR=%#x ROUTE=%#x RSRC_GRP=%#x SEQ=%#x STATUS=%#x\n",
+		    eps[i], base, i < 5 ? "modem" : "AP", v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9]);
+	}
+	if (ipa_sram_fix != 1 || ipa_restricted > 0x2800 - 0x23fc || (ipa_restricted & 3)) {
+		ipa_diag5_log("ipa-diag5: SRAM SKIP base/restricted outside v4.1 window\n");
+	} else {
+		if (sram == 0) sram = ml_io_map_unmappable(vayu_ipa_sram_base(), 0x4000, VM_WIMG_IO);
+		if (sram == 0) {
+			ipa_diag5_log("ipa-diag5: SRAM SKIP map failed\n");
+		} else {
+			for (unsigned i = 0; i < sizeof(regions) / sizeof(regions[0]); i++) {
+				ipa_diag5_log("ipa-diag5: SRAM %s pa=%#x off=%#x size=%#x crc32=%08x\n", regions[i].name,
+				    vayu_ipa_sram_base() + ipa_restricted + regions[i].off, regions[i].off, regions[i].size,
+				    ipa_diag5_crc(sram + ipa_restricted, regions[i].off, regions[i].size));
+			}
+		}
+	}
+	ipa_diag5_log("ipa-diag5: END %s\n", phase);
+}
+
+/* IPA_4_1 entries in downstream ipa_utils.c, using the v4.0 register layout. */
+static bool
+ipa_resources_v41(void)
+{
+	static const struct { uint32_t off, value; } table[] = {
+		{ 0x400, RSRC(1, 63, 1, 63) }, { 0x404, RSRC(0, 0, 1, 63) },
+		{ 0x420, RSRC(10, 10, 10, 10) }, { 0x424, RSRC(0, 0, 8, 8) },
+		{ 0x440, RSRC(12, 12, 14, 14) }, { 0x444, RSRC(0, 0, 8, 8) },
+		{ 0x460, RSRC(0, 63, 0, 63) }, { 0x464, RSRC(0, 63, 0, 63) },
+		{ 0x480, RSRC(14, 14, 20, 20) }, { 0x484, RSRC(0, 0, 14, 14) },
+		{ 0x500, RSRC(4, 4, 4, 4) }, { 0x504, RSRC(3, 3, 2, 2) },
+		{ 0x520, RSRC(2, 63, 1, 63) }, { 0x524, RSRC(1, 2, 0, 2) },
+	};
+	bool ok = true;
+
+	for (unsigned i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
+		IPA_WR(table[i].off, table[i].value);
+		uint32_t got = IPA_RD(table[i].off);
+		ipa_diag5_log("ipa-diag5: RSRC_V41 +%#x want=%#010x got=%#010x %s\n",
+		    table[i].off, table[i].value, got, got == table[i].value ? "OK" : "MISMATCH");
+		if (got != table[i].value) ok = false;
+	}
+	ipa_diag5_log("ipa-diag5: RSRC_V41 readback %s\n", ok ? "PASS" : "FAIL");
+	return ok;
+}
+
 /*
  * Linux's ipa3_init_hw() (ipa_utils.c:4165) in its own order: IPA_VERSION, BCR, CLKON, TX_CFG,
  * QSB, counter, COMP, then ipa3_enable_dcd() (ipa_utils.c:8929 -> IDLE_INDICATION_CFG). The order
@@ -1330,32 +1540,41 @@ ipa_hardware_init(void)
 	say("vayu-ipa: hardware init: BCR %#x, CLKON %#x, COMP %#x, idle %#x\n",
 	    IPA_RD(0x1d0), IPA_RD(0x44), IPA_RD(0x3c), IPA_RD(0x220));
 
-	/* Source groups (valid only 0x400/0x420 and 0x404/0x424), v4.1:
-	 * pkt contexts, descriptor lists, descriptor buffers, ACK entries; and the destination groups
-	 * (0x500/0x520, 0x504/0x524): data sectors and DPS DMARS, UL_DL and LWA_DL. */
+	/* Keep the legacy cell168 writes unless the v4.1 table is explicitly requested. */
 	if (!ipa_hw_group("resource groups 0x1e40400..0x1e4052c")) return false;
-	IPA_WR(0x400, RSRC(1, 1, 0, 0));   /* GRP01 pkt contexts: UL_DL min/max 1 */
-	IPA_WR(0x420, RSRC(1, 1, 0, 0));   /* GRP23 pkt contexts: LWA_DL min/max 1 */
-	IPA_WR(0x404, RSRC(10, 10, 0, 0)); /* GRP01 descriptor lists: UL_DL 10 */
-	IPA_WR(0x424, RSRC(10, 10, 0, 0)); /* GRP23 descriptor lists: LWA_DL 10 */
-	IPA_WR(0x408, RSRC(12, 12, 0, 0)); /* GRP01 descriptor buffers: UL_DL 12 */
-	IPA_WR(0x428, RSRC(14, 14, 0, 0)); /* GRP23 descriptor buffers: LWA_DL 14 */
-	IPA_WR(0x40c, RSRC(14, 14, 0, 0)); /* GRP01 ACK entries: UL_DL 14 */
-	IPA_WR(0x42c, RSRC(20, 20, 0, 0)); /* GRP23 ACK entries: LWA_DL 20 */
-	IPA_WR(0x500, RSRC(4, 4, 0, 0));   /* GRP01 data sectors: UL_DL 4 */
-	IPA_WR(0x520, RSRC(4, 4, 0, 0));   /* GRP23 data sectors: LWA_DL 4 */
-	IPA_WR(0x504, RSRC(3, 3, 0, 0));   /* GRP01 data sectors: UL_DL 3 */
-	IPA_WR(0x524, RSRC(3, 3, 0, 0));   /* GRP23 data sectors: LWA_DL 3 */
-	IPA_WR(0x508, RSRC(2, 2, 0, 0));   /* GRP01 DPS DMARS: UL_DL 2 */
-	IPA_WR(0x528, RSRC(2, 2, 0, 0));   /* GRP23 DPS DMARS: LWA_DL 2 */
-	IPA_WR(0x50c, RSRC(1, 1, 0, 0));   /* GRP01 DPS DMARS: UL_DL 1 */
-	IPA_WR(0x52c, RSRC(1, 1, 0, 0));   /* GRP23 DPS DMARS: LWA_DL 1 */
+	if (ipa_rsrc_v41 == 1) {
+		if (!ipa_resources_v41()) return false;
+	} else {
+		IPA_WR(0x400, RSRC(1, 1, 0, 0));   /* GRP01 pkt contexts: UL_DL min/max 1 */
+		IPA_WR(0x420, RSRC(1, 1, 0, 0));   /* GRP23 pkt contexts: LWA_DL min/max 1 */
+		IPA_WR(0x404, RSRC(10, 10, 0, 0)); /* GRP01 descriptor lists: UL_DL 10 */
+		IPA_WR(0x424, RSRC(10, 10, 0, 0)); /* GRP23 descriptor lists: LWA_DL 10 */
+		IPA_WR(0x408, RSRC(12, 12, 0, 0)); /* GRP01 descriptor buffers: UL_DL 12 */
+		IPA_WR(0x428, RSRC(14, 14, 0, 0)); /* GRP23 descriptor buffers: LWA_DL 14 */
+		IPA_WR(0x40c, RSRC(14, 14, 0, 0)); /* GRP01 ACK entries: UL_DL 14 */
+		IPA_WR(0x42c, RSRC(20, 20, 0, 0)); /* GRP23 ACK entries: LWA_DL 20 */
+		IPA_WR(0x500, RSRC(4, 4, 0, 0));   /* GRP01 data sectors: UL_DL 4 */
+		IPA_WR(0x520, RSRC(4, 4, 0, 0));   /* GRP23 data sectors: LWA_DL 4 */
+		IPA_WR(0x504, RSRC(3, 3, 0, 0));   /* GRP01 data sectors: UL_DL 3 */
+		IPA_WR(0x524, RSRC(3, 3, 0, 0));   /* GRP23 data sectors: LWA_DL 3 */
+		IPA_WR(0x508, RSRC(2, 2, 0, 0));   /* GRP01 DPS DMARS: UL_DL 2 */
+		IPA_WR(0x528, RSRC(2, 2, 0, 0));   /* GRP23 DPS DMARS: LWA_DL 2 */
+		IPA_WR(0x50c, RSRC(1, 1, 0, 0));   /* GRP01 DPS DMARS: UL_DL 1 */
+		IPA_WR(0x52c, RSRC(1, 1, 0, 0));   /* GRP23 DPS DMARS: LWA_DL 1 */
+	}
 
 	if (!ipa_hw_group("exception route 0x1e40048")) return false;
-	/* Exception route: LAN consumer endpoint 10, header table local, retain hdr. */
-	IPA_WR(0x48, 0x1120052);
+	/* vayu_ipa_excp_route=1: change only the two pipe fields, EP9 -> EP10.
+	 * ds-ipa.c:3283-3288 uses !hdr_tbl_lcl=1 and retain_hdr=1; keep both. */
+	if (ipa_excp_route == 1) {
+		IPA_WR(0x48, 0x1140054);
+		say("vayu-ipa: vayu_ipa_excp_route=1 [cell23-v2] IPA_ROUTE=%#x def_pipe=10 frag_pipe=10\n", IPA_RD(0x48));
+	} else {
+		IPA_WR(0x48, 0x1120052);
+	}
 
 	ipa_gcc_look("after the vote and init_hw");
+	vayu_ipa_diag5_snapshot("after init_hw");
 	say("vayu-ipa: hardware init: QSB %#x %#x, CLKON %#x, BCR %#x, COMP %#x, route %#x\n",
 	    IPA_RD(0x74), IPA_RD(0x78), IPA_RD(0x44), IPA_RD(0x1d0), IPA_RD(0x3c), IPA_RD(0x48));
 	return true;
@@ -1489,6 +1708,18 @@ ipa_filter_table_prepare(void)
 }
 
 bool
+vayu_ipa_filter_smem(uint64_t *phys, const volatile uint8_t **virt, uint32_t *size)
+{
+ uint32_t actual=0;
+ if (!ipa_filter_item || !size) return false;
+ uint32_t at=vayu_smem_item(IPA_SM_HOST_MODEM,IPA_FILTER_TABLE_ITEM,&actual);
+ if (at!=ipa_filter_item || actual<IPA_FILTER_TABLE_SIZE) return false;
+ if (!vayu_smem_view(at,actual,phys,virt)) return false;
+ *size=actual;
+ return true;
+}
+
+bool
 vayu_ipa_firmware_up(void)
 {
 	return ipa_fw_ready;
@@ -1566,11 +1797,62 @@ ipa_smp2p_set_ours(uint32_t value)
 	return false;
 }
 
+#define IPA_SMP2P_TRACE_SIZE 8192
+static char ipa_smp2p_trace[IPA_SMP2P_TRACE_SIZE];
+static unsigned ipa_smp2p_trace_used, ipa_smp2p_trace_dropped;
+static bool ipa_smp2p_sampled;
+LCK_GRP_DECLARE(ipa_smp2p_trace_grp, "ipa-smp2p-trace");
+LCK_MTX_DECLARE(ipa_smp2p_trace_lock, &ipa_smp2p_trace_grp);
+
+static void
+ipa_smp2p_log(const char *format, ...)
+{
+	char line[320];
+	va_list ap;
+
+	va_start(ap, format);
+	vsnprintf(line, sizeof(line), format, ap);
+	va_end(ap);
+	say("%s", line);
+	lck_mtx_lock(&ipa_smp2p_trace_lock);
+	size_t n = strlen(line);
+	if (n < sizeof(ipa_smp2p_trace) - ipa_smp2p_trace_used) {
+		memcpy(ipa_smp2p_trace + ipa_smp2p_trace_used, line, n + 1);
+		ipa_smp2p_trace_used += (unsigned)n;
+	} else {
+		ipa_smp2p_trace_dropped++;
+	}
+	lck_mtx_unlock(&ipa_smp2p_trace_lock);
+}
+
+static int
+ipa_smp2p_trace_sysctl SYSCTL_HANDLER_ARGS
+{
+	const size_t size = sizeof(ipa_smp2p_trace) + 128;
+	char *copy = kalloc_data(size, Z_WAITOK | Z_ZERO);
+	int error;
+
+	if (copy == NULL) return ENOMEM;
+	lck_mtx_lock(&ipa_smp2p_trace_lock);
+	if (ipa_smp2p_trace_used != 0) {
+		snprintf(copy, size, "smp2p running %u dropped %u\n%s",
+		    ipa_watch_running, ipa_smp2p_trace_dropped, ipa_smp2p_trace);
+	}
+	lck_mtx_unlock(&ipa_smp2p_trace_lock);
+	error = sysctl_handle_string(oidp, copy, size, req);
+	kfree_data(copy, size);
+	return error;
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, vayu_ipa_smp2p_trace, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, ipa_smp2p_trace_sysctl, "A", "Opt-in IPA SMP2P watcher trace");
+
 /*
  * vayu_ipa_smp2p_watch=1 / vayu_ipa_smp2p_mainline=1 (see the top of this file). Polls both "ipa"
  * entries every 5 ms for 30 minutes (there is no SMP2P interrupt here: vayu_pas.c has no GIC
  * doorbell handling); every change is one line. With the mainline switch a rising bit 0 of the
- * modem's entry is answered once, as ipa_smp2p_notify() does.
+ * modem's entry is answered once, as ipa_smp2p_notify() does. The early switch starts the
+ * same read-only watcher before MPSS; it does not enable the mainline reply.
  */
 static void
 ipa_smp2p_watch_thread(void *argument __unused, wait_result_t wait __unused)
@@ -1579,27 +1861,38 @@ ipa_smp2p_watch_thread(void *argument __unused, wait_result_t wait __unused)
 	uint32_t ours = 0, theirs = 0;
 	bool ours_there = false, theirs_there = false, notified = false, first = true;
 
+	ipa_smp2p_log("ipa-smp2p: begin watch=%u mainline=%u early=%u fw=%u modem_verified=%u\n",
+	    ipa_smp2p_watch, ipa_smp2p_mainline, ipa_smp2p_early, ipa_fw_ready, ipa_smp2p_ready);
+	for (uint32_t item = 424; item <= 444; item++) {
+		uint32_t size = 0, at = vayu_smem_item(IPA_SM_HOST_MODEM, item, &size);
+		if (at && size >= 20 && ipa_smem_word(at) == 0x504d5324) {
+			ipa_smp2p_log("ipa-smp2p: initial item %u size %#x version/features %#x counts %#x flags %#x\n",
+			    item, size, ipa_smem_word(at + 4), ipa_smem_word(at + 12), ipa_smem_word(at + 16));
+		}
+	}
 	while (!ipa_watch_stop && ipa_now_ms() - started < 30 * 60 * 1000) {
 		uint32_t o = 0, t = 0;
 		bool ot = ipa_smp2p_entry(IPA_SMP2P_OURS, &o), tt = ipa_smp2p_entry(IPA_SMP2P_THEIRS, &t);
 
 		if (first || ot != ours_there || o != ours) {
-			say("ipa-smp2p: +%llu ms: ours 428 \"ipa\" %s%#x\n", ipa_now_ms() - started, ot ? "" : "absent ", o);
+			ipa_smp2p_log("ipa-smp2p: +%llu ms: ours 428 \"ipa\" %s%#x\n", ipa_now_ms() - started, ot ? "" : "absent ", o);
 		}
 		if (first || tt != theirs_there || t != theirs) {
-			say("ipa-smp2p: +%llu ms: the modem's 435 \"ipa\" %s%#x%s\n", ipa_now_ms() - started,
+			ipa_smp2p_log("ipa-smp2p: +%llu ms: the modem's 435 \"ipa\" %s%#x%s\n", ipa_now_ms() - started,
 			    tt ? "" : "absent ", t, tt && (t & 1) && !(theirs & 1) ? " (bit 0 rose: a clock query)" : "");
 		}
-		if (ipa_smp2p_mainline && !notified && tt && (t & 1) && !(theirs_there && (theirs & 1))) {
+		if (ipa_smp2p_mainline && !notified && tt && (t & 1)) {
 			/* ipa_smp2p_notify(): the enabled flag first, then the valid flag; the IP0 vote is held
 			 * for the whole run, so "enabled" is true (vendor: ipa_clk_on). */
-			bool done = ipa_smp2p_set_ours(IPA_SMP2P_CLOCK_ON);
+			bool done = ipa_smp2p_set_ours((o & ~3U) | IPA_SMP2P_CLOCK_ON);
 
-			vayu_apcs_ring(IPA_APCS_MODEM);
-			done = ipa_smp2p_set_ours(IPA_SMP2P_CLOCK_ON | IPA_SMP2P_VALID) && done;
-			vayu_apcs_ring(IPA_APCS_MODEM);
-			notified = true;
-			say("ipa-smp2p: +%llu ms: ANSWERED the modem's clock query: ours 428 \"ipa\" -> enabled, then valid "
+			if (done) {
+				vayu_apcs_ring(IPA_APCS_MODEM);
+				done = ipa_smp2p_set_ours((o & ~3U) | IPA_SMP2P_CLOCK_ON | IPA_SMP2P_VALID);
+				if (done) vayu_apcs_ring(IPA_APCS_MODEM);
+			}
+			notified = done;
+			ipa_smp2p_log("ipa-smp2p: +%llu ms: ANSWERED the modem's clock query: ours 428 \"ipa\" -> enabled, then valid "
 			    "(%s), an APCS ring after each\n", ipa_now_ms() - started, done ? "written" : "ERROR no entry");
 			ipa_smp2p_entry(IPA_SMP2P_OURS, &o);
 		}
@@ -1608,13 +1901,22 @@ ipa_smp2p_watch_thread(void *argument __unused, wait_result_t wait __unused)
 		theirs = t;
 		theirs_there = tt;
 		first = false;
+		lck_mtx_lock(&ipa_smp2p_trace_lock);
+		if (!ipa_smp2p_sampled) {
+			ipa_smp2p_sampled = true;
+			thread_wakeup((event_t)&ipa_smp2p_sampled);
+		}
+		lck_mtx_unlock(&ipa_smp2p_trace_lock);
 		delay_for_interval(5, NSEC_PER_MSEC);
 	}
-	say("ipa-smp2p: watcher done (ours %#x, the modem's %s%#x%s)\n", ours, theirs_there ? "" : "absent ", theirs,
+	ipa_smp2p_log("ipa-smp2p: watcher done (ours %#x, the modem's %s%#x%s)\n", ours, theirs_there ? "" : "absent ", theirs,
 	    notified ? ", the query was answered" : "");
+	ipa_smp2p_log("ipa-smp2p: END dropped=%u\n", ipa_smp2p_trace_dropped);
 	ipa_watch_running = false;
 	thread_terminate(current_thread());
 }
+
+static void ipa_tl_fault(const char *who, uint32_t any);
 
 /* vayu_ipa_uc_watch=1 (see the top of this file). */
 static void
@@ -1651,6 +1953,11 @@ ipa_uc_watch_thread(void *argument __unused, wait_result_t wait __unused)
 			    word[0] & 0xff, word[1], word[2], response, response == 1 ? "INIT_COMPLETED" :
 			    response == 2 ? "CMD_COMPLETED" : response == 0 ? "none" : "other", word[4], event, word[6],
 			    word[7], hw_state, (word[8] >> 8) & 0xff, word[9] & 0xffff);
+			if (first || response != (last[3] & 0xff) || hw_state != (last[8] & 0xff) || event != (last[5] & 0xff)) {
+				vayu_ipa_tl("uC response %u (%s) param %#x, event %u, hw_state %u", response,
+				    response == 1 ? "INIT_COMPLETED" : response == 2 ? "CMD_COMPLETED" : response == 0 ? "none" :
+				    "other", word[4], event, hw_state);
+			}
 			if (response == 1 && !init_seen) {
 				init_seen = true;
 				ipa_uc_seen_ready = true;
@@ -1663,7 +1970,7 @@ ipa_uc_watch_thread(void *argument __unused, wait_result_t wait __unused)
 		if (ipa_now_ms() >= next_fault && faults_said < 30) {
 			next_fault = ipa_now_ms() + 10000;
 			faults_said++;
-			(void)vayu_ipa_smmu_faults("uc-watch");
+			ipa_tl_fault("uc-watch", vayu_ipa_smmu_faults("uc-watch"));
 		}
 		delay_for_interval(500, NSEC_PER_MSEC);
 	}
@@ -1686,13 +1993,591 @@ ipa_uc_watch_start(void)
 	thread_deallocate(thread);
 }
 
+/*
+ * vayu_ipa_timeline=1 (c-cell, default 0; see the top of this file): the cold-boot order of the IPA
+ * handshake in one place. Every event (0x20/0x21/0x35/0x22/0x23/0x24/0x27 from vayu_ipa_qmi.c, the uC
+ * area from vayu_ipa_uc_watch, GSI EE0 enabled, SMMU faults, WDS Start from vayu_cell_data.c) is one
+ * "ipa-tl: +N ms ..." line, N counted from MPSS up (vayu_ipa_modem_probe), and is kept in a ring that
+ * "ipa-tl: SUMMARY" repeats every 120 s for 30 minutes: k18 lost its handshake lines to the 1 MB
+ * message buffer, a repeated summary cannot be lost that way. Its own reads: GSI_STATUS 0x1e23000
+ * every 500 ms, only after IPA_VERSION answers, and, when vayu_ipa_uc_watch is off, the SMMU fault
+ * registers every 10 s for 5 minutes. Nothing is written to the hardware.
+ */
+#define IPA_TL_EVENTS           64
+struct ipa_tl_event {
+	uint64_t ms;
+	char text[80];
+};
+static struct ipa_tl_event ipa_tl_ring[IPA_TL_EVENTS];
+static uint32_t ipa_tl_count, ipa_tl_lost;
+static int32_t ipa_tl_mode = -1;        /* -1: the boot-arg not read yet */
+static volatile uint64_t ipa_tl_mpss_ms;
+static uint32_t ipa_tl_faults;          /* the last OR of the SMMU fault words, for "changed" */
+static LCK_GRP_DECLARE(ipa_tl_group, "vayu-ipa-tl");
+static LCK_MTX_DECLARE(ipa_tl_lock, &ipa_tl_group);
+
+static bool
+ipa_tl_on(void)
+{
+	if (ipa_tl_mode < 0) {
+		uint32_t on = 0;
+
+		ipa_tl_mode = PE_parse_boot_argn("vayu_ipa_timeline", &on, sizeof(on)) && on == 1 ? 1 : 0;
+	}
+	return ipa_tl_mode == 1;
+}
+
+/* "+N" from MPSS up, or "boot N" before it is known. */
+static void
+ipa_tl_when(uint64_t ms, char *out, size_t size)
+{
+	uint64_t t0 = ipa_tl_mpss_ms;
+
+	if (t0 == 0) snprintf(out, size, "boot %llu ms", ms);
+	else if (ms >= t0) snprintf(out, size, "+%llu ms", ms - t0);
+	else snprintf(out, size, "-%llu ms", t0 - ms);
+}
+
+void
+vayu_ipa_tl(const char *format, ...)
+{
+	struct ipa_tl_event e;
+	char when[32];
+	va_list list;
+
+	if (!ipa_tl_on()) return;
+	e.ms = ipa_now_ms();
+	va_start(list, format);
+	vsnprintf(e.text, sizeof(e.text), format, list);
+	va_end(list);
+	lck_mtx_lock(&ipa_tl_lock);
+	if (ipa_tl_count < IPA_TL_EVENTS) ipa_tl_ring[ipa_tl_count++] = e;
+	else ipa_tl_lost++;
+	lck_mtx_unlock(&ipa_tl_lock);
+	ipa_tl_when(e.ms, when, sizeof(when));
+	say("ipa-tl: %s: %s\n", when, e.text);
+}
+
+/* A fault word from vayu_ipa_smmu_faults(): an event only when it changes. */
+static void
+ipa_tl_fault(const char *who, uint32_t any)
+{
+	if (!ipa_tl_on() || any == ipa_tl_faults) return;
+	ipa_tl_faults = any;
+	vayu_ipa_tl("SMMU fault status %#x (%s)%s", any, who, any ? " FAULT" : " clear");
+}
+
+static void
+ipa_tl_summary(const char *why)
+{
+	char line[300], when[32];
+	uint32_t count, lost;
+	int at = 0;
+
+	lck_mtx_lock(&ipa_tl_lock);
+	count = ipa_tl_count;
+	lost = ipa_tl_lost;
+	lck_mtx_unlock(&ipa_tl_lock);
+	say("ipa-tl: SUMMARY (%s): %u event(s)%s, times from MPSS up\n", why, count, lost ? " (later ones not kept)" : "");
+	for (uint32_t i = 0; i < count; i++) {
+		ipa_tl_when(ipa_tl_ring[i].ms, when, sizeof(when));
+		at += snprintf(line + at, sizeof(line) - (size_t)at, "%s%s %s", at ? " | " : "", when, ipa_tl_ring[i].text);
+		if (at > 200 || i + 1 == count) {
+			say("ipa-tl: SUMMARY %s\n", line);
+			at = 0;
+		}
+	}
+}
+
+static void
+ipa_tl_thread(void *argument __unused, wait_result_t wait __unused)
+{
+	vm_offset_t gsi = ml_io_map_unmappable(GSI_BASE + 0x1f000, 0x1000, VM_WIMG_IO);
+	uint64_t started = ipa_now_ms(), next_summary = started + 120000, next_fault = started;
+	uint32_t last_status = ~0u, faults_read = 0;
+	bool silent_said = false;
+
+	say("ipa-tl: timeline on (vayu_ipa_timeline=1): GSI_STATUS every 500 ms, SUMMARY every 120 s for 30 min\n");
+	while (!ipa_watch_stop && ipa_now_ms() - started < 30 * 60 * 1000) {
+		uint32_t version = ipa_regs != 0 ? *(volatile uint32_t *)(ipa_regs + 0x34) : 0;
+
+		if (gsi != 0 && version != 0 && version != 0xffffffffU) {
+			uint32_t status = *(volatile uint32_t *)gsi;
+
+			if (status != last_status) {
+				vayu_ipa_tl("GSI EE0 STATUS %#x (enabled %u)", status, status & 1);
+				last_status = status;
+			}
+			silent_said = false;
+		} else if (!silent_said) {
+			silent_said = true;
+			vayu_ipa_tl("IPA_VERSION %#x: GSI_STATUS not read", version);
+		}
+		if (ipa_uc_watch == 0 && faults_read < 30 && ipa_now_ms() >= next_fault) {
+			next_fault = ipa_now_ms() + 10000;
+			faults_read++;
+			ipa_tl_fault("timeline", vayu_ipa_smmu_faults("timeline"));
+		}
+		if (ipa_now_ms() >= next_summary) {
+			next_summary = ipa_now_ms() + 120000;
+			ipa_tl_summary("every 120 s");
+		}
+		delay_for_interval(500, NSEC_PER_MSEC);
+	}
+	ipa_tl_summary("the timeline ends");
+	thread_terminate(current_thread());
+}
+
+/* Called once MPSS is up: time zero of the timeline, and its thread. */
+static void
+ipa_tl_start(void)
+{
+	thread_t thread;
+
+	if (!ipa_tl_on() || ipa_tl_mpss_ms != 0) return;
+	ipa_tl_mpss_ms = ipa_now_ms();
+	vayu_ipa_tl("MPSS up (vayu_ipa_modem_probe): time zero");
+	if (kernel_thread_start(ipa_tl_thread, NULL, &thread) != KERN_SUCCESS) {
+		say("ipa-tl: ERROR no timeline thread\n");
+		return;
+	}
+	thread_deallocate(thread);
+}
+
+/* The uC itself said INIT_COMPLETED in its shared area (vayu_ipa_uc_look or vayu_ipa_uc_watch read it). */
+bool
+vayu_ipa_uc_hw_ready(void)
+{
+	return ipa_uc_seen_ready;
+}
+
+void
+vayu_ipa_init_snapshot(const char *phase)
+{
+	static vm_offset_t sram, irq;
+	uint32_t word[10];
+
+	if (ipa_regs == 0) {
+		return;
+	}
+	uint32_t version = *(volatile uint32_t *)(ipa_regs + 0x34);
+	if (version == 0 || version == 0xffffffffU) {
+		say("ipa-init: %s: IPA_VERSION %#x, snapshot unavailable\n", phase, version);
+		return;
+	}
+	if (sram == 0) {
+		sram = ml_io_map_unmappable(vayu_ipa_sram_base(), 0x1000, VM_WIMG_IO);
+	}
+	if (irq == 0) {
+		irq = ml_io_map_unmappable(IPA_IRQ_AP_PAGE, 0x1000, VM_WIMG_IO);
+	}
+	if (sram == 0 || irq == 0) {
+		say("ipa-init: %s: SRAM or IRQ page unavailable\n", phase);
+		return;
+	}
+	for (unsigned int i = 0; i < sizeof(word) / sizeof(word[0]); i++) {
+		word[i] = *(volatile uint32_t *)(sram + sizeof(uint32_t) * i);
+	}
+	say("ipa-init: %s: IRQ AP status %#x enable %#x\n", phase,
+	    *(volatile uint32_t *)(irq + IPA_IRQ_STATUS), *(volatile uint32_t *)(irq + IPA_IRQ_ENABLE));
+	say("ipa-init: %s: uC header %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
+	    phase, word[0], word[1], word[2], word[3], word[4], word[5], word[6], word[7], word[8], word[9]);
+	(void)vayu_ipa_smmu_faults(phase);
+}
+
+/* vayu_ipa_init_observe=1: first normal 0x21 only, no IRQ clear/enable or uC writes. */
+#define IPA_INIT_SAMPLES 128
+#define IPA_INIT_TRACE_SIZE 32768
+struct ipa_init_sample {
+	uint64_t ms;
+	uint32_t status[2], enable[2], word[10];
+};
+static struct ipa_init_sample ipa_init_samples[IPA_INIT_SAMPLES], ipa_init_last;
+static uint32_t ipa_init_count, ipa_init_dropped, ipa_init_reads;
+static uint64_t ipa_init_started, ipa_init_max_gap, ipa_init_limit;
+static bool ipa_init_running, ipa_init_started_thread, ipa_init_stop;
+static vm_offset_t ipa_init_sram, ipa_init_irq;
+static char ipa_init_trace[IPA_INIT_TRACE_SIZE];
+static LCK_GRP_DECLARE(ipa_init_group, "vayu-ipa-init");
+static LCK_MTX_DECLARE(ipa_init_lock, &ipa_init_group);
+
+static void
+ipa_init_record(const struct ipa_init_sample *sample)
+{
+	if (ipa_init_reads != 0 && sample->ms - ipa_init_last.ms > ipa_init_max_gap) {
+		ipa_init_max_gap = sample->ms - ipa_init_last.ms;
+	}
+	if (ipa_init_reads == 0 ||
+	    memcmp(sample->status, ipa_init_last.status, sizeof(sample->status)) != 0 ||
+	    memcmp(sample->enable, ipa_init_last.enable, sizeof(sample->enable)) != 0 ||
+	    memcmp(sample->word, ipa_init_last.word, sizeof(sample->word)) != 0) {
+		if (ipa_init_count < IPA_INIT_SAMPLES) ipa_init_samples[ipa_init_count++] = *sample;
+		else ipa_init_dropped++;
+	}
+	ipa_init_last = *sample;
+	ipa_init_reads++;
+}
+
+static bool
+ipa_init_read(void)
+{
+	struct ipa_init_sample sample = { .ms = ipa_now_ms() };
+	uint32_t version = *(volatile uint32_t *)(ipa_regs + 0x34);
+
+	if (version == 0 || version == 0xffffffffU) return false;
+	sample.status[0] = *(volatile uint32_t *)(ipa_init_irq + IPA_IRQ_STATUS);
+	sample.enable[0] = *(volatile uint32_t *)(ipa_init_irq + IPA_IRQ_ENABLE);
+	for (unsigned int i = 0; i < 10; i++) {
+		sample.word[i] = *(volatile uint32_t *)(ipa_init_sram + 4 * i);
+	}
+	sample.status[1] = *(volatile uint32_t *)(ipa_init_irq + IPA_IRQ_STATUS);
+	sample.enable[1] = *(volatile uint32_t *)(ipa_init_irq + IPA_IRQ_ENABLE);
+	ipa_init_record(&sample);
+	return true;
+}
+
+static void
+ipa_init_observer_thread(void *argument __unused, wait_result_t wait __unused)
+{
+	lck_mtx_lock(&ipa_init_lock);
+	ipa_init_started_thread = true;
+	thread_wakeup((event_t)&ipa_init_started_thread);
+	while (!ipa_init_stop && !ipa_watch_stop && ipa_now_ms() - ipa_init_started < ipa_init_limit) {
+		if (!ipa_init_read()) break;
+		lck_mtx_unlock(&ipa_init_lock);
+		delay_for_interval(1, NSEC_PER_MSEC);
+		lck_mtx_lock(&ipa_init_lock);
+	}
+	ipa_init_running = false;
+	thread_wakeup((event_t)&ipa_init_running);
+	lck_mtx_unlock(&ipa_init_lock);
+	thread_terminate(current_thread());
+}
+
+bool
+vayu_ipa_init_observe_start(uint32_t timeout_ms)
+{
+	uint32_t mode = 0;
+	thread_t thread;
+
+	if (!PE_parse_boot_argn("vayu_ipa_init_observe", &mode, sizeof(mode)) || mode != 1) return false;
+	if (ipa_regs == 0) return false;
+	ipa_init_sram = ml_io_map_unmappable(vayu_ipa_sram_base(), 0x1000, VM_WIMG_IO);
+	ipa_init_irq = ml_io_map_unmappable(IPA_IRQ_AP_PAGE, 0x1000, VM_WIMG_IO);
+	if (ipa_init_sram == 0 || ipa_init_irq == 0) {
+		say("ipa-init: observe: SRAM or IRQ mapping unavailable\n");
+		return false;
+	}
+	lck_mtx_lock(&ipa_init_lock);
+	ipa_init_started = ipa_now_ms();
+	ipa_init_limit = timeout_ms + 1000ULL;
+	ipa_init_count = ipa_init_dropped = ipa_init_reads = 0;
+	ipa_init_max_gap = 0;
+	ipa_init_stop = ipa_init_started_thread = false;
+	if (!ipa_init_read()) {
+		lck_mtx_unlock(&ipa_init_lock);
+		say("ipa-init: observe: IPA_VERSION unavailable\n");
+		return false;
+	}
+	ipa_init_running = true;
+	if (kernel_thread_start(ipa_init_observer_thread, NULL, &thread) != KERN_SUCCESS) {
+		ipa_init_running = false;
+		lck_mtx_unlock(&ipa_init_lock);
+		say("ipa-init: observe: no thread\n");
+		return false;
+	}
+	thread_deallocate(thread);
+	while (!ipa_init_started_thread) {
+		lck_mtx_sleep(&ipa_init_lock, LCK_SLEEP_DEFAULT, (event_t)&ipa_init_started_thread, THREAD_UNINT);
+	}
+	lck_mtx_unlock(&ipa_init_lock);
+	vayu_ipa_init_snapshot("observe before first 0x21");
+	return true;
+}
+
+void
+vayu_ipa_init_observe_end(int result)
+{
+	size_t at;
+
+	lck_mtx_lock(&ipa_init_lock);
+	ipa_init_stop = true;
+	while (ipa_init_running) {
+		lck_mtx_sleep(&ipa_init_lock, LCK_SLEEP_DEFAULT, (event_t)&ipa_init_running, THREAD_UNINT);
+	}
+	bool final_valid = ipa_init_read();
+	at = snprintf(ipa_init_trace, sizeof(ipa_init_trace),
+	    "first normal 0x21: result %d, elapsed %llu ms, reads %u, changes kept %u dropped %u, "
+	    "max gap %llu ms, final valid %u; target 1 ms, sequential reads, no IRQ writes\n",
+	    result, ipa_now_ms() - ipa_init_started, ipa_init_reads, ipa_init_count, ipa_init_dropped,
+	    ipa_init_max_gap, final_valid ? 1 : 0);
+	/* Preserve the final read even if the change buffer filled or the state never changed. */
+	for (uint32_t i = 0; i <= ipa_init_count; i++) {
+		const struct ipa_init_sample *s = i == ipa_init_count ? &ipa_init_last : &ipa_init_samples[i];
+
+		at += snprintf(ipa_init_trace + at, sizeof(ipa_init_trace) - at,
+		    "%s +%llu ms irq %08x/%08x en %08x/%08x uc %08x %08x %08x %08x %08x "
+		    "%08x %08x %08x %08x %08x\n", i == ipa_init_count ? "last" : "change",
+		    s->ms - ipa_init_started, s->status[0], s->status[1], s->enable[0], s->enable[1],
+		    s->word[0], s->word[1], s->word[2], s->word[3], s->word[4], s->word[5],
+		    s->word[6], s->word[7], s->word[8], s->word[9]);
+	}
+	lck_mtx_unlock(&ipa_init_lock);
+	vayu_ipa_init_snapshot("observe after first 0x21");
+	say("ipa-init: observe: %u reads, %u changes kept, %u dropped, max gap %llu ms; "
+	    "read kern.vayu_ipa_init_trace\n", ipa_init_reads, ipa_init_count, ipa_init_dropped, ipa_init_max_gap);
+}
+
+static int
+ipa_init_trace_sysctl SYSCTL_HANDLER_ARGS
+{
+	int error;
+
+	lck_mtx_lock(&ipa_init_lock);
+	error = sysctl_handle_string(oidp, ipa_init_trace, sizeof(ipa_init_trace), req);
+	lck_mtx_unlock(&ipa_init_lock);
+	return error;
+}
+SYSCTL_PROC(_kern, OID_AUTO, vayu_ipa_init_trace, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, ipa_init_trace_sysctl, "A", "First IPA INIT uC/IRQ observations");
+
+/* vayu_ipa_uc_irq=1: poll-dispatch, independent of the read-only observers. */
+#define IPA_IRQ_CLEAR 0x10u
+#define IPA_UC_IRQ_MASK 0x0cu
+static vm_offset_t ipa_uc_irq_regs, ipa_uc_irq_sram;
+static char ipa_uc_irq_trace[16384];
+static size_t ipa_uc_irq_used;
+static uint32_t ipa_uc_irq_reads, ipa_uc_irq_events, ipa_uc_irq_dropped;
+static uint64_t ipa_uc_irq_max_gap;
+static bool ipa_uc_irq_started, ipa_uc_irq_running;
+static LCK_GRP_DECLARE(ipa_uc_irq_group, "vayu-ipa-uc-irq");
+static LCK_MTX_DECLARE(ipa_uc_irq_lock, &ipa_uc_irq_group);
+
+static uint32_t
+ipa_uc_irq_pending(uint32_t status, uint32_t enable)
+{
+	return status & enable & IPA_UC_IRQ_MASK;
+}
+
+static void
+ipa_uc_irq_dispatch(uint32_t pending, const uint32_t *word)
+{
+	if ((pending & 8) && (word[3] & 0xff) == 1 && (word[9] & 0xffff) == 0x2000) {
+		ipa_uc_seen_ready = true;
+	}
+	/* Unknown responses and ERROR/LOG_INFO events are recorded, without sending commands. */
+}
+
+static void
+ipa_uc_irq_thread(void *argument __unused, wait_result_t wait __unused)
+{
+	uint64_t started = ipa_now_ms(), last = started;
+	uint32_t old_enable = *(volatile uint32_t *)(ipa_uc_irq_regs + IPA_IRQ_ENABLE), enabled;
+
+	*(volatile uint32_t *)(ipa_uc_irq_regs + IPA_IRQ_ENABLE) = old_enable | IPA_UC_IRQ_MASK;
+	__asm__ volatile("dsb sy" ::: "memory");
+	enabled = *(volatile uint32_t *)(ipa_uc_irq_regs + IPA_IRQ_ENABLE);
+	lck_mtx_lock(&ipa_uc_irq_lock);
+	ipa_uc_irq_used = snprintf(ipa_uc_irq_trace, sizeof(ipa_uc_irq_trace),
+	    "before MPSS enable %#x -> %#x; mask %#x, poll target 1 ms, no GIC handler\n", old_enable,
+	    enabled, IPA_UC_IRQ_MASK);
+	ipa_uc_irq_started = true;
+	thread_wakeup((event_t)&ipa_uc_irq_started);
+	lck_mtx_unlock(&ipa_uc_irq_lock);
+	while ((enabled & IPA_UC_IRQ_MASK) == IPA_UC_IRQ_MASK && !ipa_watch_stop &&
+	    ipa_now_ms() - started < 30 * 60 * 1000) {
+		uint32_t version = *(volatile uint32_t *)(ipa_regs + 0x34);
+		uint32_t status, enable, pending;
+		uint64_t now = ipa_now_ms();
+
+		if (version == 0 || version == 0xffffffffU) break;
+		status = *(volatile uint32_t *)(ipa_uc_irq_regs + IPA_IRQ_STATUS);
+		enable = *(volatile uint32_t *)(ipa_uc_irq_regs + IPA_IRQ_ENABLE);
+		pending = ipa_uc_irq_pending(status, enable);
+		lck_mtx_lock(&ipa_uc_irq_lock);
+		ipa_uc_irq_reads++;
+		if (now - last > ipa_uc_irq_max_gap) ipa_uc_irq_max_gap = now - last;
+		last = now;
+		if (pending) {
+			uint32_t word[10], after;
+
+			__asm__ volatile("dmb sy" ::: "memory");
+			for (unsigned i = 0; i < 10; i++) word[i] = *(volatile uint32_t *)(ipa_uc_irq_sram + 4 * i);
+			ipa_uc_irq_dispatch(pending, word);
+			__asm__ volatile("dsb sy" ::: "memory");
+			*(volatile uint32_t *)(ipa_uc_irq_regs + IPA_IRQ_CLEAR) = pending;
+			__asm__ volatile("dsb sy" ::: "memory");
+			after = *(volatile uint32_t *)(ipa_uc_irq_regs + IPA_IRQ_STATUS);
+			ipa_uc_irq_events++;
+			if (ipa_uc_irq_events <= 64 && ipa_uc_irq_used + 256 < sizeof(ipa_uc_irq_trace)) {
+				ipa_uc_irq_used += snprintf(ipa_uc_irq_trace + ipa_uc_irq_used,
+				    sizeof(ipa_uc_irq_trace) - ipa_uc_irq_used,
+				    "+%llu ms status %#x en %#x dispatch %#x uc %08x %08x %08x %08x %08x "
+				    "%08x %08x %08x %08x %08x clear %#x status-after %#x\n", now - started,
+				    status, enable, pending, word[0], word[1], word[2], word[3], word[4], word[5],
+				    word[6], word[7], word[8], word[9], pending, after);
+			} else {
+				ipa_uc_irq_dropped++;
+			}
+		}
+		lck_mtx_unlock(&ipa_uc_irq_lock);
+		delay_for_interval(1, NSEC_PER_MSEC);
+	}
+	if (*(volatile uint32_t *)(ipa_regs + 0x34) != 0 && *(volatile uint32_t *)(ipa_regs + 0x34) != 0xffffffffU) {
+		uint32_t enable = *(volatile uint32_t *)(ipa_uc_irq_regs + IPA_IRQ_ENABLE);
+
+		*(volatile uint32_t *)(ipa_uc_irq_regs + IPA_IRQ_ENABLE) =
+		    (enable & ~IPA_UC_IRQ_MASK) | (old_enable & IPA_UC_IRQ_MASK);
+		__asm__ volatile("dsb sy" ::: "memory");
+	}
+	lck_mtx_lock(&ipa_uc_irq_lock);
+	ipa_uc_irq_running = false;
+	lck_mtx_unlock(&ipa_uc_irq_lock);
+	thread_terminate(current_thread());
+}
+
+static void
+ipa_uc_irq_start(void)
+{
+	uint32_t mode = 0;
+	thread_t thread;
+
+	if (!PE_parse_boot_argn("vayu_ipa_uc_irq", &mode, sizeof(mode)) || mode != 1) return;
+	if (ipa_regs == 0 || *(volatile uint32_t *)(ipa_regs + 0x34) == 0 ||
+	    *(volatile uint32_t *)(ipa_regs + 0x34) == 0xffffffffU) return;
+	ipa_uc_irq_regs = ml_io_map_unmappable(IPA_IRQ_AP_PAGE, 0x1000, VM_WIMG_IO);
+	ipa_uc_irq_sram = ml_io_map_unmappable(vayu_ipa_sram_base(), 0x1000, VM_WIMG_IO);
+	if (ipa_uc_irq_regs == 0 || ipa_uc_irq_sram == 0) {
+		say("ipa-uc-irq: unavailable mapping; not enabled\n");
+		return;
+	}
+	lck_mtx_lock(&ipa_uc_irq_lock);
+	ipa_uc_irq_running = true;
+	if (kernel_thread_start(ipa_uc_irq_thread, NULL, &thread) != KERN_SUCCESS) {
+		ipa_uc_irq_running = false;
+		lck_mtx_unlock(&ipa_uc_irq_lock);
+		say("ipa-uc-irq: no thread; not enabled\n");
+		return;
+	}
+	thread_deallocate(thread);
+	while (!ipa_uc_irq_started) {
+		lck_mtx_sleep(&ipa_uc_irq_lock, LCK_SLEEP_DEFAULT, (event_t)&ipa_uc_irq_started, THREAD_UNINT);
+	}
+	lck_mtx_unlock(&ipa_uc_irq_lock);
+	say("ipa-uc-irq: poll-dispatch before MPSS; enable readback and dispatch in kern.vayu_ipa_uc_irq_trace\n");
+}
+
+static int
+ipa_uc_irq_trace_sysctl SYSCTL_HANDLER_ARGS
+{
+	const size_t size = sizeof(ipa_uc_irq_trace) + 256;
+	char *copy = kalloc_data(size, Z_WAITOK | Z_ZERO);
+	int error;
+
+	if (copy == NULL) return ENOMEM;
+	lck_mtx_lock(&ipa_uc_irq_lock);
+	snprintf(copy, size, "uc_irq started %u running %u reads %u events %u dropped %u max gap %llu ms\n%s",
+	    ipa_uc_irq_started, ipa_uc_irq_running, ipa_uc_irq_reads, ipa_uc_irq_events, ipa_uc_irq_dropped,
+	    ipa_uc_irq_max_gap, ipa_uc_irq_trace);
+	lck_mtx_unlock(&ipa_uc_irq_lock);
+	error = sysctl_handle_string(oidp, copy, size, req);
+	kfree_data(copy, size);
+	return error;
+}
+SYSCTL_PROC(_kern, OID_AUTO, vayu_ipa_uc_irq_trace, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, ipa_uc_irq_trace_sysctl, "A", "Opt-in IPA uC poll-dispatch and clear");
+
+/*
+ * vayu_ipa_uc_counter_notify=1 (c-cell, default 0; vayu_ipa_qmi.c decides when): the AP's half of stock
+ * ipa3_uc_map_cntr_reg_notify() (vayu-r-oss ipa_uc.c:639-647), which ipa_qmi_service.c:285-293 and
+ * :1609-1616 call on IPA 4.1 once both the INIT_MODEM_DRIVER answer and the modem's 0x35 have come, in
+ * whichever order: uC command DEBUG_GET_INFO (3) with parameters 0, completion CMD_COMPLETED (2) whose
+ * responseParams name the command, 6 s at most (ipa3_uc_send_cmd(0, IPA_CPU_2_HW_CMD_DEBUG_GET_INFO,
+ * IPA_HW_2_CPU_RESPONSE_CMD_COMPLETED, false, 6*HZ)). The shared-area layout is mainline ipa_uc.c
+ * struct ipa_uc_mem_area (command +0 u8, command_param +4, command_param_hi +8, response +0xc u8,
+ * response_param +0x10); the doorbell is IPA_IRQ_EE_UC_0 at IPA + 0x301c, bit 0 (msm-4.14
+ * ipa_uc.c:681 ipahal_write_reg_n(IPA_IRQ_EE_UC_n, 0, 0x1); mainline ipa_reg IRQ_UC 0x301c + 0x1000 * ee,
+ * UC_INTR bit 0; UniXNU QcomBaseband ipa/coachz_ipa_v42.h:220). Stock polls nothing: its uC IRQ
+ * completes the command; here the response word is polled every millisecond. Stock's
+ * ipa3_uc_state_check() refuses a command while the uC has not said INIT_COMPLETED; so does this.
+ * The only IPA writes made after MPSS by this file, and only with the boot-arg.
+ * Returns 1 completed, 0 not sent, -1 sent and not completed.
+ */
+int
+vayu_ipa_uc_counter_notify(const char *why)
+{
+	static vm_offset_t uc, irq;
+	uint32_t version, response, params = 0, state;
+	uint64_t begin;
+
+	if (ipa_regs == 0) {
+		say("ipa-uc: counter notify (%s): not sent, the IPA registers are not mapped\n", why);
+		return 0;
+	}
+	version = *(volatile uint32_t *)(ipa_regs + 0x34);
+	if (version == 0 || version == 0xffffffffU) {
+		say("ipa-uc: counter notify (%s): not sent, IPA_VERSION %#x\n", why, version);
+		return 0;
+	}
+	if (uc == 0) uc = ml_io_map_unmappable(vayu_ipa_sram_base(), 0x1000, VM_WIMG_IO);
+	if (irq == 0) irq = ml_io_map_unmappable(IPA_IRQ_AP_PAGE, 0x1000, VM_WIMG_IO);
+	if (uc == 0 || irq == 0) {
+		say("ipa-uc: counter notify (%s): not sent, the uC area or IRQ_EE_UC did not map\n", why);
+		return 0;
+	}
+	response = *(volatile uint8_t *)(uc + 0xc);
+	state = *(volatile uint8_t *)(uc + 0x20);
+	if (response == 1) ipa_uc_seen_ready = true;
+	if (!ipa_uc_seen_ready) {
+		say("ipa-uc: counter notify (%s): not sent, the uC has not said INIT_COMPLETED (response %u, hw_state %u; "
+		    "stock ipa3_uc_state_check() refuses then)\n", why, response, state);
+		vayu_ipa_tl("uC DEBUG_GET_INFO not sent: no INIT_COMPLETED (response %u)", response);
+		return 0;
+	}
+	*(volatile uint32_t *)(uc + 0x4) = 0;
+	*(volatile uint32_t *)(uc + 0x8) = 0;
+	*(volatile uint8_t *)(uc + 0x0) = 3;            /* IPA_CPU_2_HW_CMD_DEBUG_GET_INFO */
+	*(volatile uint8_t *)(uc + 0xc) = 0;
+	*(volatile uint32_t *)(uc + 0x10) = 0;
+	__asm__ volatile("dsb sy" ::: "memory");
+	*(volatile uint32_t *)(irq + 0x1c) = 1;         /* IPA_IRQ_EE_UC_0: UC_INTR */
+	__asm__ volatile("dsb sy" ::: "memory");
+	begin = ipa_now_ms();
+	vayu_ipa_tl("uC DEBUG_GET_INFO sent (%s)", why);
+	for (;;) {
+		response = *(volatile uint8_t *)(uc + 0xc);
+		params = *(volatile uint32_t *)(uc + 0x10);
+		if (response == 2 && (params & 0xff) == 3) break;  /* CMD_COMPLETED, originalCmdOp DEBUG_GET_INFO */
+		if (ipa_now_ms() - begin >= 6000) break;
+		delay_for_interval(1, NSEC_PER_MSEC);
+	}
+	if (response == 2 && (params & 0xff) == 3) {
+		say("ipa-uc: counter notify (%s): DEBUG_GET_INFO CMD_COMPLETED after %llu ms, status %u (params %#x)\n",
+		    why, ipa_now_ms() - begin, (params >> 8) & 0xff, params);
+		vayu_ipa_tl("uC DEBUG_GET_INFO CMD_COMPLETED, status %u", (params >> 8) & 0xff);
+		return 1;
+	}
+	say("ipa-uc: counter notify (%s): DEBUG_GET_INFO NOT completed in 6 s (response %u params %#x hw_state %u; "
+	    "stock BUG()s here)\n", why, response, params, *(volatile uint8_t *)(uc + 0x20));
+	vayu_ipa_tl("uC DEBUG_GET_INFO TIMEOUT (response %u params %#x)", response, params);
+	return -1;
+}
+
+/* The SUMMARY at a moment another file knows is interesting (0x22 sent, WDS Start). */
+void
+vayu_ipa_tl_summary(const char *why)
+{
+	if (ipa_tl_on()) ipa_tl_summary(why);
+}
+
 static void
 ipa_smp2p_watch_start(void)
 {
 	thread_t thread;
 
-	if ((ipa_smp2p_watch == 0 && ipa_smp2p_mainline == 0) || ipa_watch_running) return;
+	if ((ipa_smp2p_watch == 0 && ipa_smp2p_mainline == 0 && ipa_smp2p_early == 0) || ipa_watch_running) return;
 	ipa_watch_stop = false;
+	ipa_smp2p_sampled = false;
 	ipa_watch_running = true;
 	if (kernel_thread_start(ipa_smp2p_watch_thread, NULL, &thread) != KERN_SUCCESS) {
 		ipa_watch_running = false;
@@ -1700,6 +2585,14 @@ ipa_smp2p_watch_start(void)
 		return;
 	}
 	thread_deallocate(thread);
+	if (ipa_smp2p_early == 1) {
+		lck_mtx_lock(&ipa_smp2p_trace_lock);
+		while (!ipa_smp2p_sampled) {
+			lck_mtx_sleep(&ipa_smp2p_trace_lock, LCK_SLEEP_DEFAULT,
+			    (event_t)&ipa_smp2p_sampled, THREAD_UNINT);
+		}
+		lck_mtx_unlock(&ipa_smp2p_trace_lock);
+	}
 	say("ipa-smp2p: watcher started (vayu_ipa_smp2p_watch=%u, vayu_ipa_smp2p_mainline=%u: %s)\n", ipa_smp2p_watch,
 	    ipa_smp2p_mainline, ipa_smp2p_mainline ? "a clock query is answered once" : "read only");
 }
@@ -1752,6 +2645,28 @@ ipa_summary_thread(void *argument __unused, wait_result_t wait __unused)
 static bool ipa_bound;
 
 static void
+ipa_data_prepare_phase(void)
+{
+	/* k31-cell2: the GSI data path starts with a read of GSI_STATUS/GSI_SW_VERSION; say so before
+	 * the first one, so a hang there is not mistaken for a hang in the uC read above. */
+	say("vayu-ipa: about to prepare the GSI data path (a no-op unless vayu_ipa_data=1)\n");
+	ipa_stage("uC poll done (%s); GSI data path next", ipa_uc_seen_ready ? "INIT_COMPLETED" : "not ready");
+	ipa_pc_stage = IPA_PS_DATA;
+	/* (with uc_skip=1 the SRAM pause was the last one before the data path: b9 r1-r4/c1 could not
+	 * tell its first GSI access from the SRAM step. vayu_ipa_pause_trace=1 puts a pause here.) */
+	vayu_ipa_data_step("enter vayu_ipa_data_prepare (GSI data path)");
+	ipa_pc(IPA_PS_DATA, "vayu_ipa_data_prepare", 0, IPA_PO_STEP, false);
+	if (!vayu_ipa_data_prepare()) {
+		say("vayu-ipa: data path preparation failed; IPA stays up, WDS Start will be blocked\n");
+		ipa_stage("GSI data path NOT prepared; firmware ready next");
+	} else {
+		say("vayu-ipa: GSI data path prepare returned (ready %u)\n", vayu_ipa_data_ready() ? 1 : 0);
+		ipa_stage("GSI data path %s; firmware ready next", vayu_ipa_data_ready() ? "READY" : "prepared, not ready");
+	}
+	ipa_pc_after();
+}
+
+static void
 ipa_prepare_once(void)
 {
 	uint32_t enabled = 0, steps = 0, loader = 0;
@@ -1762,7 +2677,14 @@ ipa_prepare_once(void)
 	}
 	if (ipa_prepared) return;
 	ipa_enabled = true;
+	PE_parse_boot_argn("vayu_ipa_diag5", &ipa_diag5, sizeof(ipa_diag5));
+	PE_parse_boot_argn("vayu_ipa_rsrc_v41", &ipa_rsrc_v41, sizeof(ipa_rsrc_v41));
+	if (ipa_diag5 > 1) ipa_diag5 = 0;
+	if (ipa_rsrc_v41 > 1) ipa_rsrc_v41 = 0;
+	if (ipa_rsrc_v41 == 1) ipa_diag5 = 1;
 	PE_parse_boot_argn("vayu_ipa_bus", &ipa_bus_mask, sizeof(ipa_bus_mask));
+	PE_parse_boot_argn("vayu_ipa_excp_route", &ipa_excp_route, sizeof(ipa_excp_route));
+	if (ipa_excp_route > 1) ipa_excp_route = 0;
 	PE_parse_boot_argn("vayu_ipa_post_auth_ms", &ipa_post_auth_ms, sizeof(ipa_post_auth_ms));
 	PE_parse_boot_argn("vayu_ipa_sram", &ipa_sram_fix, sizeof(ipa_sram_fix));
 	PE_parse_boot_argn("vayu_ipa_uc_read", &ipa_uc_reads, sizeof(ipa_uc_reads));
@@ -1787,6 +2709,10 @@ ipa_prepare_once(void)
 	if (ipa_uc_watch > 1) ipa_uc_watch = 0;
 	if (ipa_uc_pas > 1) ipa_uc_pas = 0;
 	PE_parse_boot_argn("vayu_ipa_smp2p_mainline", &ipa_smp2p_mainline, sizeof(ipa_smp2p_mainline));
+	PE_parse_boot_argn("vayu_ipa_smp2p_early", &ipa_smp2p_early, sizeof(ipa_smp2p_early));
+	PE_parse_boot_argn("vayu_ipa_gsi_late", &ipa_gsi_late, sizeof(ipa_gsi_late));
+	if (ipa_smp2p_early > 1) ipa_smp2p_early = 0;
+	if (ipa_gsi_late > 1) ipa_gsi_late = 0;
 	if (ipa_smp2p_watch > 1) ipa_smp2p_watch = 0;
 	if (ipa_smp2p_mainline > 1) ipa_smp2p_mainline = 0;
 	if (ipa_smp2p_watch | ipa_smp2p_mainline) {
@@ -1982,23 +2908,11 @@ ipa_prepare_once(void)
 		say("vayu-data: S0 IPA UC: ERROR uC NOT READY after the hardware init (stock sees the same "
 		    "for ~1 s; the uC can still be alive, its event log arrives later)\n");
 	}
-	/* k31-cell2: the GSI data path starts with a read of GSI_STATUS/GSI_SW_VERSION; say so before
-	 * the first one, so a hang there is not mistaken for a hang in the uC read above. */
-	say("vayu-ipa: about to prepare the GSI data path (a no-op unless vayu_ipa_data=1)\n");
-	ipa_stage("uC poll done (%s); GSI data path next", ipa_uc_seen_ready ? "INIT_COMPLETED" : "not ready");
-	ipa_pc_stage = IPA_PS_DATA;
-	/* (with uc_skip=1 the SRAM pause was the last one before the data path: b9 r1-r4/c1 could not
-	 * tell its first GSI access from the SRAM step. vayu_ipa_pause_trace=1 puts a pause here.) */
-	vayu_ipa_data_step("enter vayu_ipa_data_prepare (GSI data path)");
-	ipa_pc(IPA_PS_DATA, "vayu_ipa_data_prepare", 0, IPA_PO_STEP, false);
-	if (!vayu_ipa_data_prepare()) {
-		say("vayu-ipa: data path preparation failed; IPA stays up, WDS Start will be blocked\n");
-		ipa_stage("GSI data path NOT prepared; firmware ready next");
+	if (ipa_gsi_late == 1) {
+		say("vayu-ipa: GSI data prepare deferred until after MPSS (vayu_ipa_gsi_late=1)\n");
 	} else {
-		say("vayu-ipa: GSI data path prepare returned (ready %u)\n", vayu_ipa_data_ready() ? 1 : 0);
-		ipa_stage("GSI data path %s; firmware ready next", vayu_ipa_data_ready() ? "READY" : "prepared, not ready");
+		ipa_data_prepare_phase();
 	}
-	ipa_pc_after();
 	if (ipa_uc_pas == 1) {
 		ipa_stage("vayu_ipa_uc_pas=1: PAS 0x1B ipa_uc next");
 		if (!vayu_pas_supported(&ipa_uc_fw)) {
@@ -2019,10 +2933,15 @@ ipa_prepare_once(void)
 	 * verify-before-MPSS circular: no item -> not ready -> no "ipa" entry -> the modem never
 	 * starts its IPA task). It is verified in vayu_ipa_modem_probe() after MPSS is up.
 	 */
+	ipa_uc_irq_start();
 	ipa_fw_ready = true;
 	ipa_prepared = true;
 	ipa_stage("firmware ready; waiting for MPSS and our 428 \"ipa\" entry");
 	ipa_pc(IPA_PS_READY, "firmware ready", 0, IPA_PO_STEP, true);
+	if (ipa_smp2p_early == 1) {
+		say("ipa-smp2p: scheduling read-only watcher before MPSS (vayu_ipa_smp2p_early=1)\n");
+		ipa_smp2p_watch_start();
+	}
 	say("vayu-ipa: firmware ready; our 428 \"ipa\" entry is verified after MPSS starts, then QRTR INIT_MODEM_DRIVER\n");
 }
 
@@ -2071,6 +2990,12 @@ vayu_ipa_modem_probe(void)
 	}
 	ipa_smp2p_watch_start();                /* vayu_ipa_smp2p_watch / _mainline only */
 	ipa_uc_watch_start();                   /* vayu_ipa_uc_watch only */
+	ipa_tl_start();                         /* vayu_ipa_timeline only */
+	if (ipa_gsi_late == 1 && !ipa_modem_loader) {
+		vayu_ipa_tl("late GSI prepare after MPSS: begin");
+		ipa_data_prepare_phase();
+		vayu_ipa_tl("late GSI prepare after MPSS: end (ready %u)", vayu_ipa_data_ready() ? 1 : 0);
+	}
 	/*
 	 * Registers only when asked (vayu_ipa_observe_regs=1). The SMP2P item is safe to read; a
 	 * register read of a block the modem may have gated is exactly the class of access that

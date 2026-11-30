@@ -175,6 +175,11 @@ void            MiniIOSurfaceCost(uint32_t * made, uint64_t * making, uint32_t *
  * the frame is in physical memory, and how long a row of the pixels is. False for any other surface.
  */
 bool            MiniIOSurfaceScanout(MiniIOSurface * surface, uint64_t * phys, uint32_t * bytesPerRow);
+/*
+ * The size of the display's own surfaces, the ones the scanout pool is for (default 1125 x 2436; MiniIOMobileFramebuffer
+ * with fb_zero_native=1: the panel's). Before the window server makes any.
+ */
+void            MiniIOSurfaceScanoutSize(uint32_t width, uint32_t height);
 /* The scanout pool: how many frames the loader kept and how many surfaces have one now (for the framebuffer's log). */
 void            MiniIOSurfacePoolInfo(uint32_t * slots, uint32_t * used);
 /* Clear the memory that is kept of surfaces that are gone, for the next ones: when the caller has a moment. */

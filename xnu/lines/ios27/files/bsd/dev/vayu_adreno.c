@@ -7,13 +7,12 @@
  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
  */
 /*
- * Origin: the iOS 16.5 line (tree 6a36d992) bsd/dev/vayu_adreno.c (the 8796 daily line, 1b2dae9). Ported to xnu-12377 (K8):
- *  - started from the K8 hook after devfs (VAYU_HOOK below, vayu27=1), and only with gpu=1 vayu_gpu=1 as before,
+ *  - started from the A-K8 hook after devfs (VAYU_HOOK below, vayu27=1), and only with gpu=1 vayu_gpu=1 as before,
  *    and now with an explicit vayu_cmd_db=0x85f20000 (the address the daily line runs with): no search of
  *    0x0c3f0000; vayu_nozap=1 is refused (a permissions violation on a locked phone);
- *  - the firmware is a file of the running root, /fw/NAME (vayu_input_fw, K7): a640_gmu.bin, a630_sqe.fw,
+ *  - the firmware is a file of the running root, /fw/NAME (vayu_input_fw, A-K7): a640_gmu.bin, a630_sqe.fw,
  *    a640_zap.mdt and its .bNN, all there before the first MMIO, else nothing is started;
- *  - vayu_scm_call() is K3's (one lock for TrustZone), hakios_tl() too; kmem_alloc() the private 5-argument one
+ *  - vayu_scm_call() is A-K3's (one lock for TrustZone), hakios_tl() too; kmem_alloc() the private 5-argument one
  *    (sys/vayu_dma_compat.h); the SMMU tables keep their 4 KB step under the CPU's 16 KB pages;
  *  - the way back: vayu_adreno_quiesce() (every way back, a panic's too: registers only) and hakios_adreno_stop()
  *    (the orderly ones: the clients' lock, then the GPU given back) are registered with the loader before the
@@ -115,7 +114,7 @@
 #include <sys/vayu_locks.h>
 #include <sys/vayu_scm.h>
 
-/* (the kernel builds with warnings on and not as errors: these two are this file's errors -- K7's run ak7-t2) */
+/* (the kernel builds with warnings on and not as errors: these two are this file's errors -- A-K7's run ak7-t2) */
 #pragma clang diagnostic error "-Wuninitialized"
 #pragma clang diagnostic error "-Wsometimes-uninitialized"
 
@@ -3556,7 +3555,7 @@ vayu_gpu_to_memory(void *start, uint64_t size)
 }
 
 /*
- * The two directions apart (SPEC-K8, "cache / fences"). CPU -> GPU, before the GPU reads: dc cvac, the CPU's lines
+ * The two directions apart (SPEC-A-K8, "cache / fences"). CPU -> GPU, before the GPU reads: dc cvac, the CPU's lines
  * written to memory and kept. GPU -> CPU, after a fence and before the CPU reads: dc ivac of every line wholly inside
  * the range (the GPU's bytes are memory's; a line of the CPU's would be stale), dc civac of a line at either end that
  * the range shares with its neighbours (their bytes may be dirty and are not to be dropped). The CPU must not have
@@ -4186,7 +4185,6 @@ vayu_adreno_init(void)
 			/*
 			 * vayu_gpufb_delay=S (default 0: here, at once): the test S seconds later on its own thread -- after the
 			 * loader has given USB up and the live log on 5140 is up (ak8-g2/g2b froze the phone before that,
-			 * with no log), so that its vayu_crumb=2 steps reach the host as they happen.
 			 */
 			PE_parse_boot_argn("vayu_gpufb_delay", &later, sizeof(later));
 			if (later == 0) {

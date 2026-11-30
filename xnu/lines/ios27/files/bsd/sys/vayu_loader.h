@@ -7,7 +7,7 @@
  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
  */
 /*
- * VAYU: what the ports use of the way back to the loader (osfmk/arm64/loader_return.c, K1). The 8796 line's drivers
+ * VAYU: what the ports use of the way back to the loader (osfmk/arm64/loader_return.c, A-K1). The 8796 line's drivers
  * declared these one by one (extern void loader_log_putc(char c); ...) and loader_return() called each driver's
  * quiesce by name; here a driver registers its own, from its start (a VAYU_HOOK of sys/vayu_12377_abi.h):
  *
@@ -52,7 +52,7 @@ int loader_stop_register(const char *name, void (*fn)(void), uint32_t extra_ms, 
 /* told var_save_ask= seconds (default 60) before loader_return_after= is up */
 int loader_before_end_register(void (*fn)(const char *why));
 /*
- * K24 (osfmk/arm64/psci_smp.c): how the other processors are stopped on every way back, a panic's too; true only when
+ * A-K24 (osfmk/arm64/psci_smp.c): how the other processors are stopped on every way back, a panic's too; true only when
  * each one is confirmed off. false: the kernel stays where it is instead of giving the loader the machine back.
  */
 void loader_set_stop_others(bool (*fn)(void));

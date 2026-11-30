@@ -59,6 +59,13 @@ ended it at 589 s on its group-key change), but the access point did not change 
 handling of that change is still untried. The battery went from 60 % to 56 % on USB and the CPU reached 73 °C. Nothing else
 in the table was looked at in those runs.
 
+Later updates across the three kernel lines on `vayu`: iOS 16.5 (`xnu/`) adds flash boot (`boot_vayu`/`darwin`), HFS+
+`/private/var` persistence, 3 cameras including ultra-wide, PN553 NFC, QMI VOICE bind/SMS/IPA GSI READY and modem
+diagnostics (with mobile data RX path still under investigation); macOS 13.4 (`xnu/lines/macos13/`) brings up the NBD
+desktop, HakiosMetal, touch pointer, landscape rotation, and hardware volume buttons; iOS 27 (`xnu/lines/ios27/`) boots
+SpringBoard local UI from UFS with RAM-COW and ports the VAYU driver set behind `vayu27=1` (all new hardware paths
+opt-in, default off).
+
 **This branch.** The kernel here is the k33 line: k33-daily rebuilt from those patches, with later work on top (HFS Plus for
 `/private/var` on the flash, fixes from a review of the drivers, parts of other ports, power and clock options), each new
 behaviour behind a boot argument that is off by default. It builds and boots in QEMU. What ran on the phone is the merged

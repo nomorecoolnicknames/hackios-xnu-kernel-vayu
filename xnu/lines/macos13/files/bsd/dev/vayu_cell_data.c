@@ -1,12 +1,12 @@
 /*
  * vayu cellular data-session control plane: DPM, WDA and WDS over the modem's QRTR.
  *
- * The NAS client proved registration first (0620: LTE). This file starts an IPv4 data
+ * The NAS client proved registration first (0620: LTE MegaFon). This file starts an IPv4 data
  * session only after NAS reports REGISTERED. Two switches exist:
  *
  *   vayu_cell_data=1        the old full-path gate: WDS Start only when the IPA QMI handshake,
  *                           the GSI/data path and en1 are all ready.
- *   vayu_cell_lte=1         this task's switch: the APN of vayu_cell_apn, without it the SIM's default profile;
+ *   vayu_cell_lte=1         this task's switch: APN "internet" unless vayu_cell_apn says otherwise;
  *                           vayu_cell_lte_control=1 (default) allows WDS Start and the address
  *                           after the IPA QMI handshake alone, without GSI. It never claims
  *                           packets in that mode. The packet path is used when vayu_ipa_data=1
@@ -29,7 +29,7 @@
  * run. IPv4 logging is masked to the last octet; the full value stays in the sysctls/interface.
  *
  * No storage is written by the host; the rmtfs overlay handles modem-side NV/EFS activity.
- * The APN is a boot arg only, not an identifier. All retries are bounded and each stage is
+ * The APN is a boot arg/default, not an identifier. All retries are bounded and each stage is
  * read from its reply.
  */
 #include <kern/clock.h>
@@ -142,7 +142,7 @@ static struct {
 	/* vayu_cell_lte=1: this task's opt-in. control_only=1 (default) starts WDS and reads the
 	 * address after the IPA QMI handshake even when the GSI/data path is not ready; it never
 	 * claims packets in that state. vayu_cell_data=1 keeps the old fail-closed behaviour.
-	 * vayu_wds=1 is the k26 switch: the same WDS client, the APN of vayu_cell_apn, and pdp_ip0 on the
+	 * vayu_wds=1 is the k26 switch: the same WDS client, APN internet, and pdp_ip0 on the
 	 * net side; it also defaults to control_only=1 and never enables IPv6. */
 	bool lte;
 	bool wds;
@@ -597,7 +597,7 @@ data_start_session(void)
 	}
 	say("vayu-cell-data: WDS Start Network Interface: IPv4, APN %s (%s), mode %s\n",
 	    data.apn[0] != 0 ? data.apn : "(SIM default profile)",
-	    data.apn[0] != 0 ? "boot arg" : "no APN given",
+	    data.apn[0] != 0 ? "boot arg/default" : "no APN given",
 	    data_packet_path_ready() ? "full path" : "control only");
 	ret = data_request_ms("WDS Start Network Interface", node, port,
 	    VAYU_CELL_WDS_START_NETWORK_INTERFACE, vayu_cell_wds_start_req_ei, &req,
@@ -1056,20 +1056,19 @@ vayu_cell_data_start(struct vayu_qrtr *q)
 		    sizeof(control));
 		data.control_only = control == 1;
 	}
-	/* The APN is the operator's, so it is the boot arguments' (vayu_cell_apn=); without one WDS Start
-	 * carries no APN and the modem uses the SIM's default profile. */
-	if (!PE_parse_boot_argn("vayu_cell_apn", data.apn, sizeof(data.apn))) {
-		data.apn[0] = 0;
+	if (!PE_parse_boot_argn("vayu_cell_apn", data.apn, sizeof(data.apn)) && data.lte) {
+		/* MegaFon: the owner's APN. Not a secret; a boot arg overrides it. */
+		strlcpy(data.apn, "internet", sizeof(data.apn));
 	}
 	data.apn[sizeof(data.apn) - 1] = 0;
 	if (want_wds) {
 		say("vayu-wds: vayu_wds=1: APN %s, control-only %u, pdp_ip0; WDS Start requires "
-		    "vayu_ipa_ready(); packets and pdp_ip0 need vayu_ipa_data=1 and GSI\n",
-		    data.apn[0] != 0 ? data.apn : "(SIM default profile)", data.control_only ? 1 : 0);
+		    "vayu_ipa_ready(); packets and pdp_ip0 need vayu_ipa_data=1 and GSI\n", data.apn,
+		    data.control_only ? 1 : 0);
 	} else if (want_lte) {
 		say("vayu-cell-data: vayu_cell_lte=1: APN %s, control-only %u; WDS Start still requires "
 		    "vayu_ipa_ready() (firmware + INIT_MODEM_DRIVER + INIT_COMPLETE)\n",
-		    data.apn[0] != 0 ? data.apn : "(SIM default profile)", data.control_only ? 1 : 0);
+		    data.apn, data.control_only ? 1 : 0);
 		if (hakios_ipv4_only != 0) {
 			say("vayu-cell-data: vayu_ipv4_only=1: APN %s, WDS PDP IPv4 only; en1 and pdp_ip0 must "
 			    "show no inet6\n", data.apn[0] != 0 ? data.apn : "(SIM default profile)");

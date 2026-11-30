@@ -7,9 +7,9 @@
  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
  */
 /*
- * VAYU (K3): the arithmetic of the kernel's memory rules, without the kernel. Each function here is pure (integers
+ * VAYU : the arithmetic of the kernel's memory rules, without the kernel. Each function here is pure (integers
  * in, integers out, no global state, no kernel header) so that the very code osfmk/arm/io_map.c and
- * osfmk/arm/pmap/pmap.c run is what tools/vayu/tests/k3 runs on a host: the tests do not copy it.
+ * osfmk/arm/pmap/pmap.c run is what tools/vayu/tests/a-k3 runs on a host: the tests do not copy it.
  *
  * Every size is checked before it is added: an address near the top of the 64-bit space is refused, not wrapped.
  * pmask is PAGE_MASK (0x3fff on vayu, 16 KiB pages).
@@ -27,7 +27,7 @@
  * plus the offset. The early path (before kmem) takes the kernel address space from a cursor, virtual_space_start, and
  * must move it by the whole mapped size: xnu moved it by round_page(size), one page short whenever the offset carries
  * the end into one more page (offset 0x3fff, 2 bytes: two pages mapped, one taken), so the next early mapping lay over
- * the last page of this one (SPEC-K3, "io_map, ptoa и 16K").
+ * the last page of this one (SPEC-A-K3, "io_map, ptoa и 16K").
  */
 enum vayu_io_map_result {
 	VAYU_IO_MAP_OK = 0,
@@ -89,7 +89,7 @@ vayu_io_map_take_va(uint64_t cursor, uint64_t bytes, uint64_t pmask, uint64_t li
 }
 
 /*
- * Which physical pages may be Normal Non-Cacheable (WCOMB, RT) rather than Device (K3 commit 2, vayu_wcomb_safe=1).
+ * Which physical pages may be Normal Non-Cacheable (WCOMB, RT) rather than Device (A-K3 commit 2, vayu_wcomb_safe=1).
  *
  * Scion's SWEET layer makes every WCOMB/RT mapping Normal NC, whatever the address (pmap.c pmap_wcomb_normal()): the
  * Exynos boards' framebuffer and panic region are RAM outside the kernel's window, and as Device memory bzero's DC ZVA

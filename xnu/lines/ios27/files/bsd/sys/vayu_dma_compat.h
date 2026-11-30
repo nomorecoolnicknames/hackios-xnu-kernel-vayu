@@ -14,7 +14,7 @@
  * Scion's sys/hakios.xnu.h has the same declarations for the shared drivers (and ml_io_unmap(), FlushPoC_DcacheRegion(),
  * loader_log_line()); either may be included, the prototypes agree.
  *
- * Owner: K3 (VM / pmap / DMA). The contract below is K3's (osfmk/arm64/vayu_mem.c, osfmk/arm/pmap/pmap.c).
+ * Owner: A-K3 (VM / pmap / DMA). The contract below is A-K3's (osfmk/arm64/vayu_mem.c, osfmk/arm/pmap/pmap.c).
  *
  * THE DMA CONTRACT ON VAYU (xnu-12377, 16K pages, no monitor)
  *
@@ -62,12 +62,13 @@
 
 __BEGIN_DECLS
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern vm_offset_t ml_io_map_with_prot(vm_offset_t phys_addr, vm_size_t size, vm_prot_t prot);
 extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 extern uint64_t kvtophys(vm_offset_t va);
 extern void flush_dcache(vm_offset_t addr, unsigned count, int phys);
 
 /*
- * K3 (osfmk/arm64/vayu_mem.c). vayu_dma_alloc: size bytes (rounded up to pages, at most 1 GiB), the last byte below
+ * A-K3 (osfmk/arm64/vayu_mem.c). vayu_dma_alloc: size bytes (rounded up to pages, at most 1 GiB), the last byte below
  * max_pa (0: anywhere), the first page aligned to align (0, or a power of two >= PAGE_SIZE). KERN_SUCCESS: *va, *pa
  * set. Any other answer: nothing allocated, *va and *pa 0. May block (it is not for interrupt context).
  */

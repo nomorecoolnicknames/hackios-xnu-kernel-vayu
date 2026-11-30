@@ -11,15 +11,14 @@
  * only, at the DWC3 core and its QSCRATCH glue, the GCC USB clocks, the Synopsys femto HS PHY and the apps
  * SMMU.
  *
- * Origin: the iOS 16.5 line's NBD branch (d0e149d) bsd/dev/vayu_usbnet.c (the 8796 line, b4-tree 6a36d992). Ported to xnu-12377 (K6):
  *  - only with vayu27=1 (the hook, bsd/dev/vayu_storage.c), and levels 2/3 only with usb_handover=1 as well: the
  *    8796 line's "usb_handover=1 alone is level 3" is gone, both are said;
- *  - the DMA area is K3's write-back RAM with cache maintenance (sys/vayu_dma_compat.h): vayu_dma_alloc below
+ *  - the DMA area is A-K3's write-back RAM with cache maintenance (sys/vayu_dma_compat.h): vayu_dma_alloc below
  *    4 GiB, vayu_dma_sync_for_device/_for_cpu, no pmap_set_cache_attributes(WCOMB) -- the physical aperture of this
  *    kernel would keep a write-back alias of the rings. The rings are laid out so that no cache line is written by
  *    the CPU and the controller at once (sys/vayu_usbnet.h);
  *  - the quiesce is registered with the loader (loader_quiesce_register, sys/vayu_loader.h), not called by name;
- *  - printf() alone: every console line reaches the loader's log on this kernel (sweet_log_append, K1); the
+ *  - printf() alone: every console line reaches the loader's log on this kernel (sweet_log_append, A-K1); the
  *    quiesce, with interrupts off, writes the loader's log directly.
  *
  * Why nothing is written at level 1: during the run the loader's UEFI USB stack drives this controller from its
@@ -34,6 +33,20 @@
  * between the host's usb0 and en2 (3). Above DWC3 that is bsd/dev/vayu_usbnet_ecm.c; the sequence
  * below is Linux's drivers/usb/dwc3, polled from one thread -- no interrupt is attached.
  *
+ * Boot-arg vayu_usbnet_early_dma=1 (default 0), levels 2 and 3: the rings' 144 KiB below 4 GiB are reserved by a
+ * STARTUP hook, as the surface pool reserves its slots (osfmk/arm64/vayu_mem.c:220), and not in dma_area() 30 s
+ * after the thread starts, when nothing that large is left below 4 GiB on one cpu (run: "no 147456 contiguous bytes
+ * below 4 GiB for the rings: 3"). The area is kept until dma_area() takes it and given back if the level's checks
+ * in vayu_usbnet_init() never let the thread take the controller. If the earliest attempt finds nothing, the
+ * reservation is retried at the end of kernel startup, and dma_area() itself tries USB_DMA_TRIES times. Off: one
+ * attempt, in dma_area(), exactly as the base does it.
+ *
+ * Boot-arg vayu_usbnet_phy_lock=1 (default 0), levels 2 and 3: GUSB2PHYCFG0 is one register read and written by two
+ * threads -- the event loop (event_loop(), no lock) and the frame paths under usbnet_lock
+ * (vayu_usbnet_ecm.c:493) -- so the whole command sequence of vayu_usbnet_ep_cmd_rsc() runs under one lock: no
+ * thread's restore of SUSPHY/ENBLSLPM can land between another's clear and its command (gadget.c:411-436). Off: no
+ * lock at all, as the base.
+ *
  * Where everything is:
  *   DWC3 core + glue  0x0a600000, 0x100000   vendor arch/arm64/boot/dts/qcom/sm8150-usb.dtsi:21-22;
  *                                           DWC3 regs at +0xc100.., QSCRATCH at +0xf8800,
@@ -47,6 +60,8 @@
  */
 #include <machine/machine_routines.h>
 #include <kern/clock.h>
+#include <kern/locks.h>
+#include <kern/startup.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -312,6 +327,8 @@ look(unsigned when)
 
 #define USB_TAKE_WAIT_MS        3000    /* our patience with the loader's usb_given */
 #define USB_TAKE_STEP_MS        10
+#define USB_DMA_TRIES           5       /* vayu_usbnet_early_dma=: the attempts at the rings' area */
+#define USB_DMA_RETRY_MS        200     /* ... and the wait between them */
 
 /* The bits of the registers the sequence below reads and writes (drivers/usb/dwc3/core.h). */
 #define DCTL_RUN_STOP           (1u << 31)
@@ -339,6 +356,11 @@ look(unsigned when)
 static uint32_t usb_level;              /* vayu_usbnet=: what the thread was started for */
 static uint32_t usb_delay = 30;         /* usbnet_delay=: seconds before the loader is asked */
 static uint32_t usb_ip = 0x0a0b0002;    /* usbnet_ip=: 10.11.0.2, one uint32 */
+
+static uint32_t usb_early_dma;          /* vayu_usbnet_early_dma=: the rings reserved at startup */
+static uint32_t usb_phy_lock;           /* vayu_usbnet_phy_lock=: GUSB2PHYCFG0 under one lock */
+static bool usb_dma_wanted;             /* ... and the level's checks passed: reserve the rings */
+static bool usb_dma_reserved;           /* the startup hook has them: dma_area() takes them over */
 
 static vm_offset_t usb_dma;             /* the rings: physically contiguous, write-back (sys/vayu_usbnet.h) */
 static uint64_t usb_dma_pa;
@@ -389,7 +411,7 @@ reg_write_logged(const char *name, vm_offset_t offset, uint32_t value)
 }
 
 /*
- * The rings: one physically contiguous piece of write-back RAM below 4 GiB (vayu_dma_alloc_contig_below4g, K3),
+ * The rings: one physically contiguous piece of write-back RAM below 4 GiB (vayu_dma_alloc_contig_below4g, A-K3),
  * laid out in sys/vayu_usbnet.h so that every cache line is the CPU's or the controller's at any one time. The
  * layout is cut in 64-byte lines: a core whose line or writeback granule (CTR_EL0.DminLine, CWG) is larger would
  * write a neighbour back over what the controller put there, so this kernel does not start the controller on one.
@@ -409,27 +431,133 @@ dma_line_ok(void)
 	return true;
 }
 
+/*
+ * One attempt at the rings' area, early (vayu_usbnet_early_dma=1). The area, once had, is kept for dma_area() and not
+ * looked for a second time: another allocation beside it would only take the space it needs.
+ */
+static kern_return_t
+dma_reserve_try(void)
+{
+	vm_size_t size = round_page(USB_DMA_SIZE);
+	vm_offset_t va = 0;
+	uint64_t pa = 0;
+	kern_return_t kr = vayu_dma_alloc_contig_below4g(size, &va, &pa);
+
+	if (kr != KERN_SUCCESS) {
+		return kr;
+	}
+	usb_dma = va;
+	usb_dma_pa = pa;
+	usb_dma_reserved = true;
+	printf("vayu-usbnet: the rings reserved at startup: %lu bytes at %#lx, physical %#llx\n", (unsigned long)size,
+	    (unsigned long)va, pa);
+	return KERN_SUCCESS;
+}
+
+/*
+ * vayu_usbnet_early_dma=1: the area as early as the surface pool reserves its slots (osfmk/arm64/vayu_mem.c:220) --
+ * before IOKit, the root and the root/COW/GEM allocations, which is what leaves a 30 s late dma_area() without
+ * 144 KiB below 4 GiB. This hook also reads vayu_usbnet_phy_lock: both arguments are in place before the first
+ * endpoint command (the thread starts long after this rank).
+ */
+static void
+usbnet_dma_reserve(void)
+{
+	uint32_t level = 0, on = 0;
+	kern_return_t kr;
+
+	PE_parse_boot_argn("vayu_usbnet_phy_lock", &usb_phy_lock, sizeof(usb_phy_lock));
+	if (!PE_parse_boot_argn("vayu_usbnet_early_dma", &usb_early_dma, sizeof(usb_early_dma)) || usb_early_dma == 0) {
+		return;
+	}
+	PE_parse_boot_argn("vayu_usbnet", &level, sizeof(level));
+	PE_parse_boot_argn("vayu27", &on, sizeof(on));
+	if (!on || level < 2) {
+		printf("vayu-usbnet: vayu_usbnet_early_dma=1 needs vayu27=1 and vayu_usbnet=2 or 3: no reservation\n");
+		return;
+	}
+	if (!dma_line_ok()) {
+		return;
+	}
+	usb_dma_wanted = true;
+	kr = dma_reserve_try();
+	if (kr != KERN_SUCCESS) {
+		printf("vayu-usbnet: no %lu contiguous bytes below 4 GiB at the start (%d): tried again at the end of "
+		    "startup\n", (unsigned long)round_page(USB_DMA_SIZE), kr);
+	}
+}
+STARTUP(KTRACE, STARTUP_RANK_FIRST, usbnet_dma_reserve);
+
+/*
+ * ... and at the end of kernel startup, the memory below 4 GiB having been given back and taken on meanwhile: the
+ * waits between the attempts block (delay_for_interval() -> thread_block()), which the first rank cannot do -- the
+ * scheduler comes after it (kern/startup.h).
+ */
+static void
+usbnet_dma_reserve_retry(void)
+{
+	if (!usb_dma_wanted || usb_dma_reserved) {
+		return;
+	}
+	for (uint32_t tries = USB_DMA_TRIES; tries > 1; tries--) {
+		delay_for_interval(USB_DMA_RETRY_MS, NSEC_PER_MSEC);
+		if (dma_reserve_try() == KERN_SUCCESS) {
+			return;
+		}
+	}
+	printf("vayu-usbnet: no %lu contiguous bytes below 4 GiB by the end of startup either: dma_area() tries again\n",
+	    (unsigned long)round_page(USB_DMA_SIZE));
+}
+STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, usbnet_dma_reserve_retry);
+
+/* The reserved area given back: vayu_usbnet_init() found that no thread will take the controller. */
+static void
+dma_unreserve(void)
+{
+	if (!usb_dma_reserved) {
+		return;
+	}
+	printf("vayu-usbnet: the rings reserved at startup given back: %lu bytes, the controller is left alone\n",
+	    (unsigned long)round_page(USB_DMA_SIZE));
+	vayu_dma_free(usb_dma, round_page(USB_DMA_SIZE));
+	usb_dma = 0;
+	usb_dma_pa = 0;
+	usb_dma_reserved = false;
+}
+
 static bool
 dma_area(void)
 {
 	vm_size_t size = round_page(USB_DMA_SIZE);
 	vm_offset_t va = 0;
 	uint64_t pa = 0;
-	kern_return_t kr;
+	kern_return_t kr = KERN_NO_SPACE;
+	uint32_t tries = usb_early_dma != 0 ? USB_DMA_TRIES : 1;
 
+	if (usb_dma_reserved) {
+		usb_dma_reserved = false;       /* (the startup hook's area, taken as it is) */
+		printf("vayu-usbnet: the rings: %lu bytes at %#lx, physical %#llx, reserved at startup, write-back "
+		    "(synced by hand)\n", (unsigned long)size, (unsigned long)usb_dma, usb_dma_pa);
+		return true;
+	}
 	if (!dma_line_ok()) {
 		return false;
 	}
-	kr = vayu_dma_alloc_contig_below4g(size, &va, &pa);
-	if (kr != KERN_SUCCESS) {
-		printf("vayu-usbnet: no %lu contiguous bytes below 4 GiB for the rings: %d\n", (unsigned long)size, kr);
-		return false;
+	while (tries-- != 0) {
+		kr = vayu_dma_alloc_contig_below4g(size, &va, &pa);
+		if (kr == KERN_SUCCESS) {
+			usb_dma = va;
+			usb_dma_pa = pa;
+			printf("vayu-usbnet: the rings: %lu bytes at %#lx, physical %#llx, write-back (synced by hand)\n",
+			    (unsigned long)size, (unsigned long)usb_dma, pa);
+			return true;
+		}
+		if (tries != 0) {
+			delay_for_interval(USB_DMA_RETRY_MS, NSEC_PER_MSEC);
+		}
 	}
-	usb_dma = va;
-	usb_dma_pa = pa;
-	printf("vayu-usbnet: the rings: %lu bytes at %#lx, physical %#llx, write-back (synced by hand)\n",
-	    (unsigned long)size, (unsigned long)usb_dma, pa);
-	return true;
+	printf("vayu-usbnet: no %lu contiguous bytes below 4 GiB for the rings: %d\n", (unsigned long)size, kr);
+	return false;
 }
 
 vm_offset_t
@@ -508,9 +636,19 @@ vayu_usbnet_ep_cmd(unsigned int phys, uint32_t cmd, uint32_t param0, uint32_t pa
 	return vayu_usbnet_ep_cmd_rsc(phys, cmd, param0, param1, param2, NULL);
 }
 
-int
-vayu_usbnet_ep_cmd_rsc(unsigned int phys, uint32_t cmd, uint32_t param0, uint32_t param1, uint32_t param2,
-    uint32_t *rsc)
+/*
+ * GUSB2PHYCFG0 is read and written by two threads (vayu_usbnet_phy_lock=1): the event loop's ep0 commands and the
+ * frame paths', which hold usbnet_lock (vayu_usbnet_ecm.c:493) -- that one does not cover the event loop, so the
+ * register's read-modify-write is serialized here, where every writer comes through. A lock of its own and not
+ * usbnet_lock: vayu_usbnet.c owns the register and cannot take the ECM side's lock (that would be the reverse order
+ * of the two and one deadlock away). Held over the whole sequence, command included: SUSPHY/ENBLSLPM stay clear for
+ * it, as gadget.c:411-436 has them, and no other thread's restore lands in the middle of this one's.
+ */
+static LCK_GRP_DECLARE(usbnet_phy_lck_grp, "vayu-usbnet-phy");
+static LCK_MTX_DECLARE(usbnet_phy_lock, &usbnet_phy_lck_grp);
+
+static int
+ep_cmd_rsc_run(unsigned int phys, uint32_t cmd, uint32_t param0, uint32_t param1, uint32_t param2, uint32_t *rsc)
 {
 	uint32_t cfg = rd(dwc3, GUSB2PHYCFG0), saved = 0, reg = 0;
 	bool done = false;
@@ -564,6 +702,21 @@ vayu_usbnet_ep_cmd_rsc(unsigned int phys, uint32_t cmd, uint32_t param0, uint32_
 		return (int)((reg >> 12) & 0xf);
 	}
 	return 0;
+}
+
+int
+vayu_usbnet_ep_cmd_rsc(unsigned int phys, uint32_t cmd, uint32_t param0, uint32_t param1, uint32_t param2,
+    uint32_t *rsc)
+{
+	int result;
+
+	if (usb_phy_lock == 0) {
+		return ep_cmd_rsc_run(phys, cmd, param0, param1, param2, rsc);
+	}
+	lck_mtx_lock(&usbnet_phy_lock);
+	result = ep_cmd_rsc_run(phys, cmd, param0, param1, param2, rsc);
+	lck_mtx_unlock(&usbnet_phy_lock);
+	return result;
 }
 
 int
@@ -984,16 +1137,19 @@ vayu_usbnet_init(void)
 		if (!PE_parse_boot_argn("usb_handover", &handover, sizeof(handover)) || handover != 1) {
 			printf("vayu-usbnet: level %u needs usb_handover=1 (the loader owns USB): the controller is left alone\n",
 			    level);
+			dma_unreserve();
 			return;
 		}
 		if (!loader_present()) {
 			printf("vayu-usbnet: level %u: no loader listens (no usb_given can come): the controller is left alone\n",
 			    level);
+			dma_unreserve();
 			return;
 		}
 		/* (registered before the controller can be taken: a panic on the way there finds it) */
 		if (loader_quiesce_register("vayu_usbnet", vayu_usbnet_quiesce) != 0) {
 			printf("vayu-usbnet: no room for the quiesce: the controller is left alone\n");
+			dma_unreserve();
 			return;
 		}
 	}
@@ -1003,6 +1159,7 @@ vayu_usbnet_init(void)
 	    level >= 2 ? usb_delay : 0);
 	if (kernel_thread_start(vayu_usbnet_thread, (void *)(uintptr_t)level, &thread) != KERN_SUCCESS) {
 		printf("vayu-usbnet: the thread cannot be started\n");
+		dma_unreserve();
 		return;
 	}
 	thread_deallocate(thread);

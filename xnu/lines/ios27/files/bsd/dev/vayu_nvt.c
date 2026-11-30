@@ -11,17 +11,16 @@
  * wrapper 2, serial engine 0 (0x00c80000, bsd/dev/vayu_qup_spi.c), its touches into iOS's HID through
  * bsd/dev/vayu_input.c (SweetHID's digitizer, iokit/Kernel/arm/hid/SweetHID.cpp).
  *
- * Origin: the iOS 16.5 line (tree 6a36d992) bsd/dev/vayu_nvt.c (the 8796 daily line, 3067ea2; its protocol, firmware
- * download, report decoding and pacing). Ported to xnu-12377 (K7):
+ * download, report decoding and pacing). Ported to xnu-12377 :
  *  - QUP only: the bit-banged path (touch_driver=nvt, the wrong TLMM tile, never saw data) is gone, and so are
  *    its pin arguments; XNU writes no TLMM here (the loader muxes 55-58 to qup17 and applies VDDIO/reset when it
  *    is given nvt_qup=1, xnuloader/loader.c);
- *  - only with vayu27=1 touchscreen=1 nvt_qup=1, from the K7 hook after devfs (bsd/dev/vayu_input.c);
+ *  - only with vayu27=1 touchscreen=1 nvt_qup=1, from the A-K7 hook after devfs (bsd/dev/vayu_input.c);
  *  - the firmware (flashless chip) is a file of the running root, fw/j20s_novatek_ts_fw02.bin (nvt_fw=1: fw01),
  *    read by vayu_input_fw(): a root without it is waited for nvt_fw_wait= seconds (default 60), then the driver
  *    stops -- no "touch screen ready" without firmware info (the 8796 line's vendor fallback is gone);
  *  - touches go to vayu_touch_post() (0..65535, as hakios_touch_post_at() took them); the display's per-second
- *    finger line and touch_off_hz= are not ported (no such hooks of K5's);
+ *    finger line and touch_off_hz= are not ported (no such hooks of A-K5's);
  *  - nvt_selftest=1: once ready, with no finger needed: the chip id, the firmware info read twice and compared,
  *    and nvt_selftest_looks= (default 240) reads of the event buffer -- "nvt: selftest: PASS" when every read
  *    answered and the info held still.
@@ -1160,7 +1159,7 @@ nvt_selftest(void)
 	nvt_dump_one(report);
 }
 
-/* From the K7 hook after devfs (bsd/dev/vayu_input.c): vayu27=1 is the runner's; touchscreen=1 nvt_qup=1 here. */
+/* From the A-K7 hook after devfs (bsd/dev/vayu_input.c): vayu27=1 is the runner's; touchscreen=1 nvt_qup=1 here. */
 void
 vayu_nvt_init(void)
 {

@@ -14,7 +14,6 @@
  * has it), puts in place what the system needs and asks for this. Process 1 only, root only, once, and only with
  * vayu27=1; reading it says whether it was done ("1") or not ("0").
  *
- * Origin: the iOS 16.5 line (tree 6a36d992) bsd/dev/hakios.apfs_check.c (hakios_sysctl_switch_root, the 8796 line's; the rest
  * of that file, the APFS checker, is not ported). vfs_switch_root() of xnu-12377 (bsd/vfs/vfs_subr.c) is 8796's with
  * VMOUNTEDHERE for VMOUNT: the same three arguments and the same semantics.
  */

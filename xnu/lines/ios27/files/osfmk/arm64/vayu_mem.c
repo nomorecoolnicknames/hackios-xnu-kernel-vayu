@@ -7,7 +7,7 @@
  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
  */
 /*
- * VAYU (K3): DMA memory for the vayu drivers, and what vayu_mem_diag=1 says about this kernel's memory. New work of
+ * VAYU : DMA memory for the vayu drivers, and what vayu_mem_diag=1 says about this kernel's memory. New work of
  * this tree; the contract is in bsd/sys/vayu_dma_compat.h.
  *
  * DMA memory here is ordinary write-back RAM: physically contiguous pages from kmem_alloc_contig(), mapped WB in the
@@ -15,11 +15,26 @@
  * maintenance to the point of coherency (vayu_dma_sync_for_device / _for_cpu), never by switching the pages to WCOMB:
  * this kernel has no monitor (VAYU.h), so __ARM_PTE_PHYSMAP__ is 0, the aperture is built of WB L2 blocks
  * (arm_vm_init.c) and pmap_set_cache_attributes() leaves it as it is -- a WCOMB page would keep a WB alias there.
+ *
+ * vayu_mem_guard=1 (default 0) turns on the two checks this file can make and otherwise does not:
+ *   - every run handed out is checked against what the device tree reserves: the vendor's carveouts under
+ *     /reserved-memory and the regions the kernel keeps in /chosen/memory-map. A run that meets one is given back
+ *     instead of being written into by a master the XPU keeps out of it (that is a silent cold reset, not a panic).
+ *     No address is written down here -- the tree is the only source -- so a tree that names no carveout says so in
+ *     the log and nothing else changes.
+ *   - a contiguous surface's pages are not given back while a device still maps them: the surface pool keeps a
+ *     per-slot count (vayu_surface_pool_hold() below, iokit/Kernel/arm/SweetSurface.cpp pins the range) and a slot
+ *     with holders is not handed to the next owner. vayu_mem_guard_ms (default 50, at most 1000) bounds the wait for
+ *     the surface's last GPU submission there.
+ * With 0, or without the argument, no tree is read, no count is kept and every path is the one described above.
  */
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
 #include <kern/debug.h>
 #include <kern/misc_protos.h>
+#include <kern/locks.h>
+#include <kern/startup.h>
+#include <arm/vayu_surface_pool.h>
 #include <machine/atomic.h>
 #include <vm/pmap.h>
 #include <vm/vm_kern_xnu.h>
@@ -27,13 +42,15 @@
 #include <arm/pmap.h>
 #include <arm64/proc_reg.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/device_tree.h>
 #include <pexpert/arm64/board_config.h>
+#include <string.h>
 
 /*
  * What this file and the DMA contract are written for; a build that changes any of it has to look at them again.
  */
 #if defined(ARM_LARGE_MEMORY)
-#error "VAYU: ARM_LARGE_MEMORY changes the kernel's VA layout and link address (K3: keep it off)"
+#error "VAYU: ARM_LARGE_MEMORY changes the kernel's VA layout and link address (A-K3: keep it off)"
 #endif
 #if !defined(__ARM_16K_PG__) || !__ARM_16K_PG__
 #error "VAYU: 16K pages (VAYU.h)"
@@ -44,6 +61,245 @@
 #if __ARM_PTE_PHYSMAP__
 #error "VAYU: the DMA contract assumes the physical aperture is not updated by pmap_set_cache_attributes()"
 #endif
+
+/* ---- vayu_mem_guard=1: what the device tree reserves, and who still maps a run ---- */
+
+#define VAYU_MEM_GUARD_RANGES   32u
+#define VAYU_MEM_GUARD_WHAT     32u
+
+struct vayu_mem_guard_range {
+	uint64_t base, end;
+	char what[VAYU_MEM_GUARD_WHAT];         /* the node or property it was read from */
+};
+
+static struct vayu_mem_guard_range vayu_guard_ranges[VAYU_MEM_GUARD_RANGES];
+static uint32_t vayu_guard_count;               /* ranges kept */
+static uint32_t vayu_guard_lost;                /* ranges that did not fit */
+static uint32_t vayu_guard_unread;              /* nodes whose reg this tree does not say how to read */
+static uint64_t vayu_guard_refused;             /* runs not handed out */
+static volatile bool vayu_guard_parsed;
+static int vayu_guard_on = -1;
+static LCK_GRP_DECLARE(vayu_guard_lck_grp, "vayu_mem_guard");
+static LCK_MTX_DECLARE(vayu_guard_lock, &vayu_guard_lck_grp);
+
+bool vayu_mem_guard_enabled(void);
+
+static void
+vayu_guard_keep(uint64_t base, uint64_t size, const char *what)
+{
+	uint64_t end;
+
+	if (size == 0 || __builtin_add_overflow(base, size, &end)) {
+		return;
+	}
+	if (vayu_guard_count == VAYU_MEM_GUARD_RANGES) {
+		vayu_guard_lost++;
+		return;
+	}
+	vayu_guard_ranges[vayu_guard_count].base = base;
+	vayu_guard_ranges[vayu_guard_count].end = end;
+	strlcpy(vayu_guard_ranges[vayu_guard_count].what, what, VAYU_MEM_GUARD_WHAT);
+	vayu_guard_count++;
+}
+
+/* The cells a node's reg is written in: from the node, else from the parent, else from the root; 0: not said */
+static uint32_t
+vayu_guard_cells_at(DTEntry node, const char *property)
+{
+	void const *value = NULL;
+	unsigned int size = 0;
+
+	if (node != NULL && SecureDTGetProperty(node, property, &value, &size) == kSuccess &&
+	    size == sizeof(uint32_t)) {
+		return *(uint32_t const *)value;
+	}
+	return 0;
+}
+
+static uint32_t
+vayu_guard_cells(DTEntry parent, DTEntry node, const char *property)
+{
+	uint32_t cells = vayu_guard_cells_at(node, property);
+	DTEntry root;
+
+	if (cells == 0) {
+		cells = vayu_guard_cells_at(parent, property);
+	}
+	if (cells == 0 && SecureDTLookupEntry(NULL, "/", &root) == kSuccess) {
+		cells = vayu_guard_cells_at(root, property);
+	}
+	return cells;
+}
+
+static bool
+vayu_guard_disabled(DTEntry node)
+{
+	void const *value = NULL;
+	unsigned int size = 0;
+	char const *status;
+
+	if (SecureDTGetProperty(node, "status", &value, &size) != kSuccess || size < 8) {
+		return false;
+	}
+	status = (char const *)value;
+	if (*status == '\0') {          /* ("\0disabled" is what a disabled node's status looks like) */
+		status++;
+	}
+	return strncmp(status, "disabled", 8) == 0;
+}
+
+/*
+ * A node's reg, one range per (address, size) pair. The tree here is the loader's own (Apple's format,
+ * pexpert/gen/device_tree.c) and its numbers are written in the host's order: no byte swap.
+ */
+static void
+vayu_guard_reg(DTEntry parent, DTEntry node, const char *what)
+{
+	void const *value = NULL;
+	unsigned int size = 0;
+	uint32_t address = vayu_guard_cells(parent, node, "#address-cells");
+	uint32_t length = vayu_guard_cells(parent, node, "#size-cells");
+	uint32_t const *cell;
+	uint32_t cells;
+
+	if ((address != 1 && address != 2) || (length != 1 && length != 2) ||
+	    SecureDTGetProperty(node, "reg", &value, &size) != kSuccess) {
+		vayu_guard_unread++;
+		return;
+	}
+	cells = address + length;
+	cell = (uint32_t const *)value;
+	for (unsigned int i = 0; i + cells <= size / sizeof(uint32_t); i += cells) {
+		uint64_t base = address == 2 ? ((uint64_t)cell[i] << 32) | cell[i + 1] : cell[i];
+		uint64_t bytes = length == 2 ? ((uint64_t)cell[i + address] << 32) | cell[i + address + 1] :
+		    cell[i + address];
+		vayu_guard_keep(base, bytes, what);
+	}
+}
+
+static void
+vayu_guard_reserved_memory(void)
+{
+	DTEntry node, child;
+	OpaqueDTEntryIterator iter;
+	void const *value;
+	unsigned int size;
+	char what[VAYU_MEM_GUARD_WHAT];
+
+	if (SecureDTLookupEntry(NULL, "/reserved-memory", &node) != kSuccess) {
+		printf("VAYU MEM GUARD: no /reserved-memory in this device tree: the vendor's carveouts are not named "
+		    "here, only what /chosen/memory-map keeps\n");
+		return;
+	}
+	if (SecureDTInitEntryIterator(node, &iter) != kSuccess) {
+		return;
+	}
+	while (SecureDTIterateEntries(&iter, &child) == kSuccess) {
+		if (vayu_guard_disabled(child) || SecureDTGetProperty(child, "name", &value, &size) != kSuccess) {
+			continue;
+		}
+		snprintf(what, sizeof(what), "reserved-memory/%s", (char const *)value);
+		vayu_guard_reg(node, child, what);
+	}
+}
+
+/* what this kernel keeps in RAM itself (RAMDisk, TrustCache, ...): each property is one DTMemoryMapRange */
+static void
+vayu_guard_memory_map(void)
+{
+	DTEntry node;
+	OpaqueDTPropertyIterator iter;
+	char const *name;
+	DTMemoryMapRange const *range;
+	unsigned int size;
+	char what[VAYU_MEM_GUARD_WHAT];
+
+	if (SecureDTLookupEntry(NULL, "chosen/memory-map", &node) != kSuccess ||
+	    SecureDTInitPropertyIterator(node, &iter) != kSuccess) {
+		return;
+	}
+	while (SecureDTIterateProperties(&iter, &name) == kSuccess) {
+		if (strcmp(name, "name") == 0 ||
+		    SecureDTGetProperty(node, name, (void const **)&range, &size) != kSuccess ||
+		    size != sizeof(DTMemoryMapRange)) {
+			continue;
+		}
+		snprintf(what, sizeof(what), "memory-map/%s", name);
+		vayu_guard_keep(range->paddr, range->length, what);
+	}
+}
+
+/*
+ * Read once, from the first check: the tree is mapped from boot (pe_init.c) and stays readable, and what the check
+ * needs afterwards are the numbers alone.
+ */
+static void
+vayu_guard_parse(void)
+{
+	uint32_t on = 0;
+
+	vayu_guard_on = PE_parse_boot_argn("vayu_mem_guard", &on, sizeof(on)) && on != 0;
+	if (!vayu_guard_on) {
+		return;
+	}
+	vayu_guard_reserved_memory();
+	vayu_guard_memory_map();
+	printf("VAYU MEM GUARD: %u range(s) the device tree reserves, %u not read, %u lost: device memory is checked "
+	    "against them\n", vayu_guard_count, vayu_guard_unread, vayu_guard_lost);
+	for (uint32_t i = 0; i < vayu_guard_count; i++) {
+		printf("VAYU MEM GUARD: %s [%#llx, %#llx) %llu KiB\n", vayu_guard_ranges[i].what,
+		    vayu_guard_ranges[i].base, vayu_guard_ranges[i].end,
+		    (unsigned long long)((vayu_guard_ranges[i].end - vayu_guard_ranges[i].base) >> 10));
+	}
+	if (vayu_guard_count == 0) {
+		printf("VAYU MEM GUARD: nothing to check against: this tree names no reserved range\n");
+	}
+}
+
+bool
+vayu_mem_guard_enabled(void)
+{
+	if (!vayu_guard_parsed) {
+		lck_mtx_lock(&vayu_guard_lock);
+		if (!vayu_guard_parsed) {
+			vayu_guard_parse();
+			vayu_guard_parsed = true;
+		}
+		lck_mtx_unlock(&vayu_guard_lock);
+	}
+	return vayu_guard_on != 0;
+}
+
+/* 0: the run is clear of everything the tree reserves; n: the n-th range it meets (1-based) */
+static uint32_t
+vayu_guard_meets(uint64_t base, uint64_t end)
+{
+	for (uint32_t i = 0; i < vayu_guard_count; i++) {
+		if (base < vayu_guard_ranges[i].end && end > vayu_guard_ranges[i].base) {
+			return i + 1;
+		}
+	}
+	return 0;
+}
+
+/* true: the run meets a range the tree reserves, and must not be handed out */
+static bool
+vayu_guard_refuse(uint64_t base, vm_size_t bytes, const char *who)
+{
+	uint64_t end;
+	uint32_t hit;
+
+	if (!vayu_mem_guard_enabled() || vayu_guard_count == 0 ||
+	    __builtin_add_overflow(base, (uint64_t)bytes, &end) || (hit = vayu_guard_meets(base, end)) == 0) {
+		return false;
+	}
+	if (__atomic_add_fetch(&vayu_guard_refused, 1, __ATOMIC_RELAXED) <= 16) {
+		printf("VAYU MEM GUARD: %s: %#llx + %lu KiB meets %s [%#llx, %#llx): given back, not handed to a device\n",
+		    who, base, (unsigned long)(bytes >> 10), vayu_guard_ranges[hit - 1].what,
+		    vayu_guard_ranges[hit - 1].base, vayu_guard_ranges[hit - 1].end);
+	}
+	return true;
+}
 
 /* ---- the DMA calls ---- */
 
@@ -107,6 +363,11 @@ vayu_dma_alloc(vm_size_t size, uint64_t max_pa, uint64_t align, vm_offset_t *va,
 			return KERN_FAILURE;
 		}
 	}
+	/* vayu_mem_guard=1: a run the tree reserves for someone else is not one this kernel may hand to a device */
+	if (vayu_guard_refuse(first, bytes, "contig")) {
+		kmem_free(kernel_map, addr, bytes);
+		return KERN_FAILURE;
+	}
 	/* the zeroing's lines out of the cache before the device sees the memory */
 	FlushPoC_DcacheRegion(addr, bytes);
 	__asm__ volatile ("dsb sy" ::: "memory");
@@ -163,6 +424,172 @@ vayu_dma_sync_for_cpu(vm_offset_t va, vm_size_t len)
 	FlushPoC_DcacheRegion(va, len);
 	__asm__ volatile ("dsb sy" ::: "memory");
 	return true;
+}
+
+/*
+ * vayu_surface_pool=N (default 0, at most 8): keep native full-screen runs below 4 GiB before IOKit, root/COW and GEM
+ * allocations. Each slot stays wired for the boot; a surface returns it only after its mappings and GPU/display
+ * references are gone. Exhaustion falls back to a normal IOSurface, without another contiguous scan/zone GC.
+ */
+static struct vayu_surface_pool vayu_surfaces;
+static LCK_GRP_DECLARE(vayu_surface_lck_grp, "vayu_surface_pool");
+static LCK_MTX_DECLARE(vayu_surface_lock, &vayu_surface_lck_grp);
+
+bool vayu_surface_pool_enabled(void);
+kern_return_t vayu_surface_pool_alloc(vm_size_t size, vm_offset_t *va, uint64_t *pa);
+bool vayu_surface_pool_free(vm_offset_t va, vm_size_t size, uint32_t id);
+bool vayu_surface_pool_hold(vm_offset_t va);
+void vayu_surface_pool_unhold(vm_offset_t va);
+void vayu_surface_pool_snapshot(char *buf, unsigned size);
+void vayu_surface_pool_result(const char *caller, int pid, uint32_t id, uint32_t bytes, bool pooled, int result);
+
+static void
+vayu_surface_pool_start(void)
+{
+	uint32_t count = 0, on = 0, contig = 0;
+
+	PE_parse_boot_argn("vayu_surface_pool", &count, sizeof(count));
+	if (!count) {
+		return;
+	}
+	PE_parse_boot_argn("vayu27", &on, sizeof(on));
+	PE_parse_boot_argn("vayu_surface_contig", &contig, sizeof(contig));
+	if (!on || !contig || count > VAYU_SURFACE_POOL_MAX) {
+		printf("VAYU SURFPOOL: disabled (needs vayu27=1 vayu_surface_contig=1 and N=1..%u)\n",
+		    VAYU_SURFACE_POOL_MAX);
+		return;
+	}
+	vayu_surfaces.requested = count;
+	for (uint32_t i = 0; i < count; i++) {
+		vm_offset_t va;
+		uint64_t pa;
+		kern_return_t kr = vayu_dma_alloc_contig_below4g(VAYU_SURFACE_POOL_BYTES, &va, &pa);
+
+		if (kr != KERN_SUCCESS) {
+			printf("VAYU SURFPOOL: reserve slot %u failed (%d); keeping %u slots\n", i, kr, vayu_surfaces.slots);
+			break;
+		}
+		vayu_surfaces.va[i] = va;
+		vayu_surfaces.pa[i] = pa;
+		vayu_surfaces.slots++;
+		printf("VAYU SURFPOOL: reserve slot %u pa %#llx bytes %u below4g\n", i, pa, VAYU_SURFACE_POOL_BYTES);
+	}
+	printf("VAYU SURFPOOL: ready requested=%u slots=%u bytes=%u (before IOKit/root/COW/GEM)\n",
+	    count, vayu_surfaces.slots, vayu_surfaces.slots * VAYU_SURFACE_POOL_BYTES);
+}
+STARTUP(KTRACE, STARTUP_RANK_FIRST, vayu_surface_pool_start);
+
+bool
+vayu_surface_pool_enabled(void)
+{
+	return vayu_surfaces.requested != 0;
+}
+
+kern_return_t
+vayu_surface_pool_alloc(vm_size_t size, vm_offset_t *va, uint64_t *pa)
+{
+	*va = 0;
+	*pa = 0;
+	lck_mtx_lock(&vayu_surface_lock);
+	int slot = vayu_surface_pool_take(&vayu_surfaces, size);
+	if (slot >= 0) {
+		*va = (vm_offset_t)vayu_surfaces.va[slot];
+		*pa = vayu_surfaces.pa[slot];
+	}
+	lck_mtx_unlock(&vayu_surface_lock);
+	if (slot < 0) {
+		return KERN_RESOURCE_SHORTAGE;
+	}
+	/* A different task may get the slot next: clear the entire slot, including the last mapped page. */
+	bzero((void *)*va, VAYU_SURFACE_POOL_BYTES);
+	(void)vayu_dma_sync_for_device(*va, VAYU_SURFACE_POOL_BYTES);
+	return KERN_SUCCESS;
+}
+
+/*
+ * vayu_mem_guard=1 (iokit/Kernel/arm/SweetSurface.cpp): a device maps this slot and its surface is gone, so the slot
+ * keeps its pages and is not taken again until the last holder lets go. false: no room for another holder.
+ */
+bool
+vayu_surface_pool_hold(vm_offset_t va)
+{
+	bool held = true;
+
+	if (!vayu_surface_pool_enabled()) {
+		return true;
+	}
+	lck_mtx_lock(&vayu_surface_lock);
+	held = vayu_surface_pool_hold_at(&vayu_surfaces, (uint64_t)va) != 0;
+	lck_mtx_unlock(&vayu_surface_lock);
+	if (!held) {
+		printf("VAYU SURFPOOL: slot of va %#lx: no room to hold it\n", (unsigned long)va);
+	}
+	return held;
+}
+
+void
+vayu_surface_pool_unhold(vm_offset_t va)
+{
+	if (!vayu_surface_pool_enabled()) {
+		return;
+	}
+	lck_mtx_lock(&vayu_surface_lock);
+	vayu_surface_pool_unhold_at(&vayu_surfaces, (uint64_t)va);
+	lck_mtx_unlock(&vayu_surface_lock);
+}
+
+bool
+vayu_surface_pool_free(vm_offset_t va, vm_size_t size, uint32_t id)
+{
+	if (!vayu_surface_pool_enabled()) {
+		return false;
+	}
+	lck_mtx_lock(&vayu_surface_lock);
+	int result = vayu_surface_pool_give(&vayu_surfaces, va, size);
+	uint64_t returns = vayu_surfaces.returns;
+	uint32_t busy = vayu_surfaces.busy;
+	lck_mtx_unlock(&vayu_surface_lock);
+	assert(result >= 0);
+	if (result > 0 && (returns <= 32 || returns % 64 == 0)) {
+		printf("VAYU SURFPOOL: return id=%u busy=%u returns=%llu\n", id, busy, returns);
+	}
+	return result != 0;
+}
+
+void
+vayu_surface_pool_snapshot(char *buf, unsigned size)
+{
+	struct vayu_surface_pool p;
+	lck_mtx_lock(&vayu_surface_lock);
+	p = vayu_surfaces;
+	lck_mtx_unlock(&vayu_surface_lock);
+	snprintf(buf, size, "requested=%u slots=%u bytes=%u busy=%u peak=%u takes=%llu misses=%llu returns=%llu "
+	    "fallback_ok=%llu fallback_failed=%llu holds_taken=%llu holds_blocked=%llu", p.requested, p.slots,
+	    p.slots * VAYU_SURFACE_POOL_BYTES, p.busy, p.peak, p.takes, p.misses, p.returns, p.fallback_ok,
+	    p.fallback_failed, p.holds_taken, p.holds_blocked);
+}
+
+void
+vayu_surface_pool_result(const char *caller, int pid, uint32_t id, uint32_t bytes, bool pooled, int result)
+{
+	uint64_t events, fallbacks;
+	lck_mtx_lock(&vayu_surface_lock);
+	if (!pooled) {
+		if (result == 0) {
+			vayu_surfaces.fallback_ok++;
+		} else {
+			vayu_surfaces.fallback_failed++;
+		}
+	}
+	fallbacks = vayu_surfaces.fallback_ok + vayu_surfaces.fallback_failed;
+	events = vayu_surfaces.takes + fallbacks;
+	lck_mtx_unlock(&vayu_surface_lock);
+	if (result || events <= 32 || events % 64 == 0 || (!pooled && fallbacks <= 16)) {
+		char stats[256];
+		vayu_surface_pool_snapshot(stats, sizeof(stats));
+		printf("VAYU SURFPOOL: %s[%d] create id=%u size=%u source=%s result=%#x %s\n",
+		    caller, pid, id, bytes, pooled ? "pool" : "buffer", result, stats);
+	}
 }
 
 /* ---- vayu_mem_diag=1 ---- */
@@ -251,6 +678,22 @@ vayu_mem_diag_run(void)
 	vayu_wcomb_report();
 	printf("VAYU MEM: %u managed page(s) made non-WB by pmap_set_cache_attributes() (their aperture alias stays WB)\n",
 	    os_atomic_load(&vayu_pmap_alias_pages, relaxed));
+
+	/* vayu_mem_guard=1: what the check is against, and what it has refused so far */
+	if (vayu_mem_guard_enabled()) {
+		char stats[256];
+
+		printf("VAYU MEM GUARD: on: %u range(s) reserved by the tree, %u not read, %u lost; %llu run(s) refused\n",
+		    vayu_guard_count, vayu_guard_unread, vayu_guard_lost, vayu_guard_refused);
+		for (uint32_t i = 0; i < vayu_guard_count; i++) {
+			printf("VAYU MEM GUARD: %s [%#llx, %#llx)\n", vayu_guard_ranges[i].what,
+			    vayu_guard_ranges[i].base, vayu_guard_ranges[i].end);
+		}
+		vayu_surface_pool_snapshot(stats, sizeof(stats));
+		printf("VAYU MEM GUARD: %s\n", stats);
+	} else {
+		printf("VAYU MEM: vayu_mem_guard=0: device memory is not checked against what the tree reserves\n");
+	}
 
 	/* below 4 GiB, for 32-bit DMA masters (MDP, ...) */
 	kr = vayu_dma_alloc_contig_below4g(bytes, &va, &pa);

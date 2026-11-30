@@ -46,6 +46,17 @@ class IOAccelerator : public IOAcceleratorES
 {
 	OSDeclareDefaultStructors(IOAccelerator);
 };
+
+/*
+ * (macos_display_edid=1, MiniIOMobileFramebuffer.cpp) the display under the framebuffer, as CoreDisplay looks for it:
+ * the first registry entry below the framebuffer that conforms to "IODisplay" holds DisplayVendorID/DisplayProductID and
+ * the display's EDID (IODisplayEDID).
+ * IOGraphics' class of that name is not in this kernel; this one has no behaviour, only those properties.
+ */
+class IODisplay : public IOService
+{
+	OSDeclareDefaultStructors(IODisplay);
+};
 void VayuTouchPointerStart(void);
 
 #endif /* _IOKIT_MINIDRIVERS_H */

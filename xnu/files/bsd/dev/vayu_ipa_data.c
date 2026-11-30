@@ -9,6 +9,14 @@
  * command must complete and the resulting SRAM headers are read back. data_ready is
  * never set by MMIO writes alone. A modem filter request not implemented yet clears it.
  * No default route, call, internet or configd success is claimed here.
+ * vayu_cell_boundary_diag=1 (default 0): independent TX checksum/reference booleans,
+ * RX parse reasons/common DL marker scalars, deferred and bounded.
+ * vayu_ipa_tx_diag=1 (default 0): bounded, deferred read-only TX/RX diagnostics;
+ * never changes MAP handling, endpoint setup or GSI writes.
+ * vayu_ipa_flt_diag=1 (default 0): read-only AP table/EP2 snapshots on the IPA
+ * thread every 2 s for 300 s, plus bounded LAN exception summaries (no addresses).
+ * vayu_ipa_q6_smem=1: before MPSS, zero the three Q6 regions through DMA_SHARED_MEM
+ * after table setup, like downstream ipa3_init_q6_smem(). Default 0 keeps the old commands.
  *
  * a10-gsi switches (e1-e4, 18.11: with vayu_ipa_data=1 the SoC stops right after "about to cmd",
  * the first GSI group of the command channel). All default 0, i.e. the old sequence:
@@ -29,6 +37,25 @@
  *                             each command says "vayu-ipa-data: mainline: ...".
  *   vayu_gsi_mainline=2       only: no DOORBELL_1 writes (event ring and channel), the rest as before.
  *   vayu_gsi_mainline=4       only: ENDP_GSI_CFG1 (0x1e42794 + 4 * ep) is not read.
+ *
+ * c-cell (hackios-raphael on the same SM8150, kernel/bsd/dev/hakios.ipa.c:801-853: all four channels
+ * programmed, only command and LAN started before INIT_MODEM_DRIVER, WAN TX/RX started once 0x22 went
+ * out). One switch, default 0 (all four started here, before MPSS, as before):
+ *   vayu_ipa_dl_rules_relbase=1: read-only corrected local table addressing (requires dl_rules).
+ *   vayu_ipa_ep11_status=1: consumer STATUS=1 and bounded status32/QMAP stream parser.
+ *   vayu_ipa_ep2_status_modem=1: AP WAN producer STATUS=0x1b to Q6_WAN_CONS, all default 0.
+ *   vayu_ipa_dl_rules=1    default 0: bounded rule-header/CB6/drop reads, requires dl_observe.
+ *   vayu_ipa_dl_observe=1  default 0: bounded read-only EP3/10/11, AP table pointers, rings and RX mux aggregates.
+ *   vayu_ipa_wan_after_qmi=1  vayu_ipa_data_prepare() still runs before MPSS and does everything it did --
+ *                             the four channels and event rings allocated and programmed, the endpoints,
+ *                             the six table commands and their readback -- but starts only cmd and
+ *                             lan-rx. wan-tx (ch3/EP2) and wan-rx (ch6/EP11) stay allocated and stopped
+ *                             until vayu_ipa_data_start_wan(), which vayu_ipa_qmi.c calls once
+ *                             INIT_COMPLETE_IND (0x22) was sent (with vayu_ipa_ready_mainline=2 that is
+ *                             after 0x35 too: Raphael's order). It issues GSI START for those two channels
+ *                             of our own EE0 and posts the RX ring; no IPA SRAM, table or endpoint
+ *                             register is written after MPSS, so the guard against rewriting
+ *                             modem-owned tables holds. vayu_ipa_data_ready() is false until then.
  */
 #include <kern/clock.h>
 #include <kern/cpu_number.h>
@@ -40,6 +67,10 @@
 #include <pexpert/pexpert.h>
 #include <stdbool.h>
 #include <sys/systm.h>
+#include <sys/sysctl.h>
+#include <sys/vayu_ipa_tx_diag.h>
+#include <sys/vayu_cell_probe.h>
+#include <sys/vayu_ipa_status.h>
 #include <vm/memory_types.h>
 #include <sys/vayu_cell_net.h>
 #include <sys/vayu_cell_qmap.h>
@@ -173,6 +204,11 @@ static bool mmio_trace, mmio_quiet;
 static uint32_t mmio_trace_ms = 300, mmio_seq, mmio_quiet_reads, mmio_quiet_pa, mmio_quiet_value;
 static char mmio_tag[32];
 static uint32_t gsi_mainline;
+static uint32_t ep11_status,ep2_status_modem;
+struct channel;
+static void receive_qmap(struct channel *,const uint8_t *,uint32_t,uint32_t);
+static void status_capture(unsigned);
+
 
 static uint32_t
 mmio_pa(char block, uint32_t off)
@@ -446,10 +482,13 @@ static struct channel channels[] = {
 #define WAN_RX (&channels[3])
 static uint32_t max_event_rings;
 static bool prepared, ready, filter_failed, stopping, thread_running;
+/* vayu_ipa_wan_after_qmi=1: WAN TX/RX are started by vayu_ipa_data_start_wan(), after 0x22. */
+static uint32_t wan_after_qmi;
+static bool wan_pending;
 static uint32_t trace;
 static bool first_packet_seen;
-/* QMAP boundary counters: the demux is mux 1 only; command frames are not acted on because WDA
- * asked for no checksum offload (vayu_cell_data.c), so there is no MAP command we must answer. */
+/* QMAP boundary counters: the demux is mux 1 only; command frames are dropped.
+ * tx_diag classifies their control header without changing that legacy policy. */
 static uint32_t qmap_commands, qmap_unknown_mux;
 static bool qmap_rx_logged;
 
@@ -641,7 +680,8 @@ endpoint_program(const struct channel *ch)
 	else ipa_wr(ENDP_HOLB(ep), 0);
 	ipa_wr(ENDP_RSRC_GRP(ep), 1);              /* IPA_v4_0_GROUP_UL_DL */
 	if (ch->to_ipa) ipa_wr(ENDP_SEQ(ep), ch->command ? 0 : 0x804);
-	ipa_wr(ENDP_STATUS(ep), 0);
+	value = ep == 11 && ep11_status == 1 ? 1 : ep == 2 && ep2_status_modem == 1 ? 0x1b : 0;
+	ipa_wr(ENDP_STATUS(ep), value);
 }
 
 static bool
@@ -785,6 +825,367 @@ event_ok(const struct event *e)
 	return e->code == GSI_EVT_SUCCESS || e->code == GSI_EVT_EOT || e->code == GSI_EVT_EOB;
 }
 
+/* CELL10: producers only capture under ipa_data_lock; IPA-QMI thread prints. */
+static uint32_t tx_diag;
+#define TX_DIAG_QUEUE 64u
+static struct tx_diag_rx { uint64_t completions, frames, data, commands, drops; } tx_diag_rx[2];
+static uint64_t tx_diag_enqueues, tx_diag_direct;
+static uint32_t tx_diag_events_seen, tx_diag_maps_seen, tx_diag_lost;
+static bool tx_diag_dump_seen[2], tx_diag_dump_due[2];
+static struct vayu_ipa_safe_dump tx_diag_dumps[2];
+struct tx_diag_channel {
+	uint32_t next, done, events, slots, event_id;
+	uint64_t packets, bytes, errors, dropped, tre_base, event_base;
+	bool mmio_valid;
+	uint32_t ctx[10]; /* CH 0/4/5/6/7, EV 0/4/5/6/7. */
+};
+struct tx_diag_record {
+	uint8_t kind, channel; /* 0 enqueue, 1 window end, 2 event, 3 MAP. */
+	uint64_t at_ms, enqueue, direct;
+	uint32_t slot, expected, code, type, chid;
+	bool slot_valid;
+	uint64_t xfer;
+	struct tx_diag_channel channels[3];
+	struct tx_diag_rx rx[2];
+	uint32_t status, error;
+	struct vayu_ipa_map_diag map;
+};
+static struct tx_diag_record tx_diag_queue[TX_DIAG_QUEUE];
+static uint32_t tx_diag_read, tx_diag_write;
+static char tx_diag_trace[131072];
+static size_t tx_diag_trace_used;
+static uint32_t tx_diag_trace_lost;
+static LCK_GRP_DECLARE(tx_diag_group, "vayu-ipa-tx-diag");
+static LCK_MTX_DECLARE(tx_diag_trace_lock, &tx_diag_group);
+
+static uint64_t
+tx_diag_now_ms(void)
+{
+	uint64_t at, ns;
+	clock_get_uptime(&at);
+	absolutetime_to_nanoseconds(at, &ns);
+	return ns / NSEC_PER_MSEC;
+}
+
+static void tx_diag_say(const char *format, ...) __printflike(1, 2);
+static void
+tx_diag_say(const char *format, ...)
+{
+	char line[256];
+	va_list list;
+	va_start(list, format);
+	vsnprintf(line, sizeof(line), format, list);
+	va_end(list);
+	lck_mtx_lock(&tx_diag_trace_lock);
+	size_t n = strlen(line);
+	if (n < sizeof(tx_diag_trace) - tx_diag_trace_used) {
+		memcpy(tx_diag_trace + tx_diag_trace_used, line, n + 1);
+		tx_diag_trace_used += n;
+	} else tx_diag_trace_lost++;
+	lck_mtx_unlock(&tx_diag_trace_lock);
+	say("%s", line);
+}
+
+static int
+tx_diag_sysctl SYSCTL_HANDLER_ARGS
+{
+	int error;
+	lck_mtx_lock(&tx_diag_trace_lock);
+	error = sysctl_handle_string(oidp, tx_diag_trace, sizeof(tx_diag_trace), req);
+	lck_mtx_unlock(&tx_diag_trace_lock);
+	return error;
+}
+SYSCTL_PROC(_kern, OID_AUTO, vayu_ipa_tx_trace, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, tx_diag_sysctl, "A", "CELL10 sanitized TX/RX diagnostic trace");
+
+/* Only EE0 allocated AP channels; direct reads bypass persist-breadcrumb writes. */
+static uint32_t
+tx_diag_rd(uint32_t off)
+{
+	return *(volatile uint32_t *)(gsi_regs + off);
+}
+
+static struct tx_diag_record *
+tx_diag_push(uint8_t kind)
+{
+	if (tx_diag_write - tx_diag_read == TX_DIAG_QUEUE) {
+		tx_diag_lost++;
+		if (kind != 1) return NULL;
+		tx_diag_read++; /* Never lose the post-wait snapshot to earlier traffic. */
+	}
+	struct tx_diag_record *r = &tx_diag_queue[tx_diag_write++ % TX_DIAG_QUEUE];
+	memset(r, 0, sizeof(*r));
+	r->kind = kind; r->at_ms = tx_diag_now_ms();
+	return r;
+}
+
+static void
+tx_diag_snapshot(bool final, uint32_t slot)
+{
+	struct tx_diag_record *r = tx_diag_push(final ? 1 : 0);
+	bool mmio_on = prepared && !stopping && gsi_regs != 0;
+	if (r == NULL) return;
+	r->enqueue = tx_diag_enqueues; r->direct = tx_diag_direct; r->slot = slot;
+	memcpy(r->rx, tx_diag_rx, sizeof(r->rx));
+	for (unsigned i = 0; i < 3; i++) {
+		struct channel *ch = i == 0 ? WAN_TX : i == 1 ? LAN_RX : WAN_RX;
+		struct tx_diag_channel *s = &r->channels[i];
+		s->next = ch->next; s->done = ch->done; s->events = ch->events; s->slots = ch->slots;
+		s->event_id = ch->event_id; s->packets = ch->packets; s->bytes = ch->bytes;
+		s->errors = ch->errors; s->dropped = ch->dropped;
+		s->tre_base = ch->tre_ring.phys; s->event_base = ch->event_ring.phys;
+		if (!mmio_on || !ch->started || ch->event_id >= max_event_rings) continue;
+		s->mmio_valid = true;
+		static const unsigned indices[] = { 0, 4, 5, 6, 7 };
+		for (unsigned j = 0; j < 5; j++) {
+			s->ctx[j] = tx_diag_rd(CH_CNTXT(ch->id, indices[j]));
+			s->ctx[j + 5] = tx_diag_rd(EV_CNTXT(ch->event_id, indices[j]));
+		}
+	}
+	if (mmio_on) { r->status = tx_diag_rd(GSI_STATUS); r->error = tx_diag_rd(GSI_ERROR_LOG); }
+}
+
+static void
+tx_diag_enqueue(const uint8_t *p, size_t n, uint32_t slot)
+{
+	tx_diag_enqueues++;
+	if (!tx_diag_dump_seen[0]) {
+		vayu_ipa_safe_qmap_dump(p, n, &tx_diag_dumps[0]);
+		tx_diag_dump_seen[0] = tx_diag_dump_due[0] = true;
+	}
+	if (tx_diag_enqueues <= 32) tx_diag_snapshot(false, slot);
+}
+
+static void
+tx_diag_event(struct channel *ch, const struct event *e)
+{
+	unsigned index = ch == WAN_TX ? 0 : ch == LAN_RX ? 1 : 2;
+	if (index != 0) tx_diag_rx[index - 1].completions++;
+	if (tx_diag_events_seen++ >= 64) return;
+	struct tx_diag_record *r = tx_diag_push(2);
+	if (r == NULL) return;
+	r->channel = index; r->code = e->code; r->type = e->type; r->chid = e->chid; r->xfer = e->xfer;
+	r->slot_valid = event_slot(ch, e, &r->slot);
+	r->expected = ch->done % ch->slots;
+}
+
+static void
+tx_diag_map(const uint8_t *p, size_t n, const struct vayu_qmap_header *header)
+{
+	if (tx_diag_maps_seen++ >= 16) return;
+	struct tx_diag_record *r = tx_diag_push(3);
+	if (r == NULL) return;
+	r->map = vayu_ipa_map_classify(p, n, header->mux_id, header->next_header);
+}
+
+void
+vayu_ipa_data_ping_diag(bool final)
+{
+	if (tx_diag != 1) return;
+	lck_mtx_lock(&ipa_data_lock);
+	if (final) tx_diag_snapshot(true, ~0u);
+	else tx_diag_direct++;
+	lck_mtx_unlock(&ipa_data_lock);
+}
+
+/* One small automatic copy per record; never print while holding ipa_data_lock. */
+void
+vayu_ipa_tx_diag_deferred(void)
+{
+	if (tx_diag != 1) return;
+	static const char *const names[] = { "wan-tx", "lan-rx", "wan-rx" };
+	for (unsigned quota = 0; quota < 16; quota++) {
+		struct tx_diag_record r;
+		uint32_t lost;
+		lck_mtx_lock(&ipa_data_lock);
+		if (tx_diag_read == tx_diag_write) { lck_mtx_unlock(&ipa_data_lock); break; }
+		r = tx_diag_queue[tx_diag_read++ % TX_DIAG_QUEUE]; lost = tx_diag_lost;
+		lck_mtx_unlock(&ipa_data_lock);
+		if (r.kind == 2) {
+			tx_diag_say("ipa-txdiag: t=%llu %s event code=%#x type=%#x chid=%u xfer=%#llx slot_valid=%u slot=%u expected=%u\n",
+			    (unsigned long long)r.at_ms, names[r.channel], r.code, r.type, r.chid,
+			    (unsigned long long)r.xfer, r.slot_valid, r.slot, r.expected);
+			continue;
+		}
+		if (r.kind == 3) {
+			tx_diag_say("ipa-txdiag: MAP valid=%u op=%u(%s) flags=%#x cmd_type=%u(%s) request=%u response=%u ack=%u mux=%u txn_wire=%08x\n",
+			    r.map.valid, r.map.opcode, r.map.valid ? vayu_ipa_map_name(r.map.opcode) : "unclassified",
+			    r.map.flags, r.map.kind, r.map.valid ? vayu_ipa_map_kind(r.map.kind) : "unclassified",
+			    r.map.valid && r.map.kind == 0, r.map.valid && r.map.kind != 0,
+			    r.map.valid && r.map.kind == 1, r.map.mux, r.map.txn_wire);
+			continue;
+		}
+		tx_diag_say("ipa-txdiag: t=%llu %s enqueue=%llu slot=%u GSI_STATUS=%#x ERROR_LOG=%#x queue_lost=%u\n",
+		    (unsigned long long)r.at_ms, r.kind == 1 ? "ping-window-end" : "enqueue",
+		    (unsigned long long)r.enqueue, r.slot, r.status, r.error, lost);
+		if (r.kind == 1) tx_diag_say("ipa-txdiag: direct-ping enqueue=%llu (distinct from ifnet TX); trace_lost=%u\n",
+		    (unsigned long long)r.direct, tx_diag_trace_lost);
+		for (unsigned i = 0; i < 3; i++) {
+			struct tx_diag_channel *s = &r.channels[i];
+			tx_diag_say("ipa-txdiag: %s next=%u done=%u events=%u errors=%llu dropped=%llu packets=%llu bytes=%llu sw_wp=%u sw_rp=%u ev_cons=%u\n",
+			    names[i], s->next, s->done, s->events, (unsigned long long)s->errors,
+			    (unsigned long long)s->dropped, (unsigned long long)s->packets, (unsigned long long)s->bytes,
+			    s->slots ? s->next % s->slots : 0, s->slots ? s->done % s->slots : 0,
+			    s->slots ? s->events % s->slots : 0);
+			tx_diag_say("ipa-txdiag: %s rings slots=%u TRE=%#llx EVENT=%#llx\n", names[i], s->slots,
+			    (unsigned long long)s->tre_base, (unsigned long long)s->event_base);
+			tx_diag_say("ipa-txdiag: %s mmio_valid=%u event_id=%u ch_state=%u CH_RP=%08x:%08x CH_WP=%08x:%08x ev_state=%u EV_RP=%08x:%08x EV_WP=%08x:%08x\n",
+			    names[i], s->mmio_valid, s->event_id, (s->ctx[0] >> 20) & 15,
+			    s->ctx[2], s->ctx[1], s->ctx[4], s->ctx[3], (s->ctx[5] >> 20) & 15,
+			    s->ctx[7], s->ctx[6], s->ctx[9], s->ctx[8]);
+			if (i != 0) tx_diag_say("ipa-txdiag: %s completions=%llu frames=%llu data_frames=%llu commands=%llu diag_drops=%llu\n",
+			    names[i], (unsigned long long)r.rx[i-1].completions, (unsigned long long)r.rx[i-1].frames,
+			    (unsigned long long)r.rx[i-1].data, (unsigned long long)r.rx[i-1].commands,
+			    (unsigned long long)r.rx[i-1].drops);
+		}
+	}
+	for (unsigned which = 0; which < 2; which++) {
+		struct vayu_ipa_safe_dump d;
+		lck_mtx_lock(&ipa_data_lock);
+		bool due = tx_diag_dump_due[which];
+		if (due) { d = tx_diag_dumps[which]; tx_diag_dump_due[which] = false; }
+		lck_mtx_unlock(&ipa_data_lock);
+		if (!due) continue;
+		for (size_t at = 0; at < d.size; at += 16) {
+			char hex[64]; size_t used = 0;
+			for (size_t i = at; i < d.size && i < at + 16; i++) {
+				if (d.visible[i]) used += (size_t)snprintf(hex + used, sizeof(hex) - used, " %02x", d.bytes[i]);
+				else used += (size_t)snprintf(hex + used, sizeof(hex) - used, " xx");
+			}
+			tx_diag_say("ipa-txdiag: first-%s safe[+%02u]:%s (xx=redacted)\n", which ? "WAN_RX-data" : "TX-DMA",
+			    (unsigned)at, hex);
+		}
+	}
+}
+
+/* CELL12 captures contain only booleans, lengths and whitelisted counters. */
+static uint32_t boundary_diag, boundary_dns;
+static struct { bool valid; uint32_t src, dst, generation, probe_generation; } boundary_session;
+static uint8_t boundary_dma_copy[2048];
+struct boundary_record {
+	unsigned kind, completion, offset, remaining;
+	bool failed;
+	uint64_t at_ms;
+	struct vayu_probe_tx_check tx;
+	struct vayu_probe_qmap_check rx;
+	struct vayu_probe_dl_marker marker;
+};
+static struct boundary_record boundary_queue[64];
+static uint32_t boundary_read, boundary_write, boundary_seen, boundary_lost;
+static char boundary_trace[131072];
+static size_t boundary_trace_used;
+static uint32_t boundary_trace_lost;
+static LCK_GRP_DECLARE(boundary_group, "vayu-cell-boundary");
+static LCK_MTX_DECLARE(boundary_trace_lock, &boundary_group);
+
+void
+vayu_cell_boundary_log(const char *format, ...)
+{
+	char line[256]; va_list list;
+	if (boundary_diag != 1) return;
+	va_start(list, format); vsnprintf(line, sizeof(line), format, list); va_end(list);
+	lck_mtx_lock(&boundary_trace_lock);
+	size_t n = strlen(line);
+	if (n < sizeof(boundary_trace) - boundary_trace_used) {
+		memcpy(boundary_trace + boundary_trace_used, line, n + 1); boundary_trace_used += n;
+	} else boundary_trace_lost++;
+	lck_mtx_unlock(&boundary_trace_lock);
+	say("%s", line);
+}
+static int
+boundary_sysctl SYSCTL_HANDLER_ARGS
+{
+	int error;
+	lck_mtx_lock(&boundary_trace_lock);
+	error = sysctl_handle_string(oidp, boundary_trace, sizeof(boundary_trace), req);
+	lck_mtx_unlock(&boundary_trace_lock);
+	return error;
+}
+SYSCTL_PROC(_kern, OID_AUTO, vayu_cell_boundary_trace, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, boundary_sysctl, "A", "CELL12 boolean packet boundaries and modem counters");
+
+void
+vayu_cell_boundary_session(bool up, uint32_t src, uint32_t dns, uint32_t generation)
+{
+	if (boundary_diag != 1) return;
+	lck_mtx_lock(&ipa_data_lock);
+	if ((int32_t)(generation - boundary_session.generation) >= 0) {
+		boundary_session.generation = generation; boundary_session.src = src;
+		boundary_session.dst = boundary_dns == 1 ? dns : 0x08080808u;
+		boundary_session.valid = up && src && boundary_session.dst;
+	}
+	lck_mtx_unlock(&ipa_data_lock);
+}
+void
+vayu_cell_boundary_probe(uint32_t generation)
+{
+	if (boundary_diag != 1) return;
+	lck_mtx_lock(&ipa_data_lock);
+	boundary_session.probe_generation = generation;
+	lck_mtx_unlock(&ipa_data_lock);
+}
+static struct boundary_record *
+boundary_push(unsigned kind)
+{
+	if (boundary_seen++ >= 256 || boundary_write - boundary_read == 64) { boundary_lost++; return NULL; }
+	struct boundary_record *r = &boundary_queue[boundary_write++ % 64];
+	memset(r, 0, sizeof(*r)); r->kind = kind; r->at_ms = tx_diag_now_ms();
+	return r;
+}
+static void
+boundary_tx(const uint8_t *dma, size_t n)
+{
+	struct boundary_record *r = boundary_push(0);
+	if (!r || n > sizeof(boundary_dma_copy)) return;
+	memcpy(boundary_dma_copy, dma, n);
+	bool valid = boundary_session.valid && boundary_session.generation == boundary_session.probe_generation;
+	r->tx = vayu_probe_check_tx(boundary_dma_copy, n, valid, boundary_session.src, boundary_session.dst, boundary_session.generation);
+}
+static void
+boundary_rx(const uint8_t *p, size_t n, unsigned completion, unsigned offset, bool failed)
+{
+	struct boundary_record *r = boundary_push(1);
+	if (!r) return;
+	r->completion = completion; r->offset = offset; r->remaining = (unsigned)n; r->failed = failed;
+	r->rx = vayu_probe_qmap_check(p,n);
+}
+static void
+boundary_marker(const uint8_t *p, size_t n, bool next)
+{
+	if (!p || n < 1 || (p[0] != 7 && p[0] != 8)) return;
+	struct boundary_record *r = boundary_push(2);
+	if (r) r->marker = vayu_probe_dl_marker(p,n,next);
+}
+void
+vayu_cell_boundary_deferred(void)
+{
+	if (boundary_diag != 1) return;
+	for (unsigned quota = 0; quota < 16; quota++) {
+		struct boundary_record r; uint32_t lost;
+		lck_mtx_lock(&ipa_data_lock);
+		if (boundary_read == boundary_write) { lck_mtx_unlock(&ipa_data_lock); break; }
+		r = boundary_queue[boundary_read++ % 64]; lost = boundary_lost;
+		lck_mtx_unlock(&ipa_data_lock);
+		if (r.kind == 0) {
+			struct vayu_probe_tx_check *t = &r.tx;
+			vayu_cell_boundary_log("vayu-boundary: TX t=%llu gen=%u ref_valid=%u qmap_ok=%u ip_ok=%u frame_len=%u ip_len=%u ihl=%u l4_len=%u proto=%u type=%u code=%u lost=%u\n",
+			    (unsigned long long)r.at_ms,t->generation,t->reference_valid,t->qmap_ok,t->ip_ok,t->frame_len,t->ip_len,t->ihl,t->l4_len,t->proto,t->type,t->code,lost);
+			vayu_cell_boundary_log("vayu-boundary: TX ip_csum_ok=%u icmp_checked=%u icmp_csum_ok=%u udp_checked=%u udp_csum_ok=%u src_matches_wds=%u dst_matches_target=%u\n",
+			    t->ip_csum_ok,t->icmp_checked,t->icmp_csum_ok,t->udp_checked,t->udp_csum_ok,t->src_matches_wds,t->dst_matches_target);
+		} else if (r.kind == 1) {
+			vayu_cell_boundary_log("vayu-boundary: RX t=%llu phase=%s completion_len=%u offset=%u remaining=%u reason=%s all_zero=%u header_known=%u lost=%u\n",
+			    (unsigned long long)r.at_ms,r.failed?"failure":"before",r.completion,r.offset,r.remaining,vayu_probe_qmap_reason(r.rx.reason),r.rx.all_zero,r.rx.header_known,lost);
+			if (r.rx.header_known) vayu_cell_boundary_log("vayu-boundary: MAP_HEADER flags=%#x len=%u pad=%u mux=%u cmd=%u next=%u\n",
+			    r.rx.flags,r.rx.length,r.rx.pad,r.rx.mux,(r.rx.flags>>7)&1,(r.rx.flags>>6)&1);
+		} else {
+			struct vayu_probe_dl_marker *m = &r.marker;
+			if (!m->valid) vayu_cell_boundary_log("vayu-boundary: DL_MARKER valid=0 layout=ds-le-common (short/unsupported header)\n");
+			else if (m->start) vayu_cell_boundary_log("vayu-boundary: DL_START valid=1 layout=ds-le-common seq=%u bytes=%u pkts=%u flows=%u flow_records_fit=%u\n",m->seq,m->bytes,m->packets,m->flows,m->flows_fit);
+			else vayu_cell_boundary_log("vayu-boundary: DL_END valid=1 layout=ds-le-common seq=%u\n",m->seq);
+		}
+	}
+}
+
 struct command_done {
 	uint64_t tre;
 	bool done;
@@ -834,6 +1235,8 @@ ipa_command(const char *what, uint8_t opcode, const void *payload, size_t size)
 }
 
 static struct dma zero_rule, route_image, filter_image, header_image, proc_image;
+static struct dma q6_zero;
+static uint32_t q6_smem;
 
 static bool
 table_images(void)
@@ -855,6 +1258,10 @@ table_images(void)
 	}
 	say("vayu-ipa-data: table images: zero rule %#llx, filter bitmap %#llx, restricted %#x\n",
 	    (unsigned long long)zero_rule.phys, (unsigned long long)filter[0], restricted);
+	if (q6_smem == 1) {
+		if (!pool_take(&q6_zero, 0x100c, 128)) return false;
+		dma_sync(q6_zero.virt, 0x100c);
+	}
 	return true;
 }
 
@@ -932,10 +1339,47 @@ tables_verify(void)
 	return ok;
 }
 
+static bool
+q6_smem_setup(void)
+{
+	static const struct { uint32_t offset, size; } regions[] = {
+		{ 0x13f0, 0x100c }, { 0x688, 0x140 }, { 0x7d0, 0x200 },
+	};
+	uint32_t o = vayu_ipa_restricted_bytes();
+	vm_offset_t sram;
+
+	if (q6_smem != 1) return true;
+	if (vayu_ipa_modem_started() || o > IPA_SRAM_SIZE - 0x23fc || q6_zero.phys == 0) {
+		say("vayu-ipa-data: Q6 SMEM refused: MPSS started, SRAM bounds or no zero buffer\n");
+		return false;
+	}
+	sram = ml_io_map_unmappable(vayu_ipa_sram_base(), IPA_SRAM_SIZE, VM_WIMG_IO);
+	if (!sram) return false;
+	for (unsigned i = 0; i < sizeof(regions) / sizeof(regions[0]); i++) {
+		struct { uint64_t flags, source; } payload = {
+			.flags = (uint64_t)regions[i].size << 16 | (uint64_t)(o + regions[i].offset) << 32,
+			.source = q6_zero.phys,
+		};
+
+		if (!ipa_command("Q6 SMEM zero", IPA_CMD_DMA_SHARED, &payload, sizeof(payload))) return false;
+		for (uint32_t at = 0; at < regions[i].size; at += 4) {
+			if (*(volatile uint32_t *)(sram + o + regions[i].offset + at) != 0) {
+				say("vayu-ipa-data: Q6 SMEM zero readback FAILED at %#x\n", o + regions[i].offset + at);
+				return false;
+			}
+		}
+		say("vayu-ipa-data: Q6 SMEM zero/readback OK offset %#x size %#x\n",
+		    o + regions[i].offset, regions[i].size);
+	}
+	say("vayu-ipa-data: Q6 SMEM READY (vayu_ipa_q6_smem=1, three DMA_SHARED_MEM commands before MPSS)\n");
+	return true;
+}
+
 static void
 transmit_event(struct channel *ch, const struct event *e, void *context __unused)
 {
 	uint32_t slot;
+	if (tx_diag == 1) tx_diag_event(ch, e);
 	if (!event_slot(ch, e, &slot)) {
 		ch->errors++;
 		return;
@@ -944,75 +1388,180 @@ transmit_event(struct channel *ch, const struct event *e, void *context __unused
 	ch->done++;
 }
 
+static uint32_t flt_diag;
+static bool flt_diag_map_attempted, flt_diag_have_prev;
+static vm_offset_t flt_diag_sram;
+static uint64_t flt_diag_started, flt_diag_next, flt_diag_lan_next;
+static unsigned flt_diag_lan_samples;
+static const uint32_t flt_diag_offsets[] = { 0x288, 0x308, 0x388, 0x408, 0x488, 0x508, 0x588, 0x608 };
+static const char *const flt_diag_names[] = { "v4_flt_h", "v4_flt_nh", "v6_flt_h", "v6_flt_nh", "v4_rt_h", "v4_rt_nh", "v6_rt_h", "v6_rt_nh" };
+static struct flt_diag_snapshot {
+	uint32_t route, ep[6];
+	uint64_t tables[8][15];
+} flt_diag_prev, flt_diag_current;
+
+static uint64_t
+flt_diag_now_ms(void)
+{
+	uint64_t now, ns;
+	clock_get_uptime(&now);
+	absolutetime_to_nanoseconds(now, &ns);
+	return ns / NSEC_PER_MSEC;
+}
+
+void
+vayu_ipa_flt_diag_poll(void)
+{
+	uint64_t now;
+	uint32_t o, route;
+	static const uint32_t ep_regs[] = { ENDP_HDR(2), ENDP_HDR_EXT(2), ENDP_METADATA_MASK(2), ENDP_MODE(2), ENDP_AGGR(2), ENDP_STATUS(2) };
+
+	if (flt_diag != 1 || !prepared || !ipa_regs) return;
+	now = flt_diag_now_ms();
+	if (!flt_diag_started) flt_diag_started = now;
+	if (now - flt_diag_started >= 300000 || now < flt_diag_next) return;
+	flt_diag_next = now + 2000;
+	o = vayu_ipa_restricted_bytes();
+	/* Never use the legacy SRAM window or touch restricted/modem/statistics. */
+	if (vayu_ipa_sram_base() != 0x1e47000 || (o & 7) || o > IPA_SRAM_SIZE - 0x680) return;
+	if (!flt_diag_map_attempted) {
+		flt_diag_map_attempted = true;
+		flt_diag_sram = ml_io_map_unmappable(vayu_ipa_sram_base(), IPA_SRAM_SIZE, VM_WIMG_IO);
+		if (!flt_diag_sram) say("vayu-ipa-diag: SRAM SKIP map failed\n");
+	}
+	if (!flt_diag_sram) return;
+	memset(&flt_diag_current, 0, sizeof(flt_diag_current));
+	/* Direct aligned Device reads: diagnostic reads never emit persist writes. */
+	flt_diag_current.route = *(volatile uint32_t *)(ipa_regs + 0x48);
+	for (unsigned i = 0; i < 6; i++) flt_diag_current.ep[i] = *(volatile uint32_t *)(ipa_regs + ep_regs[i]);
+	for (unsigned t = 0; t < 8; t++) {
+		for (unsigned i = 0; i < (t < 4 ? 9u : 15u); i++) {
+			uint32_t at = o + flt_diag_offsets[t] + 8 * i;
+			uint32_t low = *(volatile uint32_t *)(flt_diag_sram + at);
+			uint32_t high = *(volatile uint32_t *)(flt_diag_sram + at + 4);
+			flt_diag_current.tables[t][i] = low | (uint64_t)high << 32;
+		}
+	}
+	if (flt_diag_have_prev && !memcmp(&flt_diag_current, &flt_diag_prev, sizeof(flt_diag_prev))) return;
+	route = flt_diag_current.route;
+	say("vayu-ipa-diag: [t+%llus] %s IPA_ROUTE=%#x dis=%u def_pipe=%u frag_pipe=%u hdr_tbl=%u hdr_ofst=%u retain=%u\n",
+	    (unsigned long long)((now - flt_diag_started) / 1000), flt_diag_have_prev ? "changed" : "baseline",
+	    route, route & 1, (route >> 1) & 31, (route >> 17) & 31, (route >> 6) & 1,
+	    (route >> 7) & 1023, (route >> 24) & 1);
+	say("vayu-ipa-diag: EP2 hdr=%#x ext=%#x mmsk=%#x mode=%#x aggr=%#x st=%#x\n",
+	    flt_diag_current.ep[0], flt_diag_current.ep[1], flt_diag_current.ep[2],
+	    flt_diag_current.ep[3], flt_diag_current.ep[4], flt_diag_current.ep[5]);
+	for (unsigned t = 0; t < 8; t++) {
+		unsigned changed = 0;
+		if (t < 4) say("vayu-ipa-diag: sram %s bm=%#llx EP2=[3]\n", flt_diag_names[t],
+		    (unsigned long long)flt_diag_current.tables[t][0]);
+		for (unsigned i = t < 4 ? 1 : 0; i < (t < 4 ? 9u : 15u); i++) {
+			uint64_t value = flt_diag_current.tables[t][i];
+			if (value == zero_rule.phys || !value) continue;
+			changed++;
+			say("vayu-ipa-diag: sram %s %s[%u]=%#llx%s\n", flt_diag_names[t],
+			    t < 4 ? "flt" : i < 8 ? "mod" : "ap", i, (unsigned long long)value,
+			    t < 4 && i == 3 ? "(EP2)" : "");
+		}
+		if (!changed) say("vayu-ipa-diag: sram %s %s: none (zero_rule=%#llx)\n",
+		    flt_diag_names[t], t < 4 ? "flt" : "mod[0..7]/ap[8..14]", (unsigned long long)zero_rule.phys);
+	}
+	flt_diag_prev = flt_diag_current;
+	flt_diag_have_prev = true;
+}
+
+#include <sys/vayu_ipa_dl_rules.h>
+#include "vayu_ipa_dl_observe.inc"
+
+/* Inspect only header lengths/version/protocol and ICMP type, never addresses. */
+static void
+flt_diag_packet(const uint8_t *p, size_t len, unsigned *off, unsigned *ip, unsigned *proto, int *icmp)
+{
+	*off = *ip = *proto = 0; *icmp = -1;
+	for (unsigned at = 0; at <= 4; at += 4) {
+		if (len <= at) continue;
+		unsigned ver = p[at] >> 4;
+		size_t n = len - at, hdr;
+		const uint8_t *q = p + at;
+		if (ver == 4 && n >= 20) {
+			hdr = (q[0] & 15u) * 4;
+			unsigned total = (unsigned)q[2] << 8 | q[3];
+			if (hdr < 20 || hdr > n || total < hdr || total > n) continue;
+			*proto = q[9];
+			if (*proto == 1 && total > hdr && !(q[6] & 31) && !q[7]) *icmp = q[hdr];
+		} else if (ver == 6 && n >= 40) {
+			unsigned payload = (unsigned)q[4] << 8 | q[5];
+			if (payload > n - 40) continue;
+			*proto = q[6];
+			if (*proto == 58 && payload) *icmp = q[40];
+		} else continue;
+		*off = at; *ip = ver;
+		return;
+	}
+}
+
+static void
+flt_diag_lan(const struct channel *ch, const uint8_t *packet, size_t len)
+{
+	unsigned off, ip, proto;
+	int icmp;
+	uint64_t now;
+	if (flt_diag != 1) return;
+	now = flt_diag_now_ms();
+	if (now >= flt_diag_lan_next) {
+		flt_diag_lan_next = now + 5000;
+		flt_diag_lan_samples = 0;
+	}
+	if (flt_diag_lan_samples++ >= 4) return;
+	flt_diag_packet(packet, len, &off, &ip, &proto, &icmp);
+	say("vayu-ipa-diag: lan-rx pkts=%llu bytes=%llu sample: len=%zu off=%u ip=%u proto=%u icmp=%d\n",
+	    (unsigned long long)ch->packets, (unsigned long long)ch->bytes, len, off, ip, proto, icmp);
+}
+
+#include "vayu_ipa_status.inc"
+
 static void
 receive_event(struct channel *ch, const struct event *e, void *context __unused)
 {
 	uint32_t slot;
+	unsigned diag_rx = ch == LAN_RX ? 0 : 1;
+	if (tx_diag == 1) tx_diag_event(ch, e);
 	if (!event_slot(ch, e, &slot)) {
+		if (ch == WAN_RX && ep11_status == 1) status_bad_event_locked();
 		ch->errors++;
+		if (tx_diag == 1) tx_diag_rx[diag_rx].drops++;
 		ch->done++;                            /* one bad event must not pin the ring forever */
 		return;
 	}
-	if (slot != ch->done % ch->slots || !event_ok(e)) ch->errors++;
+	if (slot != ch->done % ch->slots || !event_ok(e)) {
+		ch->errors++;
+		if (ch == WAN_RX && ep11_status == 1) status_bad_event_locked();
+	}
 	ch->done++;
 	uint32_t length = e->len > ch->buffer_size ? ch->buffer_size : e->len;
 	const uint8_t *buffer = (const uint8_t *)slot_virt(ch, slot);
 	dma_sync((vm_offset_t)buffer, length);
 	ch->bytes += length;
+	if (dl_observe == 1) {
+		struct dl_rx_counts *r = &dl_rx[diag_rx];
+		r->completions++; r->bytes += length; r->last_length = e->len;
+		if (e->len > r->max_length) r->max_length = e->len;
+		if (!ch->qmap) r->raw++;
+	}
 	if (trace) say("vayu-ipa-data: %s slot %u: %u bytes code %u\n", ch->name, slot, length, e->code);
 	if (ch->qmap) {
-		const uint8_t *cursor = buffer;
-		size_t remaining = length;
-		while (remaining) {
-			struct vayu_qmap_header header;
-			const uint8_t *packet;
-			size_t packet_length;
-			if (!vayu_qmap_next(&cursor, &remaining, &header, &packet, &packet_length)) {
-				ch->dropped++;
-				break;
-			}
-			if (header.command) {
-				qmap_commands++;
-				if (qmap_commands == 1) {
-					say("vayu-qmap: command frame mux %u, %u bytes dropped; no MAP "
-					    "command handling (checksum offload is off)\n", header.mux_id,
-					    (unsigned)packet_length);
-				}
-				ch->dropped++;
-				continue;
-			}
-			if (header.next_header) {
-				/* A next header only exists with checksum offload; WDA asked for none. */
-				if (trace) {
-					say("vayu-qmap: mux %u has a next header; dropped\n", header.mux_id);
-				}
-				ch->dropped++;
-				continue;
-			}
-			if (header.mux_id != VAYU_CELL_NET_MUX) {
-				qmap_unknown_mux++;
-				if (qmap_unknown_mux == 1 || trace) {
-					say("vayu-qmap: mux %u is not the bound mux %u; dropped\n",
-					    header.mux_id, VAYU_CELL_NET_MUX);
-				}
-				ch->dropped++;
-				continue;
-			}
-			if (!qmap_rx_logged) {
-				qmap_rx_logged = true;
-				say("vayu-qmap: first data frame mux %u, %u bytes -> %s\n", header.mux_id,
-				    (unsigned)packet_length, vayu_cell_net_name());
-			}
-			ch->packets++;
-			first_packet("received", ch->name, (uint32_t)packet_length);
-			/* ifnet_input may generate an ICMP/TCP reply and re-enter transmit. Do not
-			 * hold the IPA lock across it; only this thread consumes this RX channel. */
-			lck_mtx_unlock(&ipa_data_lock);
-			vayu_cell_net_input(header.mux_id, packet, packet_length);
-			lck_mtx_lock(&ipa_data_lock);
-		}
+		if (ch == WAN_RX && ep11_status == 1) {
+			if (e->len > ch->buffer_size) status_bad_event_locked();
+			status_receive_locked(ch,buffer,length,e->len);
+		} else receive_qmap(ch,buffer,length,e->len);
 	} else {
 		ch->packets++;                            /* LAN exceptions are deliberately dropped. */
+		if (tx_diag == 1) {
+			tx_diag_rx[diag_rx].frames++;
+			tx_diag_rx[diag_rx].data++;
+			tx_diag_rx[diag_rx].drops++;
+		}
+		if (flt_diag == 1) flt_diag_lan(ch, buffer, length);
 	}
 	receive_post(ch);
 	channel_doorbell(ch);
@@ -1044,6 +1593,7 @@ vayu_ipa_data_transmit(uint8_t mux, const void *packet, size_t length)
 	memcpy(buffer + VAYU_QMAP_HEADER_LEN, packet, length);
 	memset(buffer + VAYU_QMAP_HEADER_LEN + length, 0, pad);
 	dma_sync((vm_offset_t)buffer, VAYU_QMAP_HEADER_LEN + length + pad);
+	if (boundary_diag == 1) boundary_tx(buffer,VAYU_QMAP_HEADER_LEN + length + pad);
 	tre_fill(ch, ch->next, slot_phys(ch, slot), (uint16_t)(VAYU_QMAP_HEADER_LEN + length + pad),
 	    TRE_TYPE_XFER | TRE_IEOT | TRE_BEI);
 	ch->next++;
@@ -1051,10 +1601,96 @@ vayu_ipa_data_transmit(uint8_t mux, const void *packet, size_t length)
 	ch->packets++;
 	ch->bytes += length;
 	first_packet("sent", ch->name, (uint32_t)length);
+	if (tx_diag == 1) tx_diag_enqueue(buffer, VAYU_QMAP_HEADER_LEN + length + pad, slot);
 	accepted = true;
 out:
 	lck_mtx_unlock(&ipa_data_lock);
 	return accepted;
+}
+
+static void
+receive_qmap(struct channel *ch,const uint8_t *buffer,uint32_t length,uint32_t completion)
+{
+ unsigned diag_rx = ch == LAN_RX ? 0 : 1;
+	const uint8_t *cursor = buffer;
+	size_t remaining = length;
+	while (remaining) {
+		struct vayu_qmap_header header;
+		const uint8_t *packet;
+		size_t packet_length;
+		const uint8_t *diag_frame = cursor;
+		if (boundary_diag == 1) boundary_rx(cursor,remaining,completion,(unsigned)(cursor-buffer),false);
+		if (!vayu_qmap_next(&cursor, &remaining, &header, &packet, &packet_length)) {
+			if (boundary_diag == 1) boundary_rx(cursor,remaining,completion,(unsigned)(cursor-buffer),true);
+			ch->dropped++;
+			if (dl_observe == 1) dl_rx[diag_rx].invalid++;
+			if (tx_diag == 1) tx_diag_rx[diag_rx].drops++;
+			break;
+		}
+		if (dl_observe == 1) {
+			struct dl_rx_counts *r = &dl_rx[diag_rx]; unsigned m = header.mux_id;
+			r->mux[m].frames++; r->mux[m].bytes += packet_length;
+			if (header.command) r->mux[m].commands++; else r->mux[m].data++;
+			if (header.next_header) r->mux[m].next++;
+			if (m != VAYU_CELL_NET_MUX) r->mux[m].unbound++;
+		}
+		if (tx_diag == 1) {
+			tx_diag_rx[diag_rx].frames++;
+			if (header.command) tx_diag_rx[diag_rx].commands++;
+			else {
+				tx_diag_rx[diag_rx].data++;
+				if (!tx_diag_dump_seen[1]) {
+					vayu_ipa_safe_qmap_dump(diag_frame, (size_t)(cursor - diag_frame), &tx_diag_dumps[1]);
+					tx_diag_dump_seen[1] = tx_diag_dump_due[1] = true;
+				}
+			}
+		}
+		if (header.command) {
+			if (boundary_diag == 1) boundary_marker(packet,packet_length,header.next_header);
+			if (tx_diag == 1) tx_diag_map(packet, packet_length, &header);
+			qmap_commands++;
+			if (qmap_commands == 1 && tx_diag != 1) {
+				say("vayu-qmap: command frame mux %u, %u bytes dropped; no MAP "
+				    "command handling (checksum offload is off)\n", header.mux_id,
+				    (unsigned)packet_length);
+			}
+			ch->dropped++;
+			if (tx_diag == 1) tx_diag_rx[diag_rx].drops++;
+			continue;
+		}
+		if (header.next_header) {
+			/* A next header only exists with checksum offload; WDA asked for none. */
+			if (trace) {
+				say("vayu-qmap: mux %u has a next header; dropped\n", header.mux_id);
+			}
+			ch->dropped++;
+			if (tx_diag == 1) tx_diag_rx[diag_rx].drops++;
+			continue;
+		}
+		if (ep11_status == 1 && ch == WAN_RX) status_frame_ip(packet,packet_length);
+		if (header.mux_id != VAYU_CELL_NET_MUX) {
+			qmap_unknown_mux++;
+			if (qmap_unknown_mux == 1 || trace) {
+				say("vayu-qmap: mux %u is not the bound mux %u; dropped\n",
+				    header.mux_id, VAYU_CELL_NET_MUX);
+			}
+			ch->dropped++;
+			if (tx_diag == 1) tx_diag_rx[diag_rx].drops++;
+			continue;
+		}
+		if (!qmap_rx_logged) {
+			qmap_rx_logged = true;
+			say("vayu-qmap: first data frame mux %u, %u bytes -> %s\n", header.mux_id,
+			    (unsigned)packet_length, vayu_cell_net_name());
+		}
+		ch->packets++;
+		first_packet("received", ch->name, (uint32_t)packet_length);
+		/* ifnet_input may generate an ICMP/TCP reply and re-enter transmit. Do not
+		 * hold the IPA lock across it; only this thread consumes this RX channel. */
+		lck_mtx_unlock(&ipa_data_lock);
+		vayu_cell_net_input(header.mux_id, packet, packet_length);
+		lck_mtx_lock(&ipa_data_lock);
+	}
 }
 
 static void
@@ -1167,6 +1803,55 @@ vayu_ipa_data_prepare(void)
 	PE_parse_boot_argn("vayu_ipa_data_trace", &trace, sizeof(trace));
 	PE_parse_boot_argn("vayu_ipa_data_trace_ms", &mmio_trace_ms, sizeof(mmio_trace_ms));
 	PE_parse_boot_argn("vayu_gsi_mainline", &gsi_mainline, sizeof(gsi_mainline));
+	PE_parse_boot_argn("vayu_ipa_ep11_status", &ep11_status, sizeof(ep11_status));
+	PE_parse_boot_argn("vayu_ipa_ep2_status_modem", &ep2_status_modem, sizeof(ep2_status_modem));
+	if (ep11_status > 1) ep11_status = 0;
+	if (ep2_status_modem > 1) ep2_status_modem = 0;
+	status_init();
+	PE_parse_boot_argn("vayu_cell_boundary_diag", &boundary_diag, sizeof(boundary_diag));
+	PE_parse_boot_argn("vayu_cell_probe_udp_dns", &boundary_dns, sizeof(boundary_dns));
+	if (boundary_diag > 1) boundary_diag = 0;
+	if (boundary_dns > 1) boundary_dns = 0;
+	if (boundary_diag == 1) {
+		vayu_cell_boundary_log("vayu-boundary: vayu_cell_boundary_diag=1 [cell172] boolean TX, QMAP boundaries, common LE markers; no payload/address dump\n");
+	}
+	PE_parse_boot_argn("vayu_ipa_dl_rules_relbase", &dl_rules_relbase, sizeof(dl_rules_relbase));
+	if (dl_rules_relbase > 1) dl_rules_relbase = 0;
+	PE_parse_boot_argn("vayu_ipa_dl_rules", &dl_rules, sizeof(dl_rules));
+	if (dl_rules > 1) dl_rules = 0;
+	if (dl_rules == 1) { dl_rules_phases=0; dl_rules_before_valid=false; dl_rules_log("vayu-dl-rules: enabled [cell174], read-only phases=1,3\n"); }
+	if (dl_rules == 1 && dl_rules_relbase == 1) dl_rules_log("vayu-dl-rules: [cell175] relbase=1 read-only\n");
+	PE_parse_boot_argn("vayu_ipa_dl_observe", &dl_observe, sizeof(dl_observe));
+	if (dl_observe > 1) dl_observe = 0;
+	if (dl_observe == 1) {
+		memset(dl_rx,0,sizeof(dl_rx)); dl_snapshots=0; dl_pending=1; dl_requested[0]=flt_diag_now_ms();
+		dl_log("ipa-dlobs: [cell173] vayu_ipa_dl_observe=1 read-only snapshots<=8 no-indirect/modem-memory reads\n");
+	}
+	PE_parse_boot_argn("vayu_ipa_tx_diag", &tx_diag, sizeof(tx_diag));
+	if (tx_diag > 1) tx_diag = 0;
+	if (tx_diag == 1) {
+		memset(tx_diag_rx, 0, sizeof(tx_diag_rx));
+		memset(tx_diag_dump_seen, 0, sizeof(tx_diag_dump_seen));
+		memset(tx_diag_dump_due, 0, sizeof(tx_diag_dump_due));
+		tx_diag_enqueues = tx_diag_direct = 0;
+		tx_diag_read = tx_diag_write = tx_diag_events_seen = tx_diag_maps_seen = tx_diag_lost = 0;
+		lck_mtx_lock(&tx_diag_trace_lock);
+		tx_diag_trace_used = tx_diag_trace_lost = 0; tx_diag_trace[0] = 0;
+		lck_mtx_unlock(&tx_diag_trace_lock);
+		tx_diag_say("ipa-txdiag: vayu_ipa_tx_diag=1 [cell171] read-only; snapshots<=32 events<=64 MAP<=16, payload/IP addresses redacted\n");
+	}
+	PE_parse_boot_argn("vayu_ipa_flt_diag", &flt_diag, sizeof(flt_diag));
+	if (flt_diag > 1) flt_diag = 0;
+	if (flt_diag) {
+		flt_diag_started = flt_diag_next = flt_diag_lan_next = 0;
+		flt_diag_have_prev = false;
+		say("vayu-ipa-data: vayu_ipa_flt_diag=1 [cell23-v2]: read-only AP tables/EP2, 2s/300s, bounded LAN samples\n");
+	}
+	PE_parse_boot_argn("vayu_ipa_q6_smem", &q6_smem, sizeof(q6_smem));
+	if (q6_smem > 1) q6_smem = 0;
+	PE_parse_boot_argn("vayu_ipa_wan_after_qmi", &wan_after_qmi, sizeof(wan_after_qmi));
+	if (wan_after_qmi > 1) wan_after_qmi = 0;
+	if (wan_after_qmi) say("vayu-ipa-data: vayu_ipa_wan_after_qmi=1: two-phase GSI start (cmd/LAN now, WAN after 0x22)\n");
 	if (trace & 1) say("vayu-ipa-data: vayu_ipa_data_trace=%u: every GSI/IPA access from the cmd channel "
 	    "on is said first, then %u ms\n", trace, mmio_trace_ms);
 	if (gsi_mainline != 0) {
@@ -1207,6 +1892,11 @@ vayu_ipa_data_prepare(void)
 		}
 	}
 	for (unsigned i = 0; i < NCHANNELS; i++) {
+		if (wan_after_qmi && (&channels[i] == WAN_TX || &channels[i] == WAN_RX)) {
+			say("vayu-ipa-data: %s allocated and programmed, not started (vayu_ipa_wan_after_qmi=1: after 0x22)\n",
+			    channels[i].name);
+			continue;
+		}
 		vayu_ipa_data_step("data: channel start (GSI START, RX post, doorbell)");
 		if (!channel_start(&channels[i])) {
 			(void)channels_down();
@@ -1215,7 +1905,7 @@ vayu_ipa_data_prepare(void)
 		}
 	}
 	vayu_ipa_data_step("data: table init commands through APPS_CMD_PROD, then read back");
-	if (!tables_setup() || !tables_verify()) {
+	if (!tables_setup() || !tables_verify() || !q6_smem_setup()) {
 		say("vayu-ipa-data: tables are not initialized; stopping channels, no data_ready\n");
 		(void)channels_down();
 		mmio_trace = false;
@@ -1233,11 +1923,53 @@ vayu_ipa_data_prepare(void)
 	}
 	thread_deallocate(thread);
 	prepared = true;
+	status_capture(0);
+	if (wan_after_qmi) {
+		wan_pending = true;
+		say("vayu-ipa-data: GSI/tables READY, cmd and lan-rx started; wan-tx/wan-rx wait for 0x22 "
+		    "(vayu_ipa_wan_after_qmi=1), data not ready until then\n");
+		say("vayu-data: S2 GSI CHANNELS: PHASE 1 OK (cmd ch4/EP5, lan-rx ch5/EP10 started; wan-tx ch3/EP2, "
+		    "wan-rx ch6/EP11 allocated), event rings, tables read back\n");
+		return true;
+	}
 	ready = true;
 	say("vayu-ipa-data: GSI/tables READY; runtime modem filter rules still fail closed; no internet claim\n");
 	say("vayu-data: S2 GSI CHANNELS: OK 4 channels (cmd ch4/EP5, lan-rx ch5/EP10, wan-tx ch3/EP2, "
 	    "wan-rx ch6/EP11), event rings, tables read back\n");
 	return true;
+}
+
+/*
+ * vayu_ipa_wan_after_qmi=1, phase 2: GSI START of wan-tx and wan-rx (allocated and programmed before
+ * MPSS) and the RX ring posted. Only channel commands and doorbells of our own EE0; no table, SRAM or
+ * endpoint register. Once; true when the data path is ready afterwards (or was ready already). Called
+ * from the IPA QMI thread, never from a QRTR receive callback.
+ */
+bool
+vayu_ipa_data_start_wan(const char *why)
+{
+	bool ok = true;
+
+	if (!wan_after_qmi) return vayu_ipa_data_ready();
+	lck_mtx_lock(&ipa_data_lock);
+	if (!wan_pending || !prepared || stopping) {
+		lck_mtx_unlock(&ipa_data_lock);
+		if (!prepared) say("vayu-ipa-data: phase 2 (%s): refused, phase 1 did not complete\n", why);
+		return vayu_ipa_data_ready();
+	}
+	wan_pending = false;
+	say("vayu-ipa-data: phase 2 (%s): starting wan-tx and wan-rx\n", why);
+	if (!channel_start(WAN_TX) || !channel_start(WAN_RX)) ok = false;
+	if (ok && !filter_failed) ready = true;
+	lck_mtx_unlock(&ipa_data_lock);
+	if (!ok) {
+		say("vayu-ipa-data: phase 2: a WAN channel did not start; data not ready (channels left as they are)\n");
+		vayu_ipa_tl("GSI WAN start FAILED (%s)", why);
+		return false;
+	}
+	say("vayu-data: S2 GSI CHANNELS: OK 4 channels (wan-tx ch3/EP2, wan-rx ch6/EP11 started after %s)\n", why);
+	vayu_ipa_tl("GSI WAN TX/RX started (%s)%s", why, filter_failed ? ", but a filter request closed data" : "");
+	return vayu_ipa_data_ready();
 }
 
 bool

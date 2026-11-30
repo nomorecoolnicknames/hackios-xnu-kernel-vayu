@@ -102,6 +102,25 @@ static uint32_t ipa_smmu_wlan = 1;     /* vayu_ipa_smmu_wlan=0: skip SID 0x521 (
  * path is guarded already; the page tables themselves are walked by PA and need no mapping.)
  */
 static uint32_t ipa_smmu_high;
+/*
+ * vayu_ipa_smmu_ucram_align=1 (C-CELL 22.11, default 0): the uC RAM's level-2 block gets its 2 MiB-aligned
+ * output address 0x1e00000 (IOVA = PA 0x1e00000..0x1ffffff, a superset of 0x1e60000/0x80000). Before, the block
+ * descriptor carried 0x1e60000: bits 20:17 of a 2 MiB block's output address must be 0 (Sol review,
+ * reports/n22/cell-sol-answer.md), so the uC RAM translation was architecturally undefined.
+ */
+static uint32_t ipa_smmu_ucram_align;
+static uint32_t ipa_smmu_counter_map;
+#define IPA_COUNTER_PA 0x0c220000U
+#define IPA_COUNTER_PAGES 4
+#define IPA_COUNTER_INDEX ((IPA_COUNTER_PA >> 12) & 0x1ff)
+
+static void
+ipa_counter_ptes(uint64_t *l3)
+{
+	for (unsigned i = 0; i < IPA_COUNTER_PAGES; i++) {
+		l3[IPA_COUNTER_INDEX + i] = (uint64_t)(IPA_COUNTER_PA + i * 0x1000) | ((PTE_DEVICE & ~3ULL) | 3ULL);
+	}
+}
 
 static uint32_t
 rd(vm_offset_t at)
@@ -162,13 +181,15 @@ ipa_smmu_map(struct ipa_smmu_stream *s)
 {
 	uint64_t *root, *ddr_l2, *low_l2;
 	uint32_t pa;
+	bool counter = ipa_smmu_counter_map == 1 && s->sid == 0x522;
+	vm_size_t bytes = (counter ? 5 : 4) * PAGE_SIZE;
 
 	/* root (one page), a low-VA L2 table (one page), and 1024 DDR L2
 	 * descriptors (two 4 KiB pages). Four pages total; the layout is correct
 	 * for either 4 KiB or 16 KiB kernel pages. Ported from the net1 line: the old
 	 * 2-page table wrote 1024 entries into one 4 KiB L2 page and covered only
 	 * the first GiB of DDR, while the IPA SMMU identity window is 2 GiB. */
-	if (kmem_alloc(kernel_map, &s->tables, 4 * PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+	if (kmem_alloc(kernel_map, &s->tables, bytes, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
 	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS || s->tables == 0) {
 		say("vayu-ipa: no page tables for SID %#x\n", s->sid);
 		return false;
@@ -192,13 +213,24 @@ ipa_smmu_map(struct ipa_smmu_stream *s)
 	/* The IPA uC RAM 0x1e60000/0x80000: stock maps it identity as device memory in the WLAN
 	 * context (sm8150.dtsi ipa_smmu_wlan "ipa-uc ram", ipa.c:8194). Mapping a superset of
 	 * stock in every context cannot create a missing-translation fault. */
-	low_l2[(0x1e60000U >> 21) & 0x1ff] = 0x1e60000ULL | PTE_DEVICE;
+	low_l2[(0x1e60000U >> 21) & 0x1ff] = (ipa_smmu_ucram_align == 1 ? 0x1e00000ULL : 0x1e60000ULL) | PTE_DEVICE;
+	if (counter) {
+		uint64_t *l3 = (uint64_t *)(s->tables + 4 * PAGE_SIZE);
+		uint64_t table_pa = kvtophys((vm_offset_t)l3);
+
+		if (table_pa == 0 || (table_pa & PTE_ADDRESS) != table_pa) {
+			say("ipa-counter: SID %#x cb %u: invalid L3 PA %#llx\n", s->sid, s->context, table_pa);
+			return false;
+		}
+		ipa_counter_ptes(l3);
+		low_l2[(IPA_COUNTER_PA >> 21) & 0x1ff] = table_pa | 3;
+	}
 	if (ipa_smmu_high == 1) {
 		for (unsigned i = 4; i <= 9; i++) {
 			root[i] = ((uint64_t)i << 30) | PTE_BLOCK;
 		}
 	}
-	for (vm_offset_t line = s->tables; line < s->tables + 4 * PAGE_SIZE; line += 64) {
+	for (vm_offset_t line = s->tables; line < s->tables + bytes; line += 64) {
 		__asm__ volatile("dc civac, %0" : : "r" (line));
 	}
 	return true;
@@ -257,6 +289,27 @@ ipa_smmu_on(struct ipa_smmu_stream *s)
 	}
 	say("vayu-ipa: SMMU SID %#x -> context %u, match %u, root %#llx; DDR/SMEM/IMEM identity map read back OK\n",
 	    s->sid, s->context, s->match, (unsigned long long)root);
+	if (ipa_smmu_counter_map == 1 && s->sid == 0x522) {
+		volatile uint64_t *l3 = (volatile uint64_t *)(s->tables + 4 * PAGE_SIZE);
+		volatile uint64_t *l2 = (volatile uint64_t *)(s->tables + PAGE_SIZE);
+
+		say("ipa-counter: before MPSS SID %#x cb %u SMR %#x S2CR %#x TTBR0 %#x_%08x "
+		    "L2[%u] %#llx MAIR0 %#x SCTLR %#x\n", s->sid, s->context, rd(s->base + smr),
+		    rd(s->base + s2cr), rd(context + SMMU_CB_TTBR0 + 4), rd(context + SMMU_CB_TTBR0),
+		    (IPA_COUNTER_PA >> 21) & 0x1ff, l2[(IPA_COUNTER_PA >> 21) & 0x1ff],
+		    rd(context + SMMU_CB_MAIR0), rd(context + SMMU_CB_SCTLR));
+		for (unsigned i = 0; i < IPA_COUNTER_PAGES; i++) {
+			uint64_t expected = (uint64_t)(IPA_COUNTER_PA + i * 0x1000) | ((PTE_DEVICE & ~3ULL) | 3ULL);
+
+			say("ipa-counter: SID %#x cb %u IOVA/PA %#x PTE %#llx readback %s\n",
+			    s->sid, s->context, IPA_COUNTER_PA + i * 0x1000, l3[IPA_COUNTER_INDEX + i],
+			    l3[IPA_COUNTER_INDEX + i] == expected ? "OK" : "FAILED");
+			if (l3[IPA_COUNTER_INDEX + i] != expected) return false;
+		}
+		say("ipa-counter: before MPSS FSR %#x valid %#x FAR %#x%08x FSYNR0 %#x\n",
+		    rd(context + SMMU_CB_FSR), rd(context + SMMU_CB_FSR) & SMMU_FSR_ALL,
+		    rd(context + SMMU_CB_FAR + 4), rd(context + SMMU_CB_FAR), rd(context + SMMU_CB_FSYNR0));
+	}
 	return true;
 }
 
@@ -270,9 +323,15 @@ vayu_ipa_smmu_enable(void)
 		say("vayu-ipa: application SMMU did not map\n");
 		return false;
 	}
+	PE_parse_boot_argn("vayu_ipa_smmu_counter_map", &ipa_smmu_counter_map, sizeof(ipa_smmu_counter_map));
 	PE_parse_boot_argn("vayu_ipa_ttbrfix", &ipa_smmu_ttbrfix, sizeof(ipa_smmu_ttbrfix));
 	PE_parse_boot_argn("vayu_ipa_smmu_wlan", &ipa_smmu_wlan, sizeof(ipa_smmu_wlan));
 	PE_parse_boot_argn("vayu_ipa_smmu_high", &ipa_smmu_high, sizeof(ipa_smmu_high));
+	PE_parse_boot_argn("vayu_ipa_smmu_ucram_align", &ipa_smmu_ucram_align, sizeof(ipa_smmu_ucram_align));
+	if (ipa_smmu_ucram_align == 1) {
+		say("vayu-ipa: SMMU uC RAM aligned: L2[15], IOVA/PA 0x1e00000..0x1ffffff (was the unaligned 0x1e60000 "
+		    "in a 2 MiB block)\n");
+	}
 	if (ipa_smmu_high == 1) {
 		say("vayu-ipa: SMMU: vayu_ipa_smmu_high=1: DDR 0x100000000..0x27fffffff identity-mapped too "
 		    "(1 GiB blocks)\n");
@@ -312,12 +371,24 @@ vayu_ipa_smmu_enable(void)
 	return true;
 }
 
+/* The diagnostic name is CB6; do not read another user's dynamically assigned context. */
+bool
+vayu_ipa_smmu_cb6_read(uint32_t *fsr, uint64_t *far)
+{
+ struct ipa_smmu_stream *s=&ipa_smmu[0];
+ if (!fsr || !far || !s->on || s->sid!=0x520 || s->context!=6 || !s->context_base) return false;
+ *fsr=rd(s->context_base+SMMU_CB_FSR);
+ uint32_t low=rd(s->context_base+SMMU_CB_FAR),high=rd(s->context_base+SMMU_CB_FAR+4);
+ *far=low|(uint64_t)high<<32;
+ return true;
+}
+
 /*
  * vayu_ipa_fault_dump=1 (a9-ipa): read-only, the faults the SMMU has recorded for the IPA's streams --
  * the global fault (sGFSR/sGFAR/sGFSYNR0) and each programmed IPA context's FSR/FAR/FSYNR0. The
  * contexts report faults (SCTLR CFRE) and terminate them (no CFCFG stall), so an IPA/uC DMA that missed
  * the identity map after AUTH leaves its address here instead of a stalled master. One "ipa-fault:"
- * line; returns the OR of all fault status words (0: nothing recorded).
+ * line with the raw registers. Returns the global fault status and the context fault bits.
  */
 uint32_t
 vayu_ipa_smmu_faults(const char *when)
@@ -338,13 +409,22 @@ vayu_ipa_smmu_faults(const char *when)
 	any = gfsr;
 	at = snprintf(line, sizeof(line), "ipa-fault: %s: sGFSR %#x sGFAR %#x%08x sGFSYNR0 %#x", when, gfsr,
 	    rd(global + SMMU_SGFAR + 4), rd(global + SMMU_SGFAR), rd(global + SMMU_SGFSYNR0));
+	if (ipa_smmu_counter_map == 1 && ipa_smmu[2].on && ipa_smmu[2].context_base != 0) {
+		const struct ipa_smmu_stream *st = &ipa_smmu[2];
+		uint32_t fsr = rd(st->context_base + SMMU_CB_FSR);
+
+			say("ipa-counter: %s SID %#x cb %u FSR %#x valid %#x FAR %#x%08x FSYNR0 %#x\n",
+			    when, st->sid, st->context, fsr, fsr & SMMU_FSR_ALL,
+			    rd(st->context_base + SMMU_CB_FAR + 4), rd(st->context_base + SMMU_CB_FAR),
+			    rd(st->context_base + SMMU_CB_FSYNR0));
+	}
 	for (unsigned i = 0; i < 3; i++) {
 		const struct ipa_smmu_stream *st = &ipa_smmu[i];
 		uint32_t fsr;
 
 		if (!st->on || st->context_base == 0 || at >= (int)sizeof(line)) continue;
 		fsr = rd(st->context_base + SMMU_CB_FSR);
-		any |= fsr;
+		any |= fsr & SMMU_FSR_ALL;
 		at += snprintf(line + at, sizeof(line) - (size_t)at, "; SID %#x cb %u FSR %#x FAR %#x%08x FSYNR0 %#x",
 		    st->sid, st->context, fsr, rd(st->context_base + SMMU_CB_FAR + 4), rd(st->context_base + SMMU_CB_FAR),
 		    rd(st->context_base + SMMU_CB_FSYNR0));

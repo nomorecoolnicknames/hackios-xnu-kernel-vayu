@@ -6,8 +6,7 @@
  * this tree; see APPLE_LICENSE at the top of the tree.
  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
  *
- * Origin: the iOS 16.5 line (tree 6a36d992) bsd/sys/vayu_scm.h (the 8796 line, same authors); the idea of one lock after
- * hackios_Raphael 13145c3066 (APSL 2.0/MIT, no line of theirs copied). K3 owns it on xnu-12377 (PORTING.md).
+ * hackios_Raphael 13145c3066 (APSL 2.0/MIT, no line of theirs copied). A-K3 owns it on xnu-12377 (PORTING.md).
  */
 /*
  * One TrustZone call at a time: the single way this kernel does `smc #0` (bsd/dev/vayu_scm.c).

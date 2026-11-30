@@ -17,6 +17,9 @@
  * SGIs: VAYU_SGI_SIGNAL (1, SWEET_IPI_SGI) is cpu_signal(); VAYU_SGI_STOP (2) is the order to stop for good, EOI'd
  * before its handler, which does not come back. With vayu27=1 vayu_spi=1 any other SGI is ended and counted, and an
  * SPI nobody attached is masked and counted (no storm); without them sleh_irq() is Scion's.
+ *
+ * vayu_gic_fix=1 (default 0): vayu_gic_cpu_fixup() after pe_init_fiq() wakes this CPU's redistributor whatever the
+ * firmware left in GICR_WAKER, and ends the SGIs an earlier kernel left active or pending on it.
  */
 #ifndef _ARM64_VAYU_GIC_H_
 #define _ARM64_VAYU_GIC_H_
@@ -29,7 +32,6 @@
 #define VAYU_SGI_STOP           2
 #define VAYU_GIC_IAR_VALID      (1ULL << 63)    /* INTID 0 is a valid IAR: the slot's mark */
 
-/* the SPI ABI of the 8796 line (the iOS 16.5 line's osfmk/arm64/gic_v3_irq.c), for the vayu drivers */
 kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
 void gic_v3_spi_mask(uint32_t intid);
 void gic_v3_spi_unmask(uint32_t intid);
@@ -53,6 +55,12 @@ void vayu_gic_set_stop_handler(void (*fn)(void));
 uint64_t vayu_gic_sgi1r(uint32_t phys_id, uint32_t sgi);
 /* send it (dsb ishst before, isb after); false when the MPIDR cannot be addressed */
 bool vayu_gic_send_sgi(uint32_t phys_id, uint32_t sgi);
+
+/*
+ * This CPU's redistributor: vayu_gic_fix=1 only, after pe_init_fiq() mapped it (osfmk/arm/arm_init.c calls this right
+ * after PE_init_cpu()), interrupts off. A no-op with the argument absent.
+ */
+void vayu_gic_cpu_fixup(void);
 
 /*
  * This CPU leaves the kernel (the loader's return, PSCI CPU_OFF): its active IAR ended, every SPI attached disabled

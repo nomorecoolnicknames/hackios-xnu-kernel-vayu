@@ -9,7 +9,15 @@
 /*
  * VAYU (POCO X3 Pro): where the vayu drivers start (sys/vayu_12377_abi.h). bsd_init.c calls vayu_hooks_run() at its two
  * fixed points; every driver's VAYU_HOOK() record is in one section, and runs from here in link order. Touches no
- * hardware itself. Owner: K0 (the integrator).
+ * hardware itself. Owner: A-K0 (the integrator).
+ *
+ * A-D17 (the sensors on the SLPI and GNSS on the modem) adds no line here: both bring their own VAYU_HOOK records
+ * (bsd/dev/vayu_slpi.c, bsd/dev/vayu_gnss.c), and a hook starts a thread instead of working in this one, so the hooks
+ * after it are not held up. Their gate is their own argument on top of vayu27=1 (vayu_sensors27=1,
+ * vayu_gnss27=1), and both take their hardware from the processor beside ours -- PAS, GLINK and QRTR for the sensors,
+ * the modem's router for GNSS -- so their lines in bsd/conf/files come after every other driver's, which is what puts
+ * them last in link order here: moving that block above another driver's is the one way to get them started before the
+ * base they wait for.
  */
 #include <sys/param.h>
 #include <sys/systm.h>

@@ -41,6 +41,7 @@
 #include <sys/vnode.h>
 #include <sys/vnode_internal.h>
 #include <sys/vayu_pas.h>
+#include <sys/vayu_ipa.h>
 #include <sys/vayu_scm.h>
 #include <vm/memory_types.h>
 #include <vm/vm_kern.h>
@@ -242,6 +243,15 @@ vayu_smem_peek(uint64_t offset, void *to, uint32_t size)
 		((uint8_t *)to)[i] = smem[offset + i];
 	}
 	return true;
+}
+
+/* A read-only view of memory which the existing SMEM path already mapped. */
+bool
+vayu_smem_view(uint64_t offset, uint32_t size, uint64_t *phys, const volatile uint8_t **virt)
+{
+ if (!smem || offset > SMEM_SIZE || size > SMEM_SIZE - offset || !phys || !virt) return false;
+ *phys=SMEM_PHYS+offset; *virt=smem+offset;
+ return true;
 }
 
 uint32_t
@@ -3610,6 +3620,12 @@ qrtr_control(struct vayu_qrtr *q, const struct qrtr_header *header, const struct
 	const char *who = q->glink->rp->name;
 	bool ours = qrtr_is_attached(q);
 	int found = -1, error;
+
+	if (q->glink->rp->smem_host == 1 &&
+	    (control->command == QRTR_NEW_LOOKUP || control->command == QRTR_NEW_SERVER)) {
+		vayu_ipa_diag5_qrtr(control->command, header->from_node, header->from_port,
+		    control->words[0], control->words[1], control->words[2], control->words[3]);
+	}
 
 	switch (control->command) {
 	case QRTR_HELLO:

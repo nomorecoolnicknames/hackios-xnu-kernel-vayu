@@ -6,9 +6,6 @@
  * Qualcomm charger drivers.  xnuloader owns that firmware context on core 0,
  * polls it, and publishes a read-only cache; XNU only consumes that cache.
  * Charger limits and JEITA protection therefore remain firmware-owned.
- *
- * vayu_charge=1 (charge_*, below): from this repository's branch snatch, commit e777381, which followed the SMB5
- * sequence of Akhdaa/hakios-xiaomi-munch (drivers/input/hakios.buttons.c, commit 15014aa2); rewritten for this tree.
  */
 #include <machine/machine_routines.h>
 #include <kern/clock.h>

@@ -7,7 +7,7 @@
  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
  */
 /*
- * VAYU, K6 (storage and the USB network): what the ports' files say to each other, and the one order they start
+ * VAYU, A-K6 (storage and the USB network): what the ports' files say to each other, and the one order they start
  * in. A narrow header of this port's own, so that Scion's sys/hakios.input.h (which the 8796 line's storage drivers
  * included for a few prototypes) stays Scion's.
  *

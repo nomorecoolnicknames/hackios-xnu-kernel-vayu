@@ -8,9 +8,8 @@
  */
 /*
  * VAYU (POCO X3 Pro, SM8150): more than one CPU on Scion's SWEET layer, and the way back to the loader with every one
- * of them off. K24 (K2 of plans/ios27-macos, SPEC-K2.md 1-4 and "Возврат загрузчику").
+ * of them off. A-K24 (A-K2 of plans/ios27-macos, SPEC-A-K2.md 1-4 and "Возврат загрузчику").
  *
- * Origin: the algorithm of the iOS 16.5 line (tree 6a36d992) osfmk/arm64/psci_smp.c (the 8796 line, HakiOS; no licence header of
  * its own: this tree's APSL-2.0), not its code: SweetCPU (iokit/Kernel/arm/SweetCPU.cpp) starts the CPUs here, through
  * sweet_secondary_entry, as on Scion's other SWEET boards; B's own start path, its idle power-down (cpu_suspend) and
  * its SYSTEM_OFF/RESET are not taken (sweet_c2 stays off on VAYU).
@@ -85,7 +84,7 @@
 #define VAYU_SMP_TEST_NS        (2000ULL * 1000 * 1000)
 
 void loader_log_line(const char *line);                     /* osfmk/arm64/loader_return.c */
-void loader_log_sync(void);                                 /* ... the log back to RAM (K2b) */
+void loader_log_sync(void);                                 /* ... the log back to RAM (A-K2b) */
 void loader_return(void);
 void loader_set_stop_others(bool (*fn)(void));
 #if !defined(VAYU_PSCI_HOST_TEST)
@@ -110,7 +109,7 @@ static uint32_t vayu_smp_hang_test;
 uint64_t vayu_timer_ticks[MAX_CPUS];
 
 /*
- * K2b: each secondary's slot (start.s writes it with its MMU off, at physical addresses: the layout is fixed there).
+ * A-K2b: each secondary's slot (start.s writes it with its MMU off, at physical addresses: the layout is fixed there).
  *   early  the CPU, MMU off, straight to memory: [0] checkpoint VAYU_CRUMB(step), [1] MPIDR_EL1, [2] CurrentEL,
  *          [3] SCTLR_EL1 as the firmware left it, [4] ESR, [5] ELR, [6] FAR, [7] LR of an early exception (or the
  *          answer of a CPU_OFF that came back)
@@ -294,7 +293,6 @@ vayu_smp_report(void)
 /*
  * What a secondary reads with its MMU off is read from memory, and a line dirty in the boot CPU's cache is not there
  * yet. cpu.c cleans the structures the reset path reads (CpuDataEntries, the target's cpu data, ResetHandlerData,
- * BootArgs, cpu_ttep, the bootstrap tables); the 8796 kernel that runs SMP on this phone (the iOS 16.5 line (tree 6a36d992)
  * psci_smp.c psci_smp_start_cpu) cleans the kernel's whole image and every CPU's data before each CPU_ON. The same
  * here: the segments that stay mapped (__BOOTDATA and __KLD are given back after boot).
  */
@@ -761,7 +759,7 @@ vayu_smp_selftest(void)
 	uint32_t panic_on = 0;
 	if (vayu_smp_on && PE_parse_boot_argn("vayu_smp_test_panic", &panic_on, sizeof(panic_on)) && panic_on != 0 &&
 	    panic_on < topology->num_cpus && cpu_to_processor((int)panic_on) != PROCESSOR_NULL) {
-		/* K2b, a negative test: the panic (and so the way back) on a secondary, as a user thread that migrated */
+		/* A-K2b, a negative test: the panic (and so the way back) on a secondary, as a user thread that migrated */
 		thread_bind(cpu_to_processor((int)panic_on));
 		thread_block(THREAD_CONTINUE_NULL);
 		panic("VAYU SMP TEST: a panic on cpu %d (vayu_smp_test_panic=%u)", cpu_number(), panic_on);

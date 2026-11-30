@@ -11,7 +11,6 @@
  * device protocol (NBD, https://github.com/NetworkBlockDevice/nbd/blob/master/doc/proto.md), so that
  * a root of 20-32 GiB (iOS 27) or 15-17 GiB (macOS) can be mounted on the phone without being written
  * to its flash first. The phone is 10.11.0.2 on en2 (vayu_usbnet=3, bsd/dev/vayu_usbnet_ecm.c), the
- * host is 10.11.0.1 and serves the image with tools/nbd/nbd-server.py (read only unless told).
  *
  * This is a client of the standard protocol, the fixed newstyle handshake (NBD_OPT_GO, and
  * NBD_OPT_EXPORT_NAME for a server that has no GO; the oldstyle one too), simple replies only, one
@@ -28,7 +27,6 @@
  *
  * Boot-args (nbd=1 is needed for any of it; nothing here runs, and nothing is on the network, without it):
  *   nbd=1               the client, and /dev/nbd0 and /dev/rnbd0
- *   nbd_host=A.B.C.D    the server (default 10.11.0.1, the host over USB)
  *   nbd_port=N          its port (default 10809, NBD's)
  *   nbd_export=NAME     the export (default "": the server's default one)
  *   nbd_rw=1            writes too (default 0: read only; a write is refused with EROFS, and so is an
@@ -65,8 +63,15 @@
  * that is down. Of an export that changes past its first 64 KiB this sees nothing -- the server must keep an export
  * as it is while it is open (nbd-server.py does: read only, or --cow).
  *
- * Origin: the macOS line (6a96ea3) bsd/dev/vayu_nbd.c (the 8796 line: nbd 61d8414, d0e149d, and the second disk).
- * Ported to xnu-12377 (K6): started from the VAYU hook after devfs (bsd/dev/vayu_storage.c, vayu27=1), without
+ * vayu_nbd_mq=N (default 0: the above, one request at a time under the disk's lock): up to N requests (1..32) on the
+ * wire at once, each with its own cookie; a thread of the disk's own receives the replies, in whatever order the
+ * server sends them, and hands each to its request by the cookie (NBD allows a server to answer out of order:
+ * qemu-nbd does; nbd-server.py --workers N too). The callers queue first come, first served (a ticket each), not
+ * on a bare mutex: under the one lock a request could wait behind any number of later ones (A-U3G1, QEMU: a
+ * page-in of MobileGestaltHelper stood 90 s in lck_mtx_lock_contended while the lock went from thread to thread).
+ * A connection that breaks: the receiver drops it, every request on it is sent again on the next one, as before.
+ *
+ * Ported to xnu-12377 : started from the VAYU hook after devfs (bsd/dev/vayu_storage.c, vayu27=1), without
  * macOS's IOMedia (apfs_media.c is not in this tree), and the identity check above.
  */
 #include <kern/clock.h>
@@ -126,7 +131,7 @@ extern void IOSleep(unsigned int milliseconds);
 
 #define NBD_SECTOR              512
 #define NBD_MAX_XFER            (512 * 1024)            /* one request; servers take up to 32 MiB */
-#define NBD_REPORT_BYTES        (256ULL << 20)          /* a line about the speed every 256 MiB read */
+#define NBD_REPORT_BYTES        (64ULL << 20)           /* a line about the speed every 64 MiB read */
 #define NBD_IDENT_BYTES         (64 * 1024)             /* what a reconnection must find as it was */
 
 /* the request and the simple reply, as they go on the wire */
@@ -147,6 +152,20 @@ struct nbd_reply {
 /* what a request comes back as: done, refused by the server (not sent again), or lost with the connection */
 enum { NBD_OK, NBD_REFUSED, NBD_BROKEN };
 
+/* vayu_nbd_mq=N: one request on the wire, or about to be */
+enum { NBD_SLOT_FREE, NBD_SLOT_OWNED, NBD_SLOT_SENT, NBD_SLOT_DONE };
+struct nbd_slot {
+	int state;
+	int result;                                     /* NBD_OK, NBD_REFUSED, NBD_BROKEN (send it again) */
+	uint32_t gen;                                   /* the connection it went out on */
+	uint64_t cookie;
+	uint16_t type;
+	uint32_t length;
+	void *data;
+	uint64_t sent_at;                               /* mach_absolute_time */
+};
+#define NBD_MQ_MAX              32
+
 #define NBD_UNITS               2                       /* nbd0, nbd1 */
 
 static LCK_GRP_DECLARE(nbd_lck_grp, "vayu-nbd");
@@ -156,6 +175,7 @@ static LCK_MTX_DECLARE(nbd_ip_lock, &nbd_lck_grp);      /* nbd_ip=: given once, 
 static char nbd_ifname[IFNAMSIZ];
 static uint32_t nbd_ip;                                 /* nbd_ip=, host order; 0: none (or given already) */
 static uint32_t nbd_timeout = 15, nbd_wait = 120, nbd_giveup, nbd_selftest;
+static uint32_t nbd_mq;                                 /* vayu_nbd_mq=N: N requests in flight; 0: one, under the lock */
 static int nbd_bmajor = -1, nbd_cmajor = -1;
 
 /* a disk: /dev/nbdN, an export, a connection */
@@ -181,7 +201,16 @@ struct nbd_unit {
 	struct {
 		uint64_t requests, read_bytes, written_bytes, resent, next_report;
 		uint64_t started;                           /* mach_absolute_time of the first read */
+		uint64_t queued, most_in_flight;            /* vayu_nbd_mq: callers that waited for a slot, the most at once */
 	} count;
+
+	/* vayu_nbd_mq=N (u->lock: everything but the socket's sending side, which is send_lock's) */
+	lck_mtx_t send_lock;                            /* one request (and a write's data) onto the socket at a time */
+	struct nbd_slot slots[NBD_MQ_MAX];
+	uint32_t in_flight;
+	uint64_t ticket_next, ticket_served;            /* the callers' queue, first come first served */
+	uint32_t gen;                                   /* the connection's number: written under both locks */
+	bool up;                                        /* connected: requests may go out (false while it is made again) */
 };
 static struct nbd_unit nbd_units[NBD_UNITS];
 static bool nbd_unit_on[NBD_UNITS];
@@ -676,13 +705,15 @@ nbd_report(struct nbd_unit *u, uint32_t length)
 	u->count.read_bytes += length;
 	if (u->count.read_bytes >= u->count.next_report) {
 		absolutetime_to_nanoseconds(now - u->count.started, &ns);
-		printf("nbd: %s: %llu MB read in %llu ms (%llu KB/s), %llu requests, %llu sent again, %u connections\n",
-		    u->name, u->count.read_bytes >> 20, ns / NSEC_PER_MSEC,
+		printf("nbd: %s: %llu MB read in %llu ms (%llu KB/s), %llu requests, %llu sent again, %u connections; "
+		    "%llu queued, at most %llu in flight\n", u->name, u->count.read_bytes >> 20, ns / NSEC_PER_MSEC,
 		    ns ? u->count.read_bytes * (NSEC_PER_SEC / 1024) / ns : 0, u->count.requests, u->count.resent,
-		    u->connections);
+		    u->connections, u->count.queued, u->count.most_in_flight);
 		u->count.next_report += NBD_REPORT_BYTES;
 	}
 }
+
+static int nbd_do_mq(struct nbd_unit *u, uint16_t type, uint16_t flags, uint64_t offset, uint32_t length, void *data);
 
 static int
 nbd_do(struct nbd_unit *u, uint16_t type, uint16_t flags, uint64_t offset, uint32_t length, void *data)
@@ -691,6 +722,9 @@ nbd_do(struct nbd_unit *u, uint16_t type, uint16_t flags, uint64_t offset, uint3
 	unsigned tries = 0;
 	int result;
 
+	if (nbd_mq != 0) {
+		return nbd_do_mq(u, type, flags, offset, length, data);
+	}
 	lck_mtx_lock(&u->lock);
 	for (;;) {
 		if (u->so != NULL) {
@@ -734,6 +768,251 @@ nbd_do(struct nbd_unit *u, uint16_t type, uint16_t flags, uint64_t offset, uint3
 			u->count.written_bytes += length;
 		}
 	}
+	lck_mtx_unlock(&u->lock);
+	return result == NBD_OK ? 0 : EIO;
+}
+
+/* ---- vayu_nbd_mq=N: several requests in flight, the replies matched by cookie ----------------------- */
+
+/*
+ * The reply's 16 bytes. 1: there; 0: nothing came in nbd_timeout (the socket's receive timeout) and nothing had
+ * started to; -1: the connection is no good.
+ */
+static int
+nbd_mq_receive_reply(struct nbd_unit *u, struct nbd_reply *reply)
+{
+	struct iovec iov = { .iov_base = reply, .iov_len = sizeof(*reply) };
+	struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
+	size_t got = 0;
+	errno_t error;
+
+	if (u->so == NULL) {
+		return -1;
+	}
+	error = sock_receive(u->so, &msg, MSG_WAITALL, &got);
+	if (got == 0) {
+		return error == EWOULDBLOCK ? 0 : -1;
+	}
+	return got == sizeof(*reply) || nbd_receive(u, (uint8_t *)reply + got, sizeof(*reply) - got) ? 1 : -1;
+}
+
+/* the connection GEN is no good: every request on it to be sent again, and another connection made (receiver only) */
+static void
+nbd_mq_reconnect(struct nbd_unit *u, uint32_t gen)
+{
+	unsigned tries = 0, lost = 0;
+
+	lck_mtx_lock(&u->lock);
+	if (u->gen == gen) {
+		lck_mtx_lock(&u->send_lock);
+		u->up = false;
+		u->gen++;
+		nbd_drop(u);
+		lck_mtx_unlock(&u->send_lock);
+		for (uint32_t i = 0; i < nbd_mq; i++) {
+			struct nbd_slot *s = &u->slots[i];
+
+			if (s->state == NBD_SLOT_SENT) {
+				s->result = NBD_BROKEN;
+				s->state = NBD_SLOT_DONE;
+				lost++;
+				wakeup(s);
+			}
+		}
+		u->count.resent += lost;
+		u->in_flight -= MIN(lost, u->in_flight);
+		printf("nbd: %s: the connection broke with %u request(s) on it: sent again once there is another\n", u->name,
+		    lost);
+	}
+	while (!u->up) {
+		bool ok;
+
+		lck_mtx_lock(&u->send_lock);
+		ok = nbd_connect(u, tries % 10 == 0);
+		lck_mtx_unlock(&u->send_lock);
+		if (ok) {
+			u->up = true;
+			wakeup(&u->up);
+			break;
+		}
+		tries++;
+		lck_mtx_unlock(&u->lock);
+		IOSleep(tries < 5 ? 200 : 1000);
+		lck_mtx_lock(&u->lock);
+	}
+	lck_mtx_unlock(&u->lock);
+}
+
+/* the disk's receiver: every reply to the request of its cookie, and the connection made again when it breaks */
+static void
+nbd_mq_receiver(void *arg, __unused wait_result_t wr)
+{
+	struct nbd_unit *u = arg;
+
+	for (;;) {
+		struct nbd_reply reply;
+		struct nbd_slot *s = NULL;
+		uint32_t gen;
+		int r;
+
+		lck_mtx_lock(&u->lock);
+		gen = u->gen;
+		lck_mtx_unlock(&u->lock);
+		r = nbd_mq_receive_reply(u, &reply);
+		if (r == 0) {
+			/* quiet: a connection with a request older than nbd_timeout on it is taken for broken */
+			uint64_t now = mach_absolute_time(), limit;
+			bool stale = false;
+
+			nanoseconds_to_absolutetime((uint64_t)nbd_timeout * NSEC_PER_SEC, &limit);
+			lck_mtx_lock(&u->lock);
+			for (uint32_t i = 0; i < nbd_mq; i++) {
+				stale |= u->slots[i].state == NBD_SLOT_SENT && now - u->slots[i].sent_at > limit;
+			}
+			lck_mtx_unlock(&u->lock);
+			if (!stale) {
+				continue;
+			}
+			printf("nbd: %s: no reply in %u s\n", u->name, nbd_timeout);
+		} else if (r > 0 && OSSwapBigToHostInt32(reply.magic) == NBD_REPLY_MAGIC) {
+			lck_mtx_lock(&u->lock);
+			for (uint32_t i = 0; i < nbd_mq && s == NULL; i++) {
+				if (u->slots[i].state == NBD_SLOT_SENT && u->slots[i].cookie == reply.cookie) {
+					s = &u->slots[i];
+				}
+			}
+			lck_mtx_unlock(&u->lock);
+			if (s != NULL && reply.error != 0) {
+				printf("nbd: %s: the server refused a %s of %u bytes: error %u\n", u->name,
+				    s->type == NBD_CMD_READ ? "read" : s->type == NBD_CMD_WRITE ? "write" : "flush", s->length,
+				    OSSwapBigToHostInt32(reply.error));
+			}
+			/* (a read's data straight into its caller's buffer: the request stays SENT, its caller waits) */
+			if (s != NULL && (reply.error != 0 || s->type != NBD_CMD_READ || nbd_receive(u, s->data, s->length))) {
+				lck_mtx_lock(&u->lock);
+				s->result = reply.error != 0 ? NBD_REFUSED : NBD_OK;
+				s->state = NBD_SLOT_DONE;
+				u->in_flight--;
+				wakeup(s);
+				lck_mtx_unlock(&u->lock);
+				continue;
+			}
+			if (s == NULL) {
+				printf("nbd: %s: a reply for no request of ours (cookie %llx): the connection is dropped\n", u->name,
+				    reply.cookie);
+			}
+		} else if (r > 0) {
+			printf("nbd: %s: a reply out of step (magic 0x%x): the connection is dropped\n", u->name,
+			    OSSwapBigToHostInt32(reply.magic));
+		}
+		nbd_mq_reconnect(u, gen);
+	}
+}
+
+static int
+nbd_do_mq(struct nbd_unit *u, uint16_t type, uint16_t flags, uint64_t offset, uint32_t length, void *data)
+{
+	struct nbd_slot *s = NULL;
+	uint64_t ticket, deadline = 0;
+	int result = NBD_BROKEN;
+
+	lck_mtx_lock(&u->lock);
+	/* first come, first served: the ticket's turn, and a free slot */
+	ticket = u->ticket_next++;
+	if (ticket != u->ticket_served || u->in_flight >= nbd_mq) {
+		u->count.queued++;
+	}
+	for (;;) {
+		if (ticket == u->ticket_served) {
+			for (uint32_t i = 0; i < nbd_mq && s == NULL; i++) {
+				if (u->slots[i].state == NBD_SLOT_FREE) {
+					s = &u->slots[i];
+				}
+			}
+			if (s != NULL) {
+				break;
+			}
+		}
+		(void)msleep(&u->ticket_served, &u->lock, PRIBIO, "nbd-queue", NULL);
+	}
+	s->state = NBD_SLOT_OWNED;
+	u->ticket_served++;
+	wakeup(&u->ticket_served);
+
+	for (;;) {
+		struct nbd_request request;
+		uint32_t gen;
+		bool sent = false;
+
+		while (!u->up) {
+			struct timespec ts = { .tv_sec = 1, .tv_nsec = 0 };
+
+			if (nbd_giveup != 0 && deadline == 0) {
+				clock_interval_to_deadline(nbd_giveup, NSEC_PER_SEC, &deadline);
+			}
+			if (deadline != 0 && mach_absolute_time() > deadline) {
+				printf("nbd: %s: no connection for %u s: a %s at %llu fails\n", u->name, nbd_giveup,
+				    type == NBD_CMD_READ ? "read" : "write", offset);
+				result = NBD_REFUSED;
+				break;
+			}
+			(void)msleep(&u->up, &u->lock, PRIBIO, "nbd-connect", &ts);
+		}
+		if (!u->up) {
+			break;
+		}
+		s->cookie = ++u->cookie;
+		s->gen = gen = u->gen;
+		s->type = type;
+		s->length = length;
+		s->data = data;
+		s->sent_at = mach_absolute_time();
+		s->state = NBD_SLOT_SENT;
+		if (++u->in_flight > u->count.most_in_flight) {
+			u->count.most_in_flight = u->in_flight;
+		}
+		request = (struct nbd_request){
+			.magic = OSSwapHostToBigInt32(NBD_REQUEST_MAGIC),
+			.flags = OSSwapHostToBigInt16(flags),
+			.type = OSSwapHostToBigInt16(type),
+			.cookie = s->cookie,
+			.offset = OSSwapHostToBigInt64(offset),
+			.length = OSSwapHostToBigInt32(length),
+		};
+		lck_mtx_unlock(&u->lock);
+
+		lck_mtx_lock(&u->send_lock);
+		if (u->gen == gen && u->so != NULL) {
+			sent = nbd_send(u, &request, sizeof(request)) && (type != NBD_CMD_WRITE || nbd_send(u, data, length));
+			if (!sent) {
+				(void)sock_shutdown(u->so, SHUT_RDWR);       /* (the receiver finds it so, and makes another) */
+			}
+		}
+		lck_mtx_unlock(&u->send_lock);
+
+		lck_mtx_lock(&u->lock);
+		while (s->state != NBD_SLOT_DONE) {
+			(void)msleep(s, &u->lock, PRIBIO, "nbd-reply", NULL);
+		}
+		if (s->result != NBD_BROKEN) {
+			result = s->result;
+			break;
+		}
+		s->state = NBD_SLOT_OWNED;              /* (lost with its connection: again, on the next one) */
+	}
+	if (result == NBD_OK && type == NBD_CMD_WRITE && offset < u->ident_len && u->ident != NULL) {
+		memcpy(u->ident + offset, data, (size_t)MIN((uint64_t)length, u->ident_len - offset));
+	}
+	if (result == NBD_OK) {
+		u->count.requests++;
+		if (type == NBD_CMD_READ) {
+			nbd_report(u, length);
+		} else if (type == NBD_CMD_WRITE) {
+			u->count.written_bytes += length;
+		}
+	}
+	s->state = NBD_SLOT_FREE;
+	wakeup(&u->ticket_served);
 	lck_mtx_unlock(&u->lock);
 	return result == NBD_OK ? 0 : EIO;
 }
@@ -1004,6 +1283,85 @@ nbd_parse_ip(const char *text)
 	return *text == 0 ? ip : 0;
 }
 
+/*
+ * vayu_nbd_mq=N: the selftest's reads from N threads at once, into one buffer at their places (then one CRC-32 of it):
+ * N requests in flight, their replies in whatever order the server sends them.
+ */
+struct nbd_par {
+	struct nbd_unit *u;
+	uint8_t *buffer;
+	uint64_t total, next;                           /* (next: the next chunk's offset, taken under lock) */
+	uint32_t running;
+	int error;
+	lck_mtx_t lock;
+};
+
+static void
+nbd_par_thread(void *arg, __unused wait_result_t wr)
+{
+	struct nbd_par *par = arg;
+
+	for (;;) {
+		uint64_t at;
+		uint32_t chunk;
+		int error;
+
+		lck_mtx_lock(&par->lock);
+		at = par->next;
+		chunk = (uint32_t)MIN(par->total - MIN(at, par->total), (uint64_t)NBD_MAX_XFER);
+		par->next += chunk;
+		lck_mtx_unlock(&par->lock);
+		if (chunk == 0 || par->error != 0) {
+			break;
+		}
+		error = nbd_do(par->u, NBD_CMD_READ, 0, at, chunk, par->buffer + at);
+		if (error != 0) {
+			par->error = error;
+		}
+	}
+	lck_mtx_lock(&par->lock);
+	par->running--;
+	wakeup(&par->running);
+	lck_mtx_unlock(&par->lock);
+}
+
+static bool
+nbd_self_test_par(struct nbd_unit *u, uint64_t total)
+{
+	struct nbd_par par = { .u = u, .total = total };
+	uint64_t started, ns;
+	uint32_t crc;
+
+	par.buffer = kalloc_data((vm_size_t)total, Z_WAITOK);
+	if (par.buffer == NULL) {
+		return false;
+	}
+	lck_mtx_init(&par.lock, &nbd_lck_grp, LCK_ATTR_NULL);
+	started = mach_absolute_time();
+	lck_mtx_lock(&par.lock);
+	for (uint32_t i = 0; i < nbd_mq; i++) {
+		thread_t thread;
+
+		if (kernel_thread_start(nbd_par_thread, &par, &thread) == KERN_SUCCESS) {
+			par.running++;
+			thread_deallocate(thread);
+		}
+	}
+	while (par.running > 0) {
+		(void)msleep(&par.running, &par.lock, PRIBIO, "nbd-selftest", NULL);
+	}
+	lck_mtx_unlock(&par.lock);
+	absolutetime_to_nanoseconds(mach_absolute_time() - started, &ns);
+	crc = par.error == 0 ? crc32(0, par.buffer, (size_t)total) : 0;
+	printf("nbd: %s: selftest: %llu of %llu bytes read in %llu ms (%llu KB/s) by %u threads at once, crc32 %08x%s; "
+	    "at most %llu in flight\n", u->name, par.error == 0 ? total : 0ULL, total, ns / NSEC_PER_MSEC,
+	    ns ? total * (NSEC_PER_SEC / 1024) / ns : 0, nbd_mq, crc, par.error ? ", then an error" : "",
+	    u->count.most_in_flight);
+	lck_mtx_destroy(&par.lock, &nbd_lck_grp);
+	kfree_data(par.buffer, (vm_size_t)total);
+	return true;
+}
+
 /* nbd_selftest=MB: the first MB MiB through nbd_do(), as a file system's reads would go, with their CRC-32 */
 static void
 nbd_self_test(struct nbd_unit *u)
@@ -1014,6 +1372,10 @@ nbd_self_test(struct nbd_unit *u)
 	int error = 0;
 
 	if (buffer == NULL) {
+		return;
+	}
+	if (nbd_mq > 1 && total <= (64ULL << 20) && nbd_self_test_par(u, total)) {
+		kfree_data(buffer, NBD_MAX_XFER);
 		return;
 	}
 	started = mach_absolute_time();
@@ -1045,6 +1407,20 @@ nbd_boot_thread(void *arg, __unused wait_result_t wr)
 		lck_mtx_unlock(&u->lock);
 		IOSleep(tries < 10 ? 200 : 1000);
 		lck_mtx_lock(&u->lock);
+	}
+	if (nbd_mq != 0) {
+		thread_t receiver;
+
+		u->gen = 1;
+		u->up = true;
+		if (kernel_thread_start(nbd_mq_receiver, u, &receiver) != KERN_SUCCESS) {
+			printf("nbd: %s: no receiver thread: one request at a time\n", u->name);
+			nbd_mq = 0;             /* (before any request: the first is after ready) */
+		} else {
+			thread_deallocate(receiver);
+			printf("nbd: %s: vayu_nbd_mq=%u: up to %u requests in flight, replies matched by cookie, callers first "
+			    "come first served\n", u->name, nbd_mq, nbd_mq);
+		}
 	}
 	u->ready = true;
 	wakeup(&u->ready);
@@ -1134,6 +1510,7 @@ vayu_nbd_init(void)
 	}
 	for (uint32_t i = 0; i < NBD_UNITS; i++) {
 		lck_mtx_init(&nbd_units[i].lock, &nbd_lck_grp, LCK_ATTR_NULL);
+		lck_mtx_init(&nbd_units[i].send_lock, &nbd_lck_grp, LCK_ATTR_NULL);
 		nbd_units[i].unit = i;
 		snprintf(nbd_units[i].name, sizeof(nbd_units[i].name), "nbd%u", i);
 	}
@@ -1147,6 +1524,10 @@ vayu_nbd_init(void)
 	(void)PE_parse_boot_argn("nbd_wait", &nbd_wait, sizeof(nbd_wait));
 	(void)PE_parse_boot_argn("nbd_giveup", &nbd_giveup, sizeof(nbd_giveup));
 	(void)PE_parse_boot_argn("nbd_selftest", &nbd_selftest, sizeof(nbd_selftest));
+	(void)PE_parse_boot_argn("vayu_nbd_mq", &nbd_mq, sizeof(nbd_mq));
+	if (nbd_mq > NBD_MQ_MAX) {
+		nbd_mq = NBD_MQ_MAX;
+	}
 	(void)PE_parse_boot_arg_str("nbd_if", nbd_ifname, sizeof(nbd_ifname));
 	if (PE_parse_boot_arg_str("nbd_ip", text, sizeof(text)) && text[0] != 0) {
 		nbd_ip = nbd_parse_ip(text);

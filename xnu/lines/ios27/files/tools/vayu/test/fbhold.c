@@ -1,7 +1,7 @@
 /*
  * Copyright (c) 2026 HakiOS (vayu port). APSL-2.0, as the rest of this tree.
  *
- * fbhold (K5): a pid 1 that keeps the system up, for the display probes. legacy's hello exits at once and the
+ * fbhold : a pid 1 that keeps the system up, for the display probes. legacy's hello exits at once and the
  * initproc panic that follows ends the run (and the picture) seconds after the root; the kernel's display tests
  * (vayu_fbtest, vayu_fbstat, vayu_mdp, vayu_vsync) and whoever looks at the panel need the minutes until the
  * loader's loader_return_after. A static arm64 Mach-O without libc or dyld, as a64e_mini: it opens /dev/console,
@@ -64,7 +64,7 @@ start(void)
 	}
 	put("FBHOLD: pid 1 keeps the system up for ");
 	putdec(FBHOLD_SECONDS);
-	put(" s (the display probes of K5)\n");
+	put(" s (the display probes of A-K5)\n");
 	for (u64 t = 10; t <= FBHOLD_SECONDS; t += 10) {
 		tv.tv_sec = 10;
 		tv.tv_usec = 0;

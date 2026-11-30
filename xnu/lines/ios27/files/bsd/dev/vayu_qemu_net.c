@@ -8,7 +8,7 @@
  */
 /*
  * A TEST DEVICE, NOT A DRIVER OF THE PHONE: QEMU's virtio network device as en0, so that the NBD disk
- * (bsd/dev/vayu_nbd.c) and the rest of the kernel's network path can be tried in QEMU (tools/vayu/tests/k6)
+ * (bsd/dev/vayu_nbd.c) and the rest of the kernel's network path can be tried in QEMU (tools/vayu/tests/a-k6)
  * the way the phone takes its root over en2 (bsd/dev/vayu_usbnet_ecm.c). What it shows is the socket, TCP, the
  * NBD client and the block device; nothing of DWC3, the USB handover or the phone's cache maintenance.
  *
@@ -17,7 +17,6 @@
  * virtio transports, is the phone's USB subsystem's neighbourhood. "-device virtio-net-device" on the
  * virtio-mmio bus, the current transport (-global virtio-mmio.force-legacy=false), any -netdev behind it.
  *
- * Origin: the iOS 16.5 line (tree 6a36d992) bsd/dev/hakios.virtio_net.c (the 8796 line's QEMU link of hakios.net.c, which
  * this tree does not have): the same queues and feature choice -- nothing of what the device offers but its
  * address, a 12-byte header nobody reads, one buffer per frame, no interrupt (a thread polls) -- with an ifnet of
  * its own as vayu_usbnet_ecm.c makes en2.

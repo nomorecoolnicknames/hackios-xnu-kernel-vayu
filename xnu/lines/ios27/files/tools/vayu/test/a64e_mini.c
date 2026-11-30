@@ -3,7 +3,6 @@
  *
  * a64e_mini: the kernel's arm64e trap path under XNU 12377 VAYU (osfmk/arm64/sweet_a64e.c + a64e_isa_emu.c, behind
  * vayu27=1 vayu_pacemu=1), as pid 1 of a RAM disk on its own: a static arm64 Mach-O without libc or dyld (as legacy's
- * hello), so it runs before any iOS userland exists. The full test is the a64e-tests branch's vayu_a64e_suite (arm64e,
  * dyld, ObjC, Swift), which needs iOS 27's root; this one checks the values of one instruction of each class the
  * kernel emulates, on a CPU without them (QEMU's cortex-a76, the phone's Kryo 485). The instructions are .inst words,
  * so no assembler option for ARMv8.3+ is needed and nothing rewrites them.

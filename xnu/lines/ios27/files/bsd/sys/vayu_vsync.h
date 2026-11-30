@@ -6,7 +6,6 @@
  * this tree; see APPLE_LICENSE at the top of the tree.
  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
  *
- * Origin: the iOS 16.5 line (tree 6a36d992) bsd/sys/vayu_vsync.h; K5 (xnu-12377): started by its VAYU_HOOK.
  */
 /*
  * The display controller's timing engine, bsd/dev/vayu_vsync.c: where the panel's refresh is

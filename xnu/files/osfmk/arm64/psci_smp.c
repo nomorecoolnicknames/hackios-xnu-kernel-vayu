@@ -467,8 +467,8 @@ psci_system_reset(void)
  *
  * The power state is the SM8150's per-core "rail power collapse": arm,psci-suspend-param
  * 0x40000004 of the cpu idle states in the mainline sm8150 device tree (bit 30 power down, state
- * 4; entry/exit 355/909 us for the little cores, 241/1461 us for the big ones; read from
- * sm8150-hdk.dtb). Only the core, never its cluster:
+ * 4; entry/exit 355/909 us for the little cores, 241/1461 us for the big ones; the read of
+ * sm8150-hdk.dtb is in SM8150 power domain topology notes). Only the core, never its cluster:
  * the cluster state (0x4100c244) is for OS-initiated mode, which the firmware has not been put in.
  *
  * Those states are "local-timer-stop": a core that is off does not see its own timer. So:

@@ -9,7 +9,7 @@
 /*
  * VAYU diagnostics: what the threads of a few named processes are waiting for, every N seconds, in the log (the
  * console, so the loader's log and the live log on 5140 too). For a user space that stops making system calls while
- * alive (backboardd in QEMU, U3G1): which Mach port each thread waits on, whose it is, and both stacks.
+ * alive (backboardd in QEMU, A-U3G1): which Mach port each thread waits on, whose it is, and both stacks.
  *
  * The kernel's own stackshot does the collecting (stack_snapshot_from_kernel, kern/kern_stackshot.c: the same
  * records spindump and tailspin read), one per process: KCDATA, thread wait info, the turnstile chains, the port
@@ -27,6 +27,13 @@
  *   stackshot_every=S               every S seconds (default 30, at least 5)
  *   stackshot_count=N               N rounds, then the thread ends (default 40)
  *   stackshot_delay=S               the first round S seconds after the hook (default 30)
+ *   vayu_edr_trace=1                (B-EDR, default 0) a send wait on a full queue also gets its port's state, filled in
+ *                                   by osfmk/ipc/ipc_port.c in the stackshot itself: who holds the receive right (by
+ *                                   pid and name: for a port launchd holds for an on-demand job, launchd -- without it
+ *                                   such a port reads "in transit"), messages queued of the limit, whether the queue
+ *                                   is in fact empty, tempowner / exec watchport / bootstrap check-in link:
+ *     ... waits: mach_msg send (queue full) (4), ...; vayu_edr_trace: receive right: pid P NAME (read from its
+ *     space: held for a later receiver), N of M queued, tempowner, exec watchport
  * Nothing is written anywhere but the log; the stackshot itself stops the system for the time it takes (milliseconds
  * for one process).
  */
@@ -150,6 +157,27 @@ ss_owner(char *out, size_t size, uint8_t type, uint64_t owner)
 		snprintf(out, size, "owner thread %llu", owner);
 		break;
 	}
+}
+
+/* vayu_edr_trace=1 (osfmk/ipc/ipc_port.c kdp_mqueue_send_vayu_trace): the port of a send wait on a full queue */
+static void
+ss_port_state(char *out, size_t size, uint32_t f, uint64_t owner)
+{
+	char rname[MAXCOMLEN + 1] = "", rx[64];
+
+	if (owner == STACKSHOT_WAITOWNER_KERNEL) {
+		snprintf(rx, sizeof(rx), "the kernel");
+	} else if (owner != 0 && owner < INT32_MAX) {
+		proc_name((int)owner, rname, sizeof(rname));
+		snprintf(rx, sizeof(rx), "pid %llu %s", owner, rname[0] != '\0' ? rname : "(no such process now)");
+	} else {
+		snprintf(rx, sizeof(rx), "not in a space");
+	}
+	snprintf(out, size, "; vayu_edr_trace: receive right: %s%s, %u of %u queued%s%s%s%s", rx,
+	    (f & VAYU_WAITINFO_RECEIVER) ? " (read from its space: held for a later receiver)" : "",
+	    VAYU_WAITINFO_COUNT(f), VAYU_WAITINFO_LIMIT(f), (f & VAYU_WAITINFO_EMPTY) ? " (no message: places reserved)" : "",
+	    (f & VAYU_WAITINFO_TEMPOWNER) ? ", tempowner" : "", (f & VAYU_WAITINFO_WATCHPORT) ? ", exec watchport" : "",
+	    (f & VAYU_WAITINFO_CHECKIN) ? ", bootstrap check-in link" : "");
 }
 
 static struct {
@@ -400,13 +428,17 @@ ss_one(int pid, uint32_t round, uint8_t *buf)
 		int16_t id = wait_size[i] >= sizeof(thread_waitinfo_v2_t) ? w->portlabel_id : 0;
 		uint32_t flags = wait_size[i] >= sizeof(thread_waitinfo_v2_t) ? w->wait_flags : 0;
 		const char *name = ss_label(id);
-		char owner[80];
+		char owner[80], port[160] = "";
 
 		ss_owner(owner, sizeof(owner), w->wait_type, w->owner);
-		printf("VAYU STACKSHOT: %s[%d] tid %llu waits: %s (%u), %s, object %#llx%s%s%s%s%s\n", who, pid,
+		if ((flags & VAYU_WAITINFO_TRACED) != 0 &&
+		    (w->wait_type == kThreadWaitPortSend || w->wait_type == kThreadWaitPortSendInTransit)) {
+			ss_port_state(port, sizeof(port), flags, w->owner);
+		}
+		printf("VAYU STACKSHOT: %s[%d] tid %llu waits: %s (%u), %s, object %#llx%s%s%s%s%s%s\n", who, pid,
 		    w->waiter, ss_wait_type(w->wait_type), w->wait_type, owner, w->context, name ? ", port label \"" : "",
 		    name ? name : "", name ? "\"" : "", (flags & STACKSHOT_WAITINFO_FLAGS_SPECIALREPLY) ? ", a special reply port" : "",
-		    (flags & STACKSHOT_WAITINFO_FLAGS_BOOTSTRAP) ? ", the bootstrap port" : "");
+		    (flags & STACKSHOT_WAITINFO_FLAGS_BOOTSTRAP) ? ", the bootstrap port" : "", port);
 	}
 	for (unsigned i = 0; i < tn; i++) {
 		const thread_turnstileinfo_v2_t *t = tss[i];

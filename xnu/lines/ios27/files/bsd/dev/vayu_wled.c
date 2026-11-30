@@ -6,11 +6,10 @@
  * this tree; see APPLE_LICENSE at the top of the tree.
  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
  *
- * Origin: the iOS 16.5 line (tree 6a36d992) bsd/dev/vayu_wled.c (the 8796 line, same authors): the arbiter's read path and the
- * look (step 1), unchanged in what they read. Ported to xnu-12377 by K5: started by a VAYU_HOOK (vayu27=1 and
- * vayu_wled=1), only on the phone (/arm-io "vayu"); the SPMI arbiter is taken through K3's one hakios_spmi_lock
+ * look (step 1), unchanged in what they read. Ported to xnu-12377 by A-K5: started by a VAYU_HOOK (vayu27=1 and
+ * vayu_wled=1), only on the phone (/arm-io "vayu"); the SPMI arbiter is taken through A-K3's one hakios_spmi_lock
  * (bsd/sys/vayu_locks.h), not a copy; lines through the console (the loader's log); the summary line "VAYU WLED: the
- * backlight is LIT|NOT LIT" for the display probes. K5 2nd step: B's write path (vayu_wled=2: module on/off,
+ * backlight is LIT|NOT LIT" for the display probes. A-K5 2nd step: B's write path (vayu_wled=2: module on/off,
  * brightness, each register read back, fail-closed), published to SweetFramebuffer as hakios_display_power and
  * hakios_display_brightness (defined there, once); vayu_wled_test=1 steps the brightness and the module once so the
  * log and the eye can see the writes work; the backlight as found goes back on the way to the loader.
@@ -46,7 +45,13 @@
  *                      calls when iOS turns the display off and on) and vayu_wled_brightness()
  *   vayu_wled_level=N  with vayu_wled=2: the brightness set once at the start, N permille (1..1000)
  *   vayu_wled_test=1   with vayu_wled=2: once, 5 s after the look: 25 %, 6 %, 15 %, the module off for 2 s and on,
- *                      then the brightness as found (K5: the writes seen working; one line each)
+ *                      then the brightness as found (A-K5: the writes seen working; one line each)
+ *   vayu_spmi_fast=1   (sys/vayu_locks.h, shared with vayu_spmi.c; 0 by default, then this file is as A-K5 had it)
+ *                      the way to the brightness no longer costs the log: a crumb writes the loader's log back at
+ *                      most every CRUMB_SYNC_MS instead of after every one of the ~12 lines a brightness step says,
+ *                      and each transfer waits for the arbiter in FAST_SLICES polls of VAYU_SPMI_FAST_POLL_US, the
+ *                      SPMI lock given back between them, so a stalled arbiter holds preemption off for 200 us at a
+ *                      time instead of TRANSFER_TIMEOUT_US on end (s08: the watchdog panics at a few ms)
  *
  * Only control 0x46 and sink 0x53, 0x54, 0x63, 0x64, 0x65 are ever written, each read back; one
  * failure and nothing more is written for the rest of the run. Nothing is written through a channel
@@ -89,13 +94,40 @@ wr(vm_offset_t address, uint32_t value)
 }
 
 /*
- * K5 (after ak5-p9, 21.11: vayu_wled=2 vayu_wled_test=1 hung the whole phone, no log): every step of the write path
- * is said to the loader's log first and the log written back to RAM (loader_log_sync, K2b), so that the recovery
+ * A-K5 (after ak5-p9, 21.11: vayu_wled=2 vayu_wled_test=1 hung the whole phone, no log): every step of the write path
+ * is said to the loader's log first and the log written back to RAM (loader_log_sync, A-K2b), so that the recovery
  * that reads the RAM after a hang (loader_live "XNULIVE!") shows the last step begun. Straight into the loader's log,
  * not through the console: nothing on the way can block.
  */
 extern void loader_log_sync(void);              /* osfmk/arm64/loader_return.c */
+#define CRUMB_SYNC_MS   100     /* vayu_spmi_fast=1: at most one write-back of the log in this long */
 static void crumb(const char *format, ...) __printflike(1, 2);
+
+/*
+ * Whether the log is to be written back to RAM now. loader_log_sync() cleans the loader's whole 8 MB log, and one
+ * brightness step says about twelve lines (s08), so with vayu_spmi_fast=1 the lines go into the log as before but the
+ * 8 MB is cleaned at most every CRUMB_SYNC_MS: a hang still leaves the lines of the step it began, 100 ms old at worst,
+ * and the swap path stops spending tens of milliseconds on the cache. The default is after every line, as A-K5 had it.
+ * (`last' is a plain word: two callers at once can only cost one extra write-back.)
+ */
+static bool
+crumb_sync_due(void)
+{
+	static uint64_t last;
+	uint64_t now, interval;
+
+	if (!vayu_spmi_fast()) {
+		return true;
+	}
+	nanoseconds_to_absolutetime((uint64_t)CRUMB_SYNC_MS * NSEC_PER_MSEC, &interval);
+	now = mach_absolute_time();
+	if (last != 0 && now - last < interval) {
+		return false;
+	}
+	last = now;
+	return true;
+}
+
 static void
 crumb(const char *format, ...)
 {
@@ -106,7 +138,9 @@ crumb(const char *format, ...)
 	vsnprintf(line, sizeof(line), format, list);
 	va_end(list);
 	loader_log_line(line);
-	loader_log_sync();
+	if (crumb_sync_due()) {
+		loader_log_sync();
+	}
 }
 
 /* ---- the PMIC arbiter (version 5), from bsd/dev/hakios.torch.c ------------------------------------ */
@@ -139,8 +173,10 @@ crumb(const char *format, ...)
 #define STATUS_DROPPED          0x8
 #define COMMAND_WRITE           (0u << 27)      /* "extended register write long"; [11:4] register, [2:0] bytes - 1 */
 #define COMMAND_READ            (1u << 27)      /* "extended register read long" */
-#define TRANSFER_TIMEOUT_US     2000
+#define TRANSFER_TIMEOUT_US     VAYU_SPMI_WAIT_US       /* the whole wait of one transfer */
+#define FAST_SLICES             (TRANSFER_TIMEOUT_US / (2 * VAYU_SPMI_FAST_POLL_US))    /* 5: one polls, the next waits outside the lock */
 #define DROPPED                 "the transfer was dropped"
+#define NO_ANSWER               "no answer from the arbiter"
 
 struct peripheral {
 	const char *    name;
@@ -173,36 +209,70 @@ unlock(void)
 	hakios_spmi_unlock();
 }
 
+/* One poll of a channel's status word, the lock taken by the caller for this and nothing else. */
 static const char *
-wait_done(vm_offset_t channel)
+wait_done(vm_offset_t channel, uint32_t timeout_us)
 {
 	uint64_t start = mach_absolute_time(), interval;
 	uint32_t status;
 
-	nanoseconds_to_absolutetime(TRANSFER_TIMEOUT_US * (uint64_t)NSEC_PER_USEC, &interval);
+	nanoseconds_to_absolutetime(timeout_us * (uint64_t)NSEC_PER_USEC, &interval);
 	do {
 		status = rd(channel + CHANNEL_STATUS);
 	} while (!(status & STATUS_DONE) && mach_absolute_time() - start < interval);
-	return !(status & STATUS_DONE) ? "no answer from the arbiter" : (status & STATUS_DENIED) ? "the arbiter refuses" :
+	return !(status & STATUS_DONE) ? NO_ANSWER : (status & STATUS_DENIED) ? "the arbiter refuses" :
 	       (status & STATUS_FAILURE) ? "the transfer failed" : (status & STATUS_DROPPED) ? DROPPED : NULL;
+}
+
+/*
+ * A write (`value' goes to WDATA0) or a read command through one channel, its status waited for, the four bytes of a
+ * read left in `data' (NULL: not looked for). vayu_spmi_fast=1: the wait in FAST_SLICES polls of VAYU_SPMI_FAST_POLL_US,
+ * the lock given back between them and the pause spent outside it, so a stalled arbiter cannot hold preemption off for
+ * the whole TRANSFER_TIMEOUT_US; a slice re-issues the same command -- a read, or a write of the same value, both of
+ * which the WLED takes as often as they come. The default is one poll of TRANSFER_TIMEOUT_US under the lock, as A-K5.
+ */
+static const char *
+transfer(vm_offset_t channel, uint32_t command, uint32_t value, bool write, uint32_t data[2])
+{
+	const char *problem = NULL;
+	int fast = vayu_spmi_fast();
+	int slices = fast ? FAST_SLICES : 1;
+
+	for (int i = 0; i < slices; i++) {
+		lock();
+		if (write) {
+			wr(channel + CHANNEL_WDATA0, value);
+		}
+		wr(channel + CHANNEL_COMMAND, command);
+		problem = wait_done(channel, fast ? VAYU_SPMI_FAST_POLL_US : TRANSFER_TIMEOUT_US);
+		if (data != NULL) {
+			data[0] = rd(channel + OBSERVER_DATA0);
+			if ((command & 7) > 3) {        /* (a read of 5 bytes or more: the second word) */
+				data[1] = rd(channel + OBSERVER_DATA1);
+			}
+		}
+		unlock();
+		if (problem == NULL || strcmp(problem, NO_ANSWER) != 0) {
+			break;
+		}
+		if (i + 1 < slices) {
+			delay_for_interval(VAYU_SPMI_FAST_POLL_US, NSEC_PER_USEC);      /* (the lock is free: the others run) */
+		}
+	}
+	return problem;
 }
 
 static const char *
 spmi_read_once(const struct peripheral *p, uint8_t reg, uint8_t *bytes, uint32_t count)
 {
 	vm_offset_t channel = arb_observer + 0x10000UL * ARB_SYSTEM + 0x80UL * p->channel;
-	const char *problem;
 	uint32_t data[2];
+	const char *problem;
 
 	if (!p->found) {
 		return "no channel";
 	}
-	lock();
-	wr(channel + CHANNEL_COMMAND, COMMAND_READ | (uint32_t)reg << 4 | (count - 1));
-	problem = wait_done(channel);
-	data[0] = rd(channel + OBSERVER_DATA0);
-	data[1] = count > 4 ? rd(channel + OBSERVER_DATA1) : 0;
-	unlock();
+	problem = transfer(channel, COMMAND_READ | (uint32_t)reg << 4 | (count - 1), 0, false, data);
 	if (problem != NULL) {
 		return problem;
 	}
@@ -297,11 +367,7 @@ put_any(struct peripheral *p, uint8_t reg, uint8_t value, bool restore)
 	}
 	for (int tries = 0; tries < 3; tries++) {
 		crumb("VAYU WLED crumb: write %s (ch %u) reg %#04x <- %#04x, try %d: begins\n", p->name, p->channel, reg, value, tries);
-		lock();
-		wr(p->write + CHANNEL_WDATA0, value);
-		wr(p->write + CHANNEL_COMMAND, COMMAND_WRITE | (uint32_t)reg << 4);
-		problem = wait_done(p->write);
-		unlock();
+		problem = transfer(p->write, COMMAND_WRITE | (uint32_t)reg << 4, value, true, NULL);
 		crumb("VAYU WLED crumb: write %#04x: %s\n", reg, problem != NULL ? problem : "done");
 		if (problem == NULL || strcmp(problem, DROPPED) != 0) {
 			break;
@@ -432,6 +498,10 @@ vayu_wled_thread(void *parameter, __unused wait_result_t result)
 	uint8_t c[0x80], s[0x80];
 
 	printf("vayu-wled: step 1: a look at the PM8150L's WLED (the panel's backlight)\n");
+	if (vayu_spmi_fast()) {
+		printf("vayu-wled: vayu_spmi_fast=1: a crumb writes the log back at most every %d ms, a transfer waits in %d slices of %u us\n",
+		    CRUMB_SYNC_MS, FAST_SLICES, VAYU_SPMI_FAST_POLL_US);
+	}
 	arb_core = ml_io_map(ARB_CORE_PHYS, ARB_CORE_SIZE);
 	arb_cnfg = ml_io_map(ARB_CNFG_PHYS, ARB_CNFG_SIZE);
 	arb_observer = ml_io_map(ARB_OBSERVER_PHYS, ARB_OBSERVER_SIZE);
@@ -584,7 +654,7 @@ vayu_wled_quiesce(void)
 	}
 	*(volatile uint32_t *)(ctrl.write + CHANNEL_WDATA0) = (uint32_t)(saved_mod_en | 0x80);
 	*(volatile uint32_t *)(ctrl.write + CHANNEL_COMMAND) = COMMAND_WRITE | (uint32_t)0x46 << 4;
-	(void)wait_done(ctrl.write);
+	(void)wait_done(ctrl.write, TRANSFER_TIMEOUT_US);
 }
 
 static void

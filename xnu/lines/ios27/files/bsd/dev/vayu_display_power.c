@@ -6,8 +6,7 @@
  * this tree; see APPLE_LICENSE at the top of the tree.
  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
  *
- * Origin: the iOS 16.5 line (tree 6a36d992) bsd/dev/vayu_display_power.c (the 8796 line, same authors). Ported to xnu-12377 by
- * K5: called by SweetFramebuffer (RequestPowerChange, iokit/Kernel/arm/SweetFramebuffer.cpp) instead of
+ * A-K5: called by SweetFramebuffer (RequestPowerChange, iokit/Kernel/arm/SweetFramebuffer.cpp) instead of
  * MiniIOMobileFramebuffer; nothing is mapped or written without vayu27=1 and display_off_intf=1, and only on the phone
  * (/arm-io "vayu"); B's tee_printf gone (printf reaches the loader's log through the console); a timing engine stopped
  * by us is started again on the way to the loader (loader_quiesce_register).

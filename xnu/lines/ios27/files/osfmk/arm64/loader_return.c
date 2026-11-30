@@ -9,8 +9,7 @@
 /*
  * VAYU (POCO X3 Pro): the way back to the loader, and the loader's log.
  *
- * Origin: the iOS 16.5 line (tree 6a36d992) osfmk/arm64/loader_return.c (the 8796 line of this port; its loader_log_copy after
- * telegdyd/ios-vayu, branch vayu-dev, commit 66d2e6bcb3c0, MIT). Ported to xnu-12377 by K1 (plans/ios27-macos):
+ * telegdyd/ios-vayu, branch vayu-dev, commit 66d2e6bcb3c0, MIT). Ported to xnu-12377 by A-K1 (plans/ios27-macos):
  *  - the 8796 drivers' quiesce/stop calls are a registry now (loader_quiesce_register, loader_stop_register in
  *    sys/vayu_loader.h): each port registers its own, so this file names no driver;
  *  - the console reaches the log through sweet_log_append() (osfmk/console/serial_console.c _cnputs calls it on
@@ -432,7 +431,7 @@ loader_before_end_register(void (*fn)(const char *why))
 }
 
 /*
- * The processors other than the one going back: whoever starts them (osfmk/arm64/psci_smp.c, K24) says how they are
+ * The processors other than the one going back: whoever starts them (osfmk/arm64/psci_smp.c, A-K24) says how they are
  * stopped, and whether every one of them is confirmed off. It runs on every way back, a panic's too (the debugger's
  * cross call only parks the others where they are: they still own kernel memory and the GIC). false: the loader does
  * not get the machine back (loader_fail_closed).
@@ -459,7 +458,7 @@ loader_clean_range(uintptr_t start, uintptr_t len)
 }
 
 /*
- * K2b: the log written back to RAM as it is now. A phone that hangs is reset by the hypervisor's watchdog; DRAM keeps
+ * A-K2b: the log written back to RAM as it is now. A phone that hangs is reset by the hypervisor's watchdog; DRAM keeps
  * what it holds over that reset, the caches do not. A recovery started after it (misc's boot control block set to
  * "boot-recovery" before the run) can then read the log out of RAM by its loader_live ("XNULIVE!"): with this done
  * every heartbeat (10 s) and after each line of the SMP way back, what was said before a hang is there. Any context,
@@ -846,6 +845,35 @@ loader_return_timer_init(void)
 }
 STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, loader_return_timer_init);
 
+/* vayu_pram_cal=1 (default off): D1a only; an NC RAM marker, then the native cold return path. */
+extern bool PE_vayu_pram_calibrate(void);
+
+static void
+vayu_pram_cal_timer(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	if (loader_present() && PE_vayu_pram_calibrate()) {
+		loader_stops(false);
+		loader_return();
+	}
+}
+
+__startup_func
+static void
+vayu_pram_cal_init(void)
+{
+	uint32_t on = 0;
+	uint64_t deadline;
+	if (!PE_parse_boot_argn("vayu_pram_cal", &on, sizeof(on)) || !on || !loader_present()) {
+		return;
+	}
+	thread_call_t call = thread_call_allocate(vayu_pram_cal_timer, NULL);
+	if (call) {
+		clock_interval_to_deadline(60, NSEC_PER_SEC, &deadline);
+		thread_call_enter_delayed(call, deadline);
+	}
+}
+STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, vayu_pram_cal_init);
+
 /*
  * A loader that watches from another core also listens to the host, and passes on a request to end the run ("xl
  * stop") by setting loader_live.stop. Look once a second.
@@ -929,7 +957,7 @@ hv_wdt_pet(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 		printf("%s", line);
 	}
 	{
-		/* K2b: the arm64e traps per CPU (sleh.c), when they moved; then the log back to RAM */
+		/* A-K2b: the arm64e traps per CPU (sleh.c), when they moved; then the log back to RAM */
 		extern void vayu_pacemu_beat(uint64_t beat);
 		vayu_pacemu_beat(loader_live.heartbeat);
 		loader_log_sync();

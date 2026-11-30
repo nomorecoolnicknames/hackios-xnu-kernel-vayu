@@ -12,10 +12,10 @@ index 79efb7413529..170cf60956b0 100644
  SWEET_PTHREAD_INC = -I$(SWEET_PTHREAD_ROOT) -I$(SWEET_PTHREAD_ROOT)/private -I$(SWEET_PTHREAD_ROOT)/include
  sweet_pthread_init.o_INCFLAGS = $(SWEET_PTHREAD_INC)
 diff --git a/bsd/conf/files b/bsd/conf/files
-index f966983e8026..0d0c43dadd9d 100644
+index f966983e8026..26fef9654382 100644
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -103,59 +103,116 @@ bsd/dev/dtrace/fasttrap.c		optional config_dtrace
+@@ -103,59 +103,193 @@ bsd/dev/dtrace/fasttrap.c		optional config_dtrace
  bsd/dev/random/randomdev.c		standard
  
  bsd/dev/memdev.c			standard
@@ -126,29 +126,94 @@ index f966983e8026..0d0c43dadd9d 100644
 +bsd/dev/vayu_stubs.c	optional scion_vayu
 +# --- VAYU driver ports: one block per port (PORTING.md); a port adds its lines inside its own block only ---
 +
-+# K1 (boot, start.s, loader, PE):
-+# end K1
++# A-K1 (boot, start.s, loader, PE):
++# end A-K1
 +
-+# K2 (CPU, GIC, timer, PSCI):
-+# end K2
++# A-K2 (CPU, GIC, timer, PSCI):
++# end A-K2
 +
-+# K3 (VM, pmap, DMA):
++# A-K3 (VM, pmap, DMA):
 +bsd/dev/vayu_mem_hook.c	optional scion_vayu
 +bsd/dev/vayu_scm.c	optional scion_vayu
 +bsd/dev/vayu_locks.c	optional scion_vayu
-+# end K3
 +
-+# K4 (PAC / arm64e):
-+# end K4
++# VAYU drivers (gated by vayu27=1 and per-driver boot args, default 0)
++# VAYU drivers (gated by vayu27=1 and per-driver boot args, default 0)
++bsd/dev/hakios.audio.c		optional scion_vayu
++bsd/dev/hakios.guard.c		optional scion_vayu
++bsd/dev/hakios.sound.c		optional scion_vayu
++bsd/dev/hakios.speaker.c	optional scion_vayu
++bsd/dev/hakios.mic.c		optional scion_vayu
++bsd/dev/vayu_audio.c		optional scion_vayu
++bsd/dev/vayu_jack.c		optional scion_vayu
++# VAYU drivers (gated by vayu27=1 and per-driver boot args, default 0)
++bsd/dev/vayu_wifi27_deps.c	optional scion_vayu
++bsd/dev/vayu_wifi.c		optional scion_vayu
++bsd/dev/vayu_wifi_smmu.c	optional scion_vayu
++bsd/dev/vayu_wifi_ce_wire.c	optional scion_vayu
++bsd/dev/vayu_wifi_htc.c		optional scion_vayu
++bsd/dev/vayu_wifi_ce.c		optional scion_vayu
++bsd/dev/vayu_wifi_htc_connect.c	optional scion_vayu
++bsd/dev/vayu_wifi_wmi.c		optional scion_vayu
++bsd/dev/vayu_wifi_scan.c	optional scion_vayu
++bsd/dev/vayu_wifi_sta.c		optional scion_vayu
++bsd/dev/vayu_wifi_rsn.c		optional scion_vayu
++bsd/dev/vayu_wifi_net.c		optional scion_vayu
++bsd/dev/hakios.sta.c		optional scion_vayu
++bsd/dev/hakios.apple80211.c	optional scion_vayu
++bsd/dev/hakios.qmi.c		optional scion_vayu
++# VAYU drivers (gated by vayu27=1 and per-driver boot args, default 0)
++bsd/dev/vayu_bt.c	optional scion_vayu
++bsd/dev/vayu_btsk.c	optional scion_vayu
++bsd/dev/vayu_rpmh.c	optional scion_vayu
++# VAYU drivers (gated by vayu27=1 and per-driver boot args, default 0)
++bsd/dev/vayu_haptic.c	optional scion_vayu
++bsd/dev/vayu_torch.c	optional scion_vayu
++# VAYU drivers (gated by vayu27=1 and per-driver boot args, default 0)
++bsd/dev/vayu_battery.c	optional scion_vayu
++# VAYU drivers (gated by vayu27=1 and per-driver boot args, default 0)
++bsd/dev/vayu_camera.c	optional scion_vayu
++# VAYU drivers (gated by vayu27=1 and per-driver boot args, default 0)
++bsd/dev/vayu_slpi.c	optional scion_vayu
++bsd/dev/vayu_ssc.c	optional scion_vayu
++bsd/dev/vayu_fastrpc.c	optional scion_vayu
++bsd/dev/vayu_gnss.c	optional scion_vayu
++# VAYU drivers (gated by vayu27=1 and per-driver boot args, default 0)
++bsd/dev/vayu_pas.c		optional scion_vayu
++bsd/dev/vayu_rmtfs.c		optional scion_vayu
++bsd/dev/vayu_modem.c		optional scion_vayu
++bsd/dev/vayu_qmux.c		optional scion_vayu
++bsd/dev/vayu_qmux_proto.c	optional scion_vayu
++bsd/dev/hakios.mpss.c		optional scion_vayu
++# VAYU drivers (gated by vayu27=1 and per-driver boot args, default 0)
++bsd/dev/vayu_ipa.c		optional scion_vayu
++bsd/dev/vayu_ipa_data.c		optional scion_vayu
++bsd/dev/vayu_ipa_qmi.c		optional scion_vayu
++bsd/dev/vayu_ipa_smmu.c		optional scion_vayu
++bsd/dev/vayu_ipa_flt.c		optional scion_vayu
++bsd/dev/vayu_cell.c		optional scion_vayu
++bsd/dev/vayu_cell_data.c	optional scion_vayu
++bsd/dev/vayu_cell_net.c		optional scion_vayu
++bsd/dev/vayu_sms.c		optional scion_vayu
++bsd/dev/vayu_voice.c		optional scion_vayu
++bsd/dev/vayu_voice_bb_proto.c	optional scion_vayu
++# VAYU drivers (gated by vayu27=1 and per-driver boot args, default 0)
++bsd/dev/vayu_nfc.c	optional scion_vayu
++bsd/dev/vayu_ir.c	optional scion_vayu
++bsd/dev/vayu_venus.c	optional scion_vayu
++# end A-K3
 +
-+# K5 (IOKit GUI, KeyStore, display):
++# A-K4 (PAC / arm64e):
++# end A-K4
++
++# A-K5 (IOKit GUI, KeyStore, display):
 +bsd/dev/vayu_mdp.c	optional scion_vayu
 +bsd/dev/vayu_vsync.c	optional scion_vayu
 +bsd/dev/vayu_wled.c	optional scion_vayu
 +bsd/dev/vayu_display_power.c	optional scion_vayu
-+# end K5
++# end A-K5
 +
-+# K6 (storage (UFS, NBD, HFS/APFS), USB-NCM):
++# A-K6 (storage (UFS, NBD, HFS/APFS), USB-NCM):
 +bsd/dev/vayu_storage.c	optional scion_vayu
 +bsd/dev/vayu_ufs.c	optional scion_vayu
 +bsd/dev/vayu_usbnet.c	optional scion_vayu
@@ -157,24 +222,36 @@ index f966983e8026..0d0c43dadd9d 100644
 +bsd/dev/vayu_ctl.c	optional scion_vayu
 +bsd/dev/vayu_qemu_net.c	optional scion_vayu
 +bsd/dev/vayu_switch_root.c	optional scion_vayu
-+# end K6
++# end A-K6
 +
-+# K7 (touch, buttons, haptics):
++# A-K7 (touch, buttons, haptics):
 +bsd/dev/vayu_input.c	optional scion_vayu
 +bsd/dev/vayu_nvt.c	optional scion_vayu
 +bsd/dev/vayu_qup_spi.c	optional scion_vayu
-+# end K7
++# B-BTN: the PMIC keys (power, volume) into SweetHID's buttons: buttons=1
++bsd/dev/vayu_buttons.c	optional scion_vayu
++# end A-K7
 +
-+# K8 (Adreno 640, HakiosGPU):
++# A-K8 (Adreno 640, HakiosGPU):
 +bsd/dev/vayu_adreno.c	optional scion_vayu
 +bsd/dev/vayu_gpu_abi.c	optional scion_vayu
 +bsd/dev/vayu_stackshot.c	optional scion_vayu
 +bsd/dev/vayu_proclog.c	optional scion_vayu
-+# end K8
++# end A-K8
 +
-+# U3G1 (a thumbnail of the screen in the log: vayu_fbthumb=N)
++# A-U3G1 (a thumbnail of the screen in the log: vayu_fbthumb=N)
 +bsd/dev/vayu_fbthumb.c	optional scion_vayu
-+# end U3G1
++# end A-U3G1
++
++# B-EYES (the bench's taps, swipes, buttons and pictures over TCP 5142 of en2: vayu_eyes=1)
++bsd/dev/vayu_eyes.c	optional scion_vayu
++# end B-EYES
++
++# B-CPUF (the cores' clock, the thermal throttle, cpuload=MS: cpufreq=1 cpufreq_vayu=1; PMIC reads for it)
++bsd/dev/vayu_cpufreq.c	optional scion_vayu
++bsd/dev/vayu_spmi.c	optional scion_vayu
++bsd/dev/vayu_tzlog.c	optional scion_vayu
++# end B-CPUF
 +
  bsd/dev/mem.c				standard
  bsd/dev/munge.c 			optional config_requires_u32_munging
@@ -217,7 +294,7 @@ index d3ec6f6693d6..c68c863259fb 100644
  	}
  #endif /* DEVFS */
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 2bf4b8968dba..f7c71bc1a307 100644
+index 2bf4b8968dba..a02b3c1bc948 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -4531,6 +4531,38 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
@@ -231,7 +308,7 @@ index 2bf4b8968dba..f7c71bc1a307 100644
 +			 * at 0xb4, *_set_kqworklooplimit_ext at 0xbc, *_set_conclavememlimit_ext at 0xc4, the pointers from 0xc8;
 +			 * psa_sec_flags 32 bits at 0xac, a new byte at 0xb0. Read as 12377's, launchd's throttle timeout (0xb8:
 +			 * 1, 3, 5, 10 s) became the kqworkloop hard limit, and every daemon past that many workloops was SIGKILLed
-+			 * through the limit's fatal port (U3G1, QEMU P5 and the phone). With it: the crash count, the throttle
++			 * through the limit's fatal port (A-U3G1, QEMU P5 and the phone). With it: the crash count, the throttle
 +			 * timeout, the kqworkloop and conclave limits from where iOS 27 puts them; the security flags not taken
 +			 * (0, as this kernel saw them before -- iOS 27's are 32 bits there, not checked against this tree's).
 +			 */
@@ -265,7 +342,7 @@ index 2bf4b8968dba..f7c71bc1a307 100644
  		}
 +#elif defined(ARM64_BOARD_CONFIG_VAYU)
 +		/*
-+		 * vayu_exitlog=1: the resource limits launchd spawns each process with (U3G1: daemons SIGKILLed from their
++		 * vayu_exitlog=1: the resource limits launchd spawns each process with (A-U3G1: daemons SIGKILLed from their
 +		 * own kevent_id, task.c's kqworkloop fatal port). vayu_kqwl_nolimit=1 (default 0, a diagnostic): the
 +		 * kqworkloop limits not set, as Scion's sweetspeed&256 on the S9.
 +		 */
@@ -293,10 +370,85 @@ index 2bf4b8968dba..f7c71bc1a307 100644
  		if (imgp->ip_px_sa != NULL && (px_sa.psa_port_soft_limit > 0 || px_sa.psa_port_hard_limit > 0)) {
  			task_set_port_space_limits(new_task, (uint32_t)px_sa.psa_port_soft_limit,
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
-index 5712d4ae63c7..2e706d85141b 100644
+index 5712d4ae63c7..4b23b3bd36b9 100644
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -2158,6 +2158,15 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+@@ -2102,6 +2102,74 @@ sweet_crash_images(proc_t p)
+ 	}
+ 	kfree_data(path, MAXPATHLEN);
+ }
++
++/*
++ * vayu_abortmsg=1 (A-U3G1, 21 Nov 2026; off by default): for a crash, the messages the process left for CrashReporter
++ * (CRSetCrashLogMessage, __assert_rtn's "Assertion failed: ...", libdispatch's and the Swift runtime's fatal errors,
++ * _objc_fatal, BaseBoard's BSAssert, NSAssert, os_crash) -- read from the __DATA,__crash_info record
++ * (crashreporter_annotations_t, gCRAnnotations) of the libraries below, at their 24A446 shared cache addresses plus the process's cache slide:
++ *   CRASH <name> msg <library> message|message2|signature: "<text>"
++ *   CRASH <name> msg: <r> of 9 CrashReporter records read, <m> message(s)
++ * The record is checked (version 1..7) before anything of it is read; on another cache the addresses are not
++ * records and nothing is printed. Up to 500 characters a message; no other memory is read.
++ */
++static void
++sweet_crash_messages(proc_t p)
++{
++	static int on = -1;
++	static const struct { const char *name; uint64_t addr; } libs[] = {
++		{ "libsystem_c", 0x1e41e1080ULL }, { "libdispatch", 0x1e51d7b78ULL }, { "libobjc", 0x1e3f940c0ULL },
++		{ "libswiftCore", 0x1e4032bf8ULL }, { "CoreFoundation", 0x1e3fae188ULL }, { "libsystem_kernel", 0x2758b0820ULL },
++		{ "BaseBoard", 0x1e45b08b0ULL }, { "Foundation", 0x1e3fbd270ULL }, { "libsystem_trace", 0x1e4584a80ULL },
++	};
++	static const char *const field[] = { NULL, "message", "signature", NULL, "message2" };
++	extern unsigned sweet_crash_frames(uint64_t *out, unsigned max, uint64_t *slide);
++	uint64_t f[2], slide = 0, rec[5];
++	char *text;
++
++	if (on < 0) {
++		int v = 0;
++		PE_parse_boot_argn("vayu_abortmsg", &v, sizeof(v));
++		on = v != 0;
++	}
++	if (!on || sweet_crash_frames(f, 2, &slide) == 0 || slide == 0) {     /* (it wants room for pc and lr) */
++		return;
++	}
++	text = kalloc_data(512, Z_WAITOK | Z_ZERO);
++	if (text == NULL) {
++		return;
++	}
++	unsigned records = 0, messages = 0;
++	for (unsigned i = 0; i < sizeof(libs) / sizeof(libs[0]); i++) {
++		if (copyin((user_addr_t)(libs[i].addr + slide), rec, sizeof(rec)) != 0 || rec[0] < 1 || rec[0] > 7) {
++			continue;
++		}
++		records++;
++		for (unsigned k = 1; k < 5; k++) {
++			uint64_t a = rec[k] & 0x00007fffffffffffULL;
++			size_t done = 0;
++
++			if (field[k] == NULL || a == 0) {
++				continue;
++			}
++			if (copyinstr((user_addr_t)a, text, 501, &done) != 0 && done == 0) {
++				continue;
++			}
++			text[500] = '\0';
++			for (char *c = text; *c; c++) {
++				if (*c == '\n' || *c == '\r') {
++					*c = ' ';
++				}
++			}
++			printf("CRASH %s msg %s %s: \"%s\"\n", p->p_comm, libs[i].name, field[k], text);
++			messages++;
++		}
++	}
++	/* (how many of the records were there: 0 of 6 is another cache, or no slide) */
++	printf("CRASH %s msg: %u of %u CrashReporter records read, %u message(s)\n", p->p_comm, records,
++	    (unsigned)(sizeof(libs) / sizeof(libs[0])), messages);
++	kfree_data(text, 512);
++}
+ #endif
+ 
+ void
+@@ -2158,6 +2226,15 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
  			    p->p_exit_reason ? p->p_exit_reason->osr_code : 0ULL, d ? d : "-");
  		}
  	}
@@ -312,6 +464,14 @@ index 5712d4ae63c7..2e706d85141b 100644
  #endif
  	if (task) {
  		corpse_source = vm_map_is_corpse_source(get_task_map(task));
+@@ -2208,6 +2285,7 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+ 			sweet_crash_log(p->p_comm, proc_getpid(p), WTERMSIG(rv),
+ 			    ((uint64_t)ut->uu_exception << 32) | (uint32_t)ut->uu_code, ut->uu_subcode);
+ 			sweet_crash_images(p);
++			sweet_crash_messages(p);
+ 			/* abort_with_payload messages (_objc_fatal, os_crash_fmt, ...) */
+ 			if (PROC_HAS_EXITREASON(p)) {
+ 				char *desc = exit_reason_get_string_desc(p->p_exit_reason);
 diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
 index 1914d78da542..b3aa6858efae 100644
 --- a/bsd/kern/kern_memorystatus.c
@@ -386,6 +546,112 @@ index 1914d78da542..b3aa6858efae 100644
  	proc_list_unlock();
  
  	if (kill_process) {
+diff --git a/bsd/kern/kern_proc.c b/bsd/kern/kern_proc.c
+index 84e047b4fcd8..f28ce4583e5e 100644
+--- a/bsd/kern/kern_proc.c
++++ b/bsd/kern/kern_proc.c
+@@ -132,6 +132,7 @@
+ #include <mach-o/loader.h>
+ #include <os/base.h>            /* OS_STRINGIFY */
+ #include <os/overflow.h>
++#include <pexpert/pexpert.h>    /* PE_parse_boot_argn(): sweetappsandbox, vayu_widget27_fix */
+ 
+ #if CONFIG_CSR
+ #include <sys/csr.h>
+@@ -3666,7 +3667,18 @@ csops_audittoken(__unused proc_t p, struct csops_audittoken_args *uap, __unused
+ }
+ 
+ 
++#if defined(ARM64_BOARD_CONFIG_STARLTE) || defined(ARM64_BOARD_CONFIG_SWEET) || \
++	defined(ARM64_BOARD_CONFIG_A5XELTE)
++/*
++ * Where App Sandbox is stripped by default (STARLTE) and where it is kept unless asked for.
++ * sweet_amfi.c's vayu_widget27_fix=1 asks for it on the boards that kept it (see below).
++ */
+ #if defined(ARM64_BOARD_CONFIG_STARLTE)
++#define SWEET_APPSANDBOX_KEEP_DEFAULT   0
++#else
++#define SWEET_APPSANDBOX_KEEP_DEFAULT   1
++#endif
++
+ /*
+  * No App Sandbox on SWEET macOS (sweetappsandbox=1 keeps it): a sandboxed app's libsystem_secinit
+  * issues sandbox extensions while setting up its sandbox, our Sandbox policy stand-in answers
+@@ -3676,18 +3688,50 @@ csops_audittoken(__unused proc_t p, struct csops_audittoken_args *uap, __unused
+  * and DER alike), so libsecinit sees an unsandboxed app. The signature itself is not touched.
+  * Only a process asking about itself (libsecinit) gets the renamed copy: hiding the key from
+  * WindowServer's checks of its clients left it spinning before its first frame (boot 152643).
++ *
++ * On VAYU nothing is stripped by default. An application extension is sandboxed even when its host
++ * application is not, so a widget's or a poster's extension runs the same libsecinit setup and dies
++ * in it the same way, and vayu_widget27_fix=1 (bsd/kern/sweet_amfi.c) asks for the renamed copy.
+  */
+-static void
+-sweet_strip_app_sandbox(uint8_t *buf, size_t len)
++#if !SWEET_APPSANDBOX_KEEP_DEFAULT
++static int
++sweet_app_sandbox_kept(void)
+ {
+ 	static int keep = -1;
++
+ 	if (keep < 0) {
+-		keep = 0;
++		keep = SWEET_APPSANDBOX_KEEP_DEFAULT;
+ 		PE_parse_boot_argn("sweetappsandbox", &keep, sizeof(keep));
+ 	}
++	return keep;
++}
++#else
++static int
++sweet_app_sandbox_kept(void)
++{
++	static int keep = -1;
++
++	if (keep < 0) {
++		uint32_t widget27 = 0;
++
++		keep = SWEET_APPSANDBOX_KEEP_DEFAULT;
++		if (PE_parse_boot_argn("sweetappsandbox", &keep, sizeof(keep))) {
++			return keep;
++		}
++		if (PE_parse_boot_argn("vayu_widget27_fix", &widget27, sizeof(widget27)) && widget27 != 0) {
++			keep = 0;
++		}
++	}
++	return keep;
++}
++#endif
++
++static void
++sweet_strip_app_sandbox(uint8_t *buf, size_t len)
++{
+ 	static const char key[] = "com.apple.security.app-sandbox";
+ 	const size_t n = sizeof(key) - 1;
+-	if (keep || len < n) {
++	if (sweet_app_sandbox_kept() || len < n) {
+ 		return;
+ 	}
+ 	for (size_t i = 0; i + n <= len; i++) {
+@@ -3965,7 +4009,8 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
+ 			goto out;
+ 		}
+ 
+-#if defined(ARM64_BOARD_CONFIG_STARLTE)
++#if defined(ARM64_BOARD_CONFIG_STARLTE) || defined(ARM64_BOARD_CONFIG_SWEET) || \
++	defined(ARM64_BOARD_CONFIG_A5XELTE)
+ 		if (forself) {
+ 			sweet_strip_app_sandbox((uint8_t *)start, length);
+ 		}
+@@ -4010,7 +4055,8 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
+ 			}
+ 		}
+ 
+-#if defined(ARM64_BOARD_CONFIG_STARLTE)
++#if defined(ARM64_BOARD_CONFIG_STARLTE) || defined(ARM64_BOARD_CONFIG_SWEET) || \
++	defined(ARM64_BOARD_CONFIG_A5XELTE)
+ 		{
+ 			uint8_t *copy = kalloc_data(length, Z_WAITOK);
+ 			if (copy == NULL) {
 diff --git a/bsd/kern/kern_sig.c b/bsd/kern/kern_sig.c
 index 84fb18e44951..9a0192628842 100644
 --- a/bsd/kern/kern_sig.c
@@ -446,6 +712,695 @@ index 7a812f41caca..c8a550db2d0c 100644
  	/*
  	 * Not truncated (trunc 0), on the S9 too, whose line can be longer than BOOT_LINE_LENGTH (its built-in defaults,
  	 * osfmk/arm/arm_init.c): a buffer too small for the whole line gets ENOMEM, as on every Darwin. User space relies on
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index 1dda58b81fa7..0ac6d6d68034 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -19,12 +19,27 @@
+  * filesystem instead (the iOS system binaries are ad-hoc signed and are
+  * platform binaries only through the static trust cache).
+  *
++ * Sandbox extensions and TCC: boot-arg vayu_sbx27_fix=1 (off by default; the Sandbox
++ * policy below describes it) serves the extension operations for every caller, copies
++ * only the fields of an argument it uses, logs the first issue and consume of each
++ * process (class and path) and says in the boot log which signatures carry TCC's own
++ * allow lists. With the argument absent every answer, and every line, is the base
++ * kernel's.
++ *
+  * Interfaces no kernel path uses on SWEET (they serve other Apple kexts)
+  * panic with a clear message instead of being NULL.
++ *
++ * vayu_widget27_fix=1 (default 0: nothing below is read, every answer stays the one this file gave
++ * before) collects the four answers a widget's or a poster's extension needs on iOS 27 and has not
++ * got here, all in this one argument because they only make sense together: the container's sandbox
++ * extension token (operations 5 and 6), the container path of an extension process (operation 4),
++ * ExtensionKit's code signing state for the extension-point cache (AMFI call 0x60) and @rpath
++ * expansion for the frameworks an extension carries (bit 0 of AMFI call 90). See each place for why.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_A5XELTE)
+ #include <kern/debug.h>
+ #include <kern/kalloc.h>
++#include <kern/locks.h>
+ #include <machine/atomic.h>
+ #include <kern/startup.h>
+ #include <libkern/amfi/amfi.h>
+@@ -52,11 +67,16 @@ bool sweet_entitlements_bool(const void *ent, const char *name);
+ bool sweet_entitlements_string(const void *ent, const char *name, const char *value);
+ void *sweet_entitlements_copy_object(const void *ent, const char *name);
+ unsigned int sweet_entitlements_count(const void *ent);
++void sweet_entitlements_log(const void *ent, const char *name, const char *who);
+ extern void osobject_release(void *object);
+ 
+ /* boot-arg sweet_amfi_debug=1: log the entitlements attached to each signature. */
+ static TUNABLE(uint32_t, sweet_amfi_debug, "sweet_amfi_debug", 0);
+ 
++/* boot-arg vayu_sbx27_fix=1: sandbox extension operations for every caller, and what TCC
++ * asks of a signature in the boot log (the Sandbox extension section below describes it). */
++static TUNABLE(uint32_t, vayu_sbx27_fix, "vayu_sbx27_fix", 0);
++
+ /* The entitlements object of a process's main binary, or NULL. */
+ static void *
+ sweet_proc_entitlements(proc_t proc)
+@@ -126,6 +146,27 @@ sweet_amfi_adjust_with_monitor(__unused void *os_entitlements,
+ 	return KERN_NOT_SUPPORTED;
+ }
+ 
++/*
++ * vayu_sbx27_fix=1: say what a signature grants to TCC. TCC reads a client's own allow
++ * lists from its signature, and assetsd's "requires TCCPhotosService access" could not be
++ * told apart in a boot log between a refusal of tccd and a signature whose entitlements
++ * never reached a query (reports/i27w/UI27-answer.md: in the file is not at runtime).
++ * One line per executable that carries a key, no secrets.
++ */
++static void
++sweet_amfi_say_tcc_entitlements(struct cs_blob *code_signing_blob, void *os_entitlements)
++{
++	static const char *const keys[] = {
++		"com.apple.private.tcc.allow",
++		"com.apple.private.tcc.allow.overridable",
++	};
++	const char *who = csblob_get_identity(code_signing_blob);
++
++	for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
++		sweet_entitlements_log(os_entitlements, keys[i], who != NULL ? who : "?");
++	}
++}
++
+ /*
+  * Attach the parsed XML entitlements to a code signature being added. This
+  * must happen in the vnode_check_signature MAC hook, like AMFI does: later,
+@@ -278,6 +319,9 @@ sweet_amfi_vnode_check_signature(struct vnode *vp, __unused struct label *label,
+ 	if (cs_blob != cs_blob->csb_ro_addr && cs_blob->csb_entitlements == NULL) {
+ 		sweet_amfi_attach_entitlements(cs_blob);
+ 	}
++	if (vayu_sbx27_fix && cs_blob->csb_entitlements != NULL) {
++		sweet_amfi_say_tcc_entitlements(cs_blob, cs_blob->csb_entitlements);
++	}
+ 	return 0;
+ }
+ 
+@@ -289,7 +333,7 @@ sweet_amfi_vnode_check_signature(struct vnode *vp, __unused struct label *label,
+  * "profile not found"). SWEET runs without a sandbox: operations succeed
+  * (checks allow, profile init is accepted); the few that must return
+  * data answer what is known (container paths: below; extension tokens:
+- * sweet_sbx_ext) and fail with ENOENT otherwise. The first
++ * sweet_sbx_ext, or vayu_sbx27_fix) and fail with ENOENT otherwise. The first
+  * use of each operation number is logged.
+  */
+ static uint64_t sweet_sandbox_seen;
+@@ -308,9 +352,36 @@ static uint64_t sweet_sandbox_seen;
+  *   consume: { token, its length with the NUL, address of an int64 handle }
+  */
+ #define SWEET_SPEED_SBX_EXT     0x2000000
+-#define SWEET_SBX_TOKEN_MAX     1280
++#define SWEET_SBX_TOKEN_MAX     2048
+ extern uint32_t sweet_speed_flags(void);        /* boot-arg sweetspeed (osfmk/arm64/sweet_a64e.c) */
+ 
++/*
++ * vayu_widget27_fix=1: the token a widget's or a poster's extension is started with. Whoever starts
++ * one -- containermanagerd for the extension's container, PosterKit for a poster's path -- issues it
++ * for the extension's own process (operation 5 with a pid) and sends it along; with operations 5 and
++ * 6 answering ENOENT there is no token to send, and the programs that must pass one say so:
++ * "Sandbox token not sent from container" (appplaceholdersyncd), "failed to issue sandbox extension
++ * to PID ..." (PosterKit). The extension then never checks in with chronod, runningboardd takes it
++ * for a watchdog expiration (ChronodWidgetExtensionWatchdog) and the widget or poster stays blank.
++ * sweet_sbx_ext=1 turns the same two operations on; this argument answers them and the three other
++ * questions an extension asks (container path below, and the two AMFI calls at the end of the file).
++ */
++static TUNABLE(uint32_t, vayu_widget27_fix, "vayu_widget27_fix", 0);
++
++/* How many lines the widget and poster story may print in a boot: enough to read one phone log. */
++#define SWEET_WIDGET27_LOGS     48
++static unsigned sweet_widget27_logged;
++
++static bool
++sweet_widget27_say(void)
++{
++	if (vayu_widget27_fix == 0 || sweet_widget27_logged >= SWEET_WIDGET27_LOGS) {
++		return false;
++	}
++	sweet_widget27_logged++;
++	return true;
++}
++
+ /*
+  * On by default on STARLTE (17 November 2026): tccd hands the token with every answer it gives, and without one it turns
+  * an "Allow" into an error ("Failed to issue Sandbox Extension for kTCCServiceCamera", Camera.app's -11852), so the camera,
+@@ -326,14 +397,120 @@ extern uint32_t sweet_speed_flags(void);        /* boot-arg sweetspeed (osfmk/ar
+ static TUNABLE(uint32_t, sweet_sbx_ext, "sweet_sbx_ext", SWEET_SBX_EXT_DEFAULT);
+ static _Atomic int64_t sweet_sandbox_handle;
+ 
++#define SWEET_SBX_SAY_MAX       48      /* distinct events logged (vayu_sbx27_fix=1) */
++#define SWEET_SBX_SAY_KEY       64      /* "process event class" that makes an event the same */
++static LCK_GRP_DECLARE(sweet_sbx_lck_grp, "sweet-sbx");
++static LCK_MTX_DECLARE(sweet_sbx_mtx, &sweet_sbx_lck_grp);
++static char sweet_sbx_said[SWEET_SBX_SAY_MAX][SWEET_SBX_SAY_KEY];
++static unsigned int sweet_sbx_said_count;
++
++/* One line the first time a process issues or consumes an extension of a class. */
++static void
++sweet_sbx27_say(const char *event, const char *cls, const char *data)
++{
++	char name[24];
++	char key[SWEET_SBX_SAY_KEY];
++	unsigned int i;
++	bool emit = false;
++
++	proc_selfname(name, sizeof(name));
++	snprintf(key, sizeof(key), "%s %s %s", name, event,
++	    cls != NULL && cls[0] != 0 ? cls : "-");
++	lck_mtx_lock(&sweet_sbx_mtx);
++	for (i = 0; i < sweet_sbx_said_count; i++) {
++		if (strncmp(sweet_sbx_said[i], key, sizeof(key)) == 0) {
++			lck_mtx_unlock(&sweet_sbx_mtx);
++			return;
++		}
++	}
++	if (sweet_sbx_said_count < SWEET_SBX_SAY_MAX) {
++		strlcpy(sweet_sbx_said[sweet_sbx_said_count], key, sizeof(key));
++		sweet_sbx_said_count++;
++		emit = true;
++	}
++	lck_mtx_unlock(&sweet_sbx_mtx);
++	if (emit) {
++		printf("SWEET Sandbox: %s %s %s \"%s\"\n", name, event,
++		    cls != NULL && cls[0] != 0 ? cls : "-", data != NULL ? data : "");
++	}
++}
++
++/*
++ * vayu_media27_fix=1 (default 0; AO-mus27, "Underlying media library nil" in Music, PHONE-RUNS.md:424,438).
++ * The media library is reached through TCC, and the answer TCC gives is the same shape as the camera's: an
++ * "Allow" for kTCCServiceMediaLibrary arrives with a sandbox extension, and a tccd that cannot issue one turns
++ * its own answer into an error (the comment above: "Failed to issue Sandbox Extension ..."). On VAYU sweet_sbx_ext
++ * is 0 by default (the #else above), so operations 5 and 6 answer ENOENT to the media programs, and the client that
++ * asked for the library is refused before the daemon is ever reached. With this argument those two operations are
++ * answered for the programs of the media library only -- Music, its daemon, the audio server and tccd itself --
++ * exactly as sweet_sbx_ext=1 answers them for everyone; the two differ in who gets a token, not in what a token
++ * grants (nothing: no sandbox is enforced here). Unset or 0: ops 5 and 6 answer ENOENT for every process, as in
++ * the base kernel.
++ */
++static TUNABLE(uint32_t, vayu_media27_fix, "vayu_media27_fix", 0);
++
++static bool
++sweet_media27_program(proc_t p)
++{
++	static const char *const names[] = { "Music", "medialibraryd", "mediaserverd", "tccd" };
++	char name[32];
++
++	proc_name(proc_pid(p), name, sizeof(name));
++	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
++		if (strcmp(name, names[i]) == 0) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/* Operations 5 and 6 answer with either of the older switches, vayu_sbx27_fix, vayu_widget27_fix, or media27. */
++static bool
++sweet_sbx_ext_enabled(proc_t p)
++{
++	return sweet_sbx_ext != 0 || (sweet_speed_flags() & SWEET_SPEED_SBX_EXT) != 0 ||
++	       vayu_sbx27_fix != 0 || vayu_widget27_fix != 0 ||
++	       (vayu_media27_fix != 0 && sweet_media27_program(p));
++}
++
++/*
++ * vayu_widget27_fix=1: who asks for a token and for whom. PosterKit's own line, when the issue
++ * fails, names the pid alone; this one names the class and the path too, so that a phone log says
++ * which of the widget and poster paths wanted a container.
++ */
++static void
++sweet_sandbox_extension_say(const char *cls, const char *data, int64_t pid)
++{
++	char who[32] = "";
++
++	if (pid != 0) {
++		proc_t target = proc_find((int)pid);
++		if (target != PROC_NULL) {
++			proc_name(proc_pid(target), who, sizeof(who));
++			proc_rele(target);
++		}
++	}
++	if (sweet_widget27_say()) {
++		printf("SWEET Sandbox: extension %s of \"%s\" for %s (%lld)\n",
++		    cls[0] != 0 ? cls : "?", data,
++		    who[0] != 0 ? who : "the asking process", (long long)pid);
++	}
++}
+ static int
+ sweet_sandbox_extension_issue(user_addr_t arg)
+ {
+-	struct { uint64_t cls, type, data, flags, token, pid, flags2; } a;
+-	char cls[128] = "", data[1024] = "";
++	/*
++	 * { class, type, data, flags, token buffer (0x3ff0 bytes), pid, flags2 }, 8 bytes each
++	 * as libsystem_sandbox of iOS 27.0.1 passes them. The last two are not used here, and
++	 * only the five that are read are copied: a caller whose struct ends before them cannot
++	 * fail the copy for bytes past its own.
++	 */
++	struct { uint64_t cls, type, data, flags, token; } a;
++	char cls[128] = "";
++	char data[1024] = "";
+ 	char *token;
+ 	size_t done;
+-	int error;
++	int n, error;
+ 
+ 	if ((error = copyin(arg, &a, sizeof(a))) != 0) {
+ 		return error;
+@@ -345,15 +522,34 @@ sweet_sandbox_extension_issue(user_addr_t arg)
+ 		cls[0] = 0;
+ 	}
+ 	if (a.data != 0 && copyinstr((user_addr_t)a.data, data, sizeof(data), &done) != 0) {
+-		data[0] = 0;
++		data[0] = 0;    /* a "to_process" class gives an audit token here, not a string */
++	}
++	if (vayu_widget27_fix != 0) {
++		uint64_t pid = 0;
++
++		(void)copyin(arg + sizeof(a), &pid, sizeof(pid));
++		sweet_sandbox_extension_say(cls, data, (int64_t)pid);
+ 	}
+ 	token = kalloc_data(SWEET_SBX_TOKEN_MAX, Z_WAITOK | Z_ZERO);
+ 	if (token == NULL) {
+ 		return ENOMEM;
+ 	}
+-	snprintf(token, SWEET_SBX_TOKEN_MAX, "scion-no-sandbox;%llu;%s;%s", (unsigned long long)a.type, cls, data);
+-	error = copyout(token, (user_addr_t)a.token, strlen(token) + 1);
++	n = snprintf(token, SWEET_SBX_TOKEN_MAX, "scion-no-sandbox;%llu;%s;%s",
++	    (unsigned long long)a.type, cls, data);
++	if (n < 0 || (size_t)n >= SWEET_SBX_TOKEN_MAX) {
++		/* a chopped token is still a token to us, but no caller is handed a chopped one */
++		n = snprintf(token, SWEET_SBX_TOKEN_MAX, "scion-no-sandbox;%llu;%s",
++		    (unsigned long long)a.type, cls);
++	}
++	if (n < 0) {
++		kfree_data(token, SWEET_SBX_TOKEN_MAX);
++		return EINVAL;
++	}
++	error = copyout(token, (user_addr_t)a.token, (size_t)n + 1);
+ 	kfree_data(token, SWEET_SBX_TOKEN_MAX);
++	if (error == 0 && vayu_sbx27_fix) {
++		sweet_sbx27_say("issued", cls, data);
++	}
+ 	return error;
+ }
+ 
+@@ -361,15 +557,35 @@ static int
+ sweet_sandbox_extension_consume(user_addr_t arg)
+ {
+ 	struct { uint64_t token, length, handle; } a;
++	char head[96] = "";
++	size_t done;
+ 	int64_t handle;
+ 	int error;
+ 
+ 	if ((error = copyin(arg, &a, sizeof(a))) != 0) {
+ 		return error;
+ 	}
+-	if (a.handle == 0) {
++	if (a.token == 0 || a.handle == 0) {
+ 		return EINVAL;
+ 	}
++	/*
++	 * Any token is taken: with no sandbox a token grants nothing here, and one can also
++	 * come from a job's environment rather than from an issue of this boot. The head of
++	 * the first token a process consumes carries the class and the path it was made for.
++	 */
++	if (vayu_sbx27_fix && copyinstr((user_addr_t)a.token, head, sizeof(head), &done) == 0) {
++		sweet_sbx27_say("consumed", NULL, head);
++	}
++	if (vayu_widget27_fix != 0 && sweet_widget27_say()) {
++		/* the token was made by the issue above: it names the class and the path, not a secret */
++		char who[32], token[96] = "";
++
++		proc_name(proc_pid(current_proc()), who, sizeof(who));
++		if (a.token == 0 || copyinstr((user_addr_t)a.token, token, sizeof(token), &done) != 0) {
++			token[0] = 0;
++		}
++		printf("SWEET Sandbox: %s consumes \"%s\"\n", who, token);
++	}
+ 	handle = os_atomic_inc(&sweet_sandbox_handle, relaxed);
+ 	return copyout(&handle, (user_addr_t)a.handle, sizeof(handle));
+ }
+@@ -392,6 +608,33 @@ sweet_sandbox_extension_consume(user_addr_t arg)
+  */
+ #define SWEET_SBX_CONTAINER_VARIABLE    "CFFIXED_USER_HOME="
+ 
++/*
++ * vayu_widget27_fix=1: a container for a program of mobile's that has none. The extension a widget
++ * or a poster runs in is started by PlugInKit, and on an iPhone its home is mobile's (/var/mobile,
++ * the value src/app_register.m of the userland gives an application of mobile's); a program started
++ * here without CFFIXED_USER_HOME had ENOENT instead, which is the exception -[PKService
++ * checkEnvironment:] raises. Nothing is made and nothing is written: the path is mobile's own.
++ */
++#define SWEET_MOBILE_UID        501
++#define SWEET_SBX_MOBILE_HOME   "/private/var/mobile"
++
++static int
++sweet_sandbox_container_home(bool mobile, user_addr_t buffer, user_size_t size)
++{
++	const char home[] = SWEET_SBX_MOBILE_HOME;
++
++	if (vayu_widget27_fix == 0 || !mobile) {
++		return ENOENT;
++	}
++	if (size < sizeof(home)) {
++		return ENAMETOOLONG;
++	}
++	if (sweet_widget27_say()) {
++		printf("SWEET Sandbox: container path %s for a program of mobile's without one\n", home);
++	}
++	return copyout(home, buffer, sizeof(home));
++}
++
+ static int
+ sweet_sandbox_container_path(user_addr_t arg)
+ {
+@@ -410,6 +653,7 @@ sweet_sandbox_container_path(user_addr_t arg)
+ 	vm_map_t map;
+ 	task_t task;
+ 	proc_t p;
++	bool mobile;
+ 	int error;
+ 
+ 	if ((error = copyin(arg, &a, sizeof(a))) != 0) {
+@@ -426,12 +670,17 @@ sweet_sandbox_container_path(user_addr_t arg)
+ 		proc_rele(p);
+ 		return ESRCH;
+ 	}
++	{
++		kauth_cred_t cred = kauth_cred_proc_ref(p);
++		mobile = kauth_cred_getuid(cred) == SWEET_MOBILE_UID;
++		kauth_cred_unref(&cred);
++	}
+ 	user_stack = p->user_stack;
+ 	argslen = p->p_argslen;
+ 	task = proc_task(p);
+ 	if (user_stack == 0 || argslen == 0 || argslen > ARG_MAX || task == TASK_NULL) {
+ 		proc_rele(p);
+-		return ENOENT;
++		return sweet_sandbox_container_home(mobile, a.buffer, a.size);
+ 	}
+ 	/* as sysctl_procargsx(): the task keeps the map alive once the process is let go */
+ 	task_reference(task);
+@@ -466,6 +715,9 @@ sweet_sandbox_container_path(user_addr_t arg)
+ 		}
+ 	}
+ 	kfree_data(strings, strings_size);
++	if (error == ENOENT) {
++		return sweet_sandbox_container_home(mobile, a.buffer, a.size);
++	}
+ 	return error;
+ }
+ 
+@@ -478,15 +730,14 @@ sweet_sandbox_syscall(struct proc *p, int call, user_addr_t arg)
+ 		proc_name(proc_pid(p), name, sizeof(name));
+ 		printf("SWEET Sandbox: %s op %d\n", name, call);
+ 	}
+-	if ((call == 5 || call == 6) && (sweet_sbx_ext != 0 || (sweet_speed_flags() & SWEET_SPEED_SBX_EXT) != 0)) {
++	if ((call == 5 || call == 6) && sweet_sbx_ext_enabled(p)) {
+ 		return call == 5 ? sweet_sandbox_extension_issue(arg) : sweet_sandbox_extension_consume(arg);
+ 	}
+ 	switch (call) {
+ 	case 4:         /* container path (audit token / pid) */
+ 		return sweet_sandbox_container_path(arg);
+-	case 5:         /* extension issue */
+-	case 6:         /* extension consume */
+-		return ENOENT;
++	case 7:         /* extension release: no handle is kept, so there is nothing to give back */
++		return 0;
+ 	case 0x43:
+ 		/* container expected: libsystem_sandbox passes two out-pointers
+ 		 * it has zeroed and aborts _container_init() on any error (iOS 18:
+@@ -532,9 +783,12 @@ sweet_amfi_syscall(struct proc *p, int call, user_addr_t arg)
+ 		 * on a stock phone. Without it dyld refuses every @rpath / @executable_path / @loader_path ("security
+ 		 * policy does not allow @ path expansion"): app extensions and apps that carry their own frameworks
+ 		 * (Books' and Podcasts' widgets died in dyld at every boot). Off by default.
++		 * vayu_widget27_fix=1 asks for the same bit: the extension of a widget or a poster carries its
++		 * frameworks and reaches them by @rpath, and one that dyld refuses never renders.
+ 		 */
+ 		uint32_t atpath = 0;
+-		if (PE_parse_boot_argn("sweetatpath", &atpath, sizeof(atpath)) && atpath != 0) {
++		if (vayu_widget27_fix != 0 ||
++		    (PE_parse_boot_argn("sweetatpath", &atpath, sizeof(atpath)) && atpath != 0)) {
+ 			flags |= 1ULL << 0;
+ 		}
+ 		if (copyin(arg, &a, sizeof(a)) != 0) {
+@@ -559,11 +813,13 @@ sweet_amfi_syscall(struct proc *p, int call, user_addr_t arg)
+ 		 * consistent with this build's existing cs_enforcement_disable /
+ 		 * launchd_unsecure_cache posture). OFF by default. Proven-equivalent
+ 		 * root-side workaround: FeatureFlag ExtensionKit
+-		 * enforce_xpc_cache_code_signing=false.
++		 * enforce_xpc_cache_code_signing=false. vayu_widget27_fix=1 answers the same bits for the
++		 * widget and poster extension points, which are what a white widget and a missing poster are.
+ 		 */
+ 		uint64_t state = 0;
+ 		uint32_t on = 0;
+-		if (PE_parse_boot_argn("sweet_extkit_unsigned_cache", &on, sizeof(on)) && on) {
++		if (vayu_widget27_fix != 0 ||
++		    (PE_parse_boot_argn("sweet_extkit_unsigned_cache", &on, sizeof(on)) && on)) {
+ 			state = 0x86;   /* bits 1,2,7: EF's codeSigningEnforcementIsDisabled test */
+ 		}
+ 		return copyout(&state, arg, sizeof(state));
+diff --git a/bsd/sweet_hfs/core/hfs_vnops.c b/bsd/sweet_hfs/core/hfs_vnops.c
+index 5edd7b4350e8..066fe95fb323 100644
+--- a/bsd/sweet_hfs/core/hfs_vnops.c
++++ b/bsd/sweet_hfs/core/hfs_vnops.c
+@@ -3110,6 +3110,7 @@ hfs_fsync(struct vnode *vp, int waitfor, hfs_fsync_mode_t fsyncmode, struct proc
+ 	struct cnode *cp = VTOC(vp);
+ 	struct filefork *fp = NULL;
+ 	int retval = 0;
++	int io_error = 0;
+ 	struct hfsmount *hfsmp = VTOHFS(vp);
+ 	struct timeval tv;
+ 	int waitdata;		/* attributes necessary for data retrieval */
+@@ -3158,7 +3159,7 @@ hfs_fsync(struct vnode *vp, int waitfor, hfs_fsync_mode_t fsyncmode, struct proc
+ 		}
+ 
+ 		/* Don't hold cnode lock when calling into cluster layer. */
+-		(void) cluster_push(vp, waitdata ? IO_SYNC : 0);
++		(void) cluster_push_err(vp, waitdata ? IO_SYNC : 0, NULL, NULL, &io_error);
+ 
+ 		hfs_lock(cp, HFS_EXCLUSIVE_LOCK, HFS_LOCK_ALLOW_NOEXISTS);
+ 	}
+@@ -3193,7 +3194,10 @@ hfs_fsync(struct vnode *vp, int waitfor, hfs_fsync_mode_t fsyncmode, struct proc
+ 			}
+ 			hfs_flush_invalid_ranges(vp);
+ 			hfs_unlock(cp);
+-			(void) cluster_push(vp, waitdata ? IO_SYNC : 0);
++			int zero_error = 0;
++			(void) cluster_push_err(vp, waitdata ? IO_SYNC : 0, NULL, NULL, &zero_error);
++			if (io_error == 0)
++				io_error = zero_error;
+ 			hfs_lock(cp, HFS_EXCLUSIVE_LOCK, HFS_LOCK_ALLOW_NOEXISTS);
+ 		}
+ 	}
+@@ -3258,6 +3262,12 @@ metasync:
+ 	if (!hfs_is_dirty(cp) && !ISSET(cp->c_flag, C_DELETED))
+ 		vnode_cleardirty(vp);
+ 
++#if defined(ARM64_BOARD_CONFIG_VAYU)
++	/* Bounded RAM-COW errors must reach fsync; retain the other devices' legacy result. */
++	extern bool vayu_ufs_root_writable(dev_t dev);
++	if (io_error && vayu_ufs_root_writable(hfsmp->hfs_raw_dev))
++		return (io_error);
++#endif
+ 	return (retval);
+ }
+ 
+diff --git a/bsd/sys/hakios.audio.h b/bsd/sys/hakios.audio.h
+index 22bc820a63d0..c5b07bea0275 100644
+--- a/bsd/sys/hakios.audio.h
++++ b/bsd/sys/hakios.audio.h
+@@ -1,9 +1,24 @@
+ /*
+- * PORT NOTE (Scion's iOS 27 tree, the fork's scion/xnu-12377, xnu-12377 STARLTE): from Scion-Project/scion-kernel xnu/files/bsd/sys/
+  * hakios.audio.h (APSL; HakiOS/Scion), updated to restore the microphone's kernel side (CS47L93 codec driver added,
+  * abox_mic=1 path) and the input API (hakios_audio_input_*()), as the sk driver uses them. Left out: the POCO X5 Pro's
+  * DSP/speaker/haptic/torch/camera calls and rec_sound (Scion's loader, not in this tree).
+  *
++ * hakios.{audio,guard,sound,speaker,mic}.c) puts back what the vayu side of this header had and Scion's copy dropped, so
++ * that both families compile from one file (PORTING.md rule 4: Scion's S9 drivers and vayu's drivers share it):
++ *
++ *   - the speakers' guard's two more entry points (hakios_guard_limited(), hakios_guard_set_release()), which
++ *     vayu_audio.c reads in its volume watch;
++ *   - the phone's speakers (hakios.speaker.c): the Awinic amplifiers and what the sound's path asks of them. The
++ *     definitions come from that driver, which is not in this tree until the audio port lands; the declarations are
++ *     here because hakios.sound.c and hakios.audio.c name them;
++ *   - the audio DSP's APR/adsp services and the sound's path (hakios.adsp.c, hakios.sound.c): vayu_audio.c talks to the
++ *     DSP itself (sys/vayu_pas.h), these are for the 8796 line's sound=N path;
++ *   - the recording (rec_sound=N) of what the guard let through, and the microphone's own DSP side.
++ *
++ * What is NOT here: the virtio sound device, the haptics, the torch and the camera. Each of those is its own driver
++ * with its own boot argument and its own VAYU_HOOK on this tree; hakios.audio.c (8796) called their init functions in
++ * one place and that call is gone.
++ *
+  * /dev/hakios-audio: the sound Darwin plays, on its way to whatever can make it heard.
+  *
+  * Darwin expects its output devices from Apple's audio drivers through IOAudio2; neither exists
+@@ -96,6 +111,29 @@ bool hakios_audio_recording_fed(void);
+ bool hakios_audio_recording_mic(void);
+ void hakios_audio_record_fed(const int16_t *frames, uint32_t count);
+ 
++/*
++ * The speakers' amplifiers of the 8796 line's path (bsd/dev/hakios.speaker.c): set up from Android's own configuration
++ * file, as Android's driver sets them up. Called by hakios.sound.c (sound=N) and started by hakios_audio_init() when
++ * boot-arg speaker_probe=N asks for a look. Not vayu's own: vayu's two TI amplifiers are driven by vayu_audio.c.
++ */
++bool hakios_speaker_prepare(const uint8_t *acf, uint64_t size);       /* found, reset, configured: powered down, muted */
++bool hakios_speaker_start(void);       /* powered up and unmuted at the lowest volume: only while the I2S clock runs */
++bool hakios_speaker_volume(uint32_t below, uint32_t step_ms); /* below Android's level, in eighths of a dB; 6 dB a step */
++bool hakios_speaker_healthy(void);     /* no fault reported; on one, both are powered down at once */
++void hakios_speaker_stop(void);        /* faded out, muted, powered down, in Android's order */
++void hakios_speaker_quiesce(void);     /* powered down at once, without sleeping: on a panic's way out */
++/* the amplifiers' own temperature and battery voltage read (every second while they play): the reduction they call for */
++uint32_t hakios_speaker_monitor(bool tell);
++/* boot-arg speaker_probe=N: a look at the amplifiers (bsd/dev/hakios.speaker.c), from hakios_audio_init() */
++void hakios_speaker_init(void);
++
++/*
++ * The vibration motor, for mic_tap=1 of the microphone's path (let the motor run in the middle of a capture and find its
++ * 175.5 Hz in the samples). The definition is bsd/dev/hakios.haptic.c's -- the haptics driver, which this tree does not
++ * have yet (its own port: hakios_haptic_pretend() is a test's stand-in for iOS's waveform).
++ */
++void hakios_haptic_pretend(uint32_t peak);
++
+ /*
+  * The speakers' guard (bsd/dev/hakios.guard.c): what the samples go through in the feeder on their
+  * way to the amplifiers, for want of the DSP's speaker protection. Levels in eighths of a dB.
+@@ -110,6 +148,8 @@ struct hakios_guard_report {
+ 	uint64_t rms, fast, slow;       /* the averages now, the louder speaker's: Q30 of a full-scale square wave at Android's level */
+ };
+ #define HAKIOS_GUARD_MAX_GAIN  (12 * 8)        /* the most gain before the guard: 12 dB */
++uint32_t hakios_guard_limited(void);            /* frames the peak limiter turned down since boot */
++void hakios_guard_set_release(unsigned shift);   /* the peak limiter's release: 11 (43 ms, default) .. 14 (341 ms) */
+ void hakios_guard_configure(bool hpf, uint32_t gain);         /* the high-pass filter; `gain' before everything */
+ void hakios_guard_tone(uint32_t hpf_hz, uint32_t bass_db);   /* the high-pass corner (120/150/200 Hz) and a 250 Hz low shelf, 0-6 dB */
+ uint32_t hakios_guard_hpf_hz(void);
+@@ -119,6 +159,37 @@ void hakios_guard_monitor(uint32_t below);                     /* a reduction as
+ void hakios_guard_process(int16_t *frames, uint32_t count);    /* stereo frames, in place */
+ void hakios_guard_take_report(struct hakios_guard_report *report);   /* what happened since the last call */
+ int hakios_guard_decibels(uint64_t ratio);                     /* 10 log10 of a Q30 ratio, in tenths of a dB */
++
++/*
++ * The audio DSP's services, for the sound's path (bsd/dev/hakios.adsp.c, bsd/dev/hakios.sound.c). hakios_adsp_apr()
++ * sends one APR packet to a service of the DSP (AFE 4, ASM 7, ADM 8) with the given port and token (0: one of its own)
++ * and, with wait_ms, waits for the packet that carries that token back. What is not waited for goes to the handler of
++ * events, if there is one and it takes it (returns true). The handler is called on the link's thread and must not wait.
++ */
++struct hakios_apr_answer {
++	uint32_t opcode, token, length;         /* length: of the payload, in bytes */
++	uint32_t words[64];
++};
++typedef bool (*hakios_apr_events_t)(uint8_t service, uint16_t port, uint32_t opcode, uint32_t token, const uint32_t *payload,
++    uint32_t length);
++
++bool hakios_adsp_apr(uint8_t service, uint16_t port, uint32_t token, uint32_t opcode, const void *payload, uint32_t length,
++    uint32_t wait_ms, struct hakios_apr_answer *answer);
++void hakios_adsp_apr_events(hakios_apr_events_t handler);
++const uint8_t *hakios_adsp_fw_file(const char *name, uint64_t *size);        /* /fw/name, read whole; give back with: */
++void hakios_adsp_fw_free(const uint8_t *data, uint64_t size);
++
++void hakios_sound_dsp_up(void);        /* the DSP's audio services are up (adsp=1): boot-arg sound=N begins */
++void hakios_sound_dsp_down(void);      /* before the DSP is shut down at the run's end: everything of the sound's stopped */
++void hakios_sound_quiesce(void);       /* on a panic's way out: the amplifiers off, without sleeping */
++/* the microphones' part of the memory the DSP sees (hakios.sound.c): false if it cannot be had; given back with _put() */
++bool hakios_audio_dsp_memory(uintptr_t *memory, uint64_t *dsp_address, uint32_t *bytes);
++void hakios_audio_dsp_memory_put(void);
++/* a second handler of the DSP's events (the microphones'), asked when the first does not take one */
++void hakios_adsp_apr_events_second(hakios_apr_events_t handler);
++void hakios_mic_dsp_up(void);          /* the DSP's audio services are up (adsp=1): boot-arg mic=N begins */
++void hakios_mic_dsp_down(void);        /* before the DSP is shut down at the run's end: what the microphones' path asked for given back */
++void hakios_mic_quiesce(void);         /* on a panic's way out: the microphones' path let go, without sleeping */
+ #endif
+ 
+ #endif /* _SYS_HAKIOS_AUDIO_H_ */
+diff --git a/bsd/sys/hakios.camera.h b/bsd/sys/hakios.camera.h
+index e92e9b227179..73651f75a4fc 100644
+--- a/bsd/sys/hakios.camera.h
++++ b/bsd/sys/hakios.camera.h
+@@ -1,6 +1,11 @@
+ /*
+  * /dev/hakios-camera: the phone's wide camera for Darwin (boot-arg cam=5; drivers/camera/hakios.camera.c).
+  *
++ * On vayu (POCO X3 Pro) the node is bsd/dev/vayu_camera.c's, made with boot-args vayu27=1 vayu_cam27=1
++ * vayu_camera=5|6 (the rear IMX582 and the front S5K3T2, two modes each), and its frames carry `mode' below.
++ * One structure for both: the field took the place of the old reserved[0], so the layout and the S9 drivers'
++ * reading of it are unchanged (PORTING.md rule 4).
++ *
+  *   open()   the first one powers the sensor up and starts its frames (the sensor's mode: boot-arg
+  *            cam_mode, else the module file's 4000x3000 one); the last close puts everything down
+  *            again, and so does a second without a read.
+@@ -38,9 +43,12 @@ struct hakios_camera_frame {
+ 	uint32_t        frame_lines_max; /* the longest frame it may be given */
+ 	uint32_t        margin;         /* exposure_lines is at most frame_lines - margin */
+ 	uint32_t        sensor;         /* which: 0 the macro, 1 the wide, 2 the front, 3 the ultra-wide camera */
++	uint32_t        mode;           /* which of the sensor's modes these frames are (0 the usual one, 1 the full stills one;
++	                                 * vayu: 0 res3/res2 1920x1080 / 1280x720, 1 res1 4000x3000 / 2592x1940). It takes the
++	                                 * place of the old reserved[0]: the layout is unchanged (bsd/dev/vayu_camera.c) */
+ 	uint32_t        focus;          /* the lens's position as last set, 0 (the furthest) to 1023: HAKIOS_CAMERA_NO_FOCUS where it
+ 	                                 * has no motor (or it does not answer) */
+-	uint32_t        reserved[5];
++	uint32_t        reserved[4];
+ };
+ 
+ #define HAKIOS_CAMERA_NO_FOCUS 0xffffffffu
+@@ -49,8 +57,9 @@ enum {
+ 	HAKIOS_CAMERA_EXPOSURE = 1,    /* a: lines, b: gain, c: frame lines (0: the shortest that holds the exposure) */
+ 	HAKIOS_CAMERA_KEEP = 2,        /* a picture for the host: a width, b height, c stride, d format (1 the frame's RAW10, 2 NV12,
+ 	                                 * 3 BGRA); bytes follow */
+-	HAKIOS_CAMERA_SENSOR = 3,      /* another sensor: a which (as in the frames' header), b its mode (~0: the usual one);
+-	                                 * the frames stop, everything goes down, and the next read starts the other one */
++	HAKIOS_CAMERA_SENSOR = 3,      /* another sensor: a which (as in the frames' header), b its mode (~0 or 0: the usual one,
++	                                 * 1: the full stills one; anything else is EINVAL); the frames stop, everything goes down,
++	                                 * and the next read starts the other one (one log line per switch) */
+ 	HAKIOS_CAMERA_FOCUS = 4,       /* the lens to a: 0 (the furthest) to 1023, from the next frame or so. The Galaxy S9's
+ 	                                 * front camera (boot-arg cam_af=4, hakios.ak737x.c) also takes a =
+ 	                                 * HAKIOS_CAMERA_NO_FOCUS: the kernel's own search by contrast, at once, on a window:
+diff --git a/bsd/sys/hakios.net.h b/bsd/sys/hakios.net.h
+index d35bbe5ffa67..4723baa879a8 100644
+--- a/bsd/sys/hakios.net.h
++++ b/bsd/sys/hakios.net.h
+@@ -24,6 +24,9 @@
+ #ifdef KERNEL
+ #include <sys/kpi_mbuf.h>
+ 
++/* vayu_ipv4_only=1 opts the VAYU cellular path into IPv4 only. Default 0. */
++extern int hakios_ipv4_only;
++
+ #define HAKIOS_NET_FRAME_MAX   1514
+ #define HAKIOS_NET_UNITS       2       /* en0: the radio (or virtio); en1: the modem's packets (hakios.cell.c) */
+ 
+diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
+index 742c1f449bf3..f46592108c5d 100644
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -1264,6 +1264,22 @@ vfs_mountroot(void)
+ 		}
+ #endif
+ 
++#if defined(ARM64_BOARD_CONFIG_VAYU)
++		/* The UFS alias is writable only after its bounded RAM overlay was initialized. */
++		{
++			extern bool vayu_ufs_dev(dev_t dev);
++			extern bool vayu_ufs_root_writable(dev_t dev);
++
++			if (vayu_ufs_dev(rootdev)) {
++				if (vayu_ufs_root_writable(rootdev)) {
++					mp->mnt_flag &= ~MNT_RDONLY;
++				} else {
++					mp->mnt_flag |= MNT_RDONLY;
++				}
++			}
++		}
++#endif
++
+ 		if (vfsp->vfc_mountroot) {
+ 			error = (*vfsp->vfc_mountroot)(mp, rootvp, ctx);
+ 		} else {
 diff --git a/config/MASTER b/config/MASTER
 index 1f640c875f7f..337090166355 100644
 --- a/config/MASTER
@@ -549,11 +1504,221 @@ index 585b897d9cd4..1fe1d9a8e8af 100644
  EXPORTS_FILES += $(TIGHTBEAM_EXPORTS)
  Private_OTHER_EXPORTS += $(TIGHTBEAM_EXPORTS)
  endif
+diff --git a/iokit/Kernel/arm/StarbiteMali.cpp b/iokit/Kernel/arm/StarbiteMali.cpp
+index f2d31a7e55f2..aea6bc4aae47 100644
+--- a/iokit/Kernel/arm/StarbiteMali.cpp
++++ b/iokit/Kernel/arm/StarbiteMali.cpp
+@@ -139,6 +139,8 @@ struct sbm_bo {
+ 	uint64_t dying;                         /* closed by its owner: it goes once this chain is done (the queue); 0 = live */
+ 	bool unmapped;                          /* out of AS1 already; its pages go once chain `freeing` is done */
+ 	uint64_t freeing;
++	uintptr_t held;                         /* vayu_mem_guard=1: the contiguous surface whose pages this buffer
++	                                         * keeps (sweet_surface_contig_pin), 0 = none */
+ };
+ 
+ /*
+@@ -436,6 +438,12 @@ StarbiteMaliUserClient::closeBO(sbm_bo *bo)
+ 		}
+ 	}
+ 	OSSafeReleaseNULL(bo->mem);
++#if defined(ARM64_BOARD_CONFIG_VAYU)
++	if (bo->held != 0) {
++		sweet_surface_contig_unpin(bo->held);   /* vayu_mem_guard=1: the run's pages may go now */
++		bo->held = 0;
++	}
++#endif
+ 	bo->va = 0;
+ 	bo->pages = 0;
+ 	bo->surface = 0;
+@@ -612,9 +620,23 @@ StarbiteMaliUserClient::importSurface(sbm_surface *a)
+ 		sbm_va_free(va, a->size);
+ 		return kIOReturnVMError;
+ 	}
++	uintptr_t held = 0;             /* vayu_mem_guard=1: the run this buffer keeps (SweetSurface.h) */
++#if defined(ARM64_BOARD_CONFIG_VAYU)
++	/*
++	 * vayu_mem_guard=1: the surface's own free() runs as soon as its last client lets go of it, and this buffer
++	 * maps its pages until it is closed -- so the run is pinned here and let go in closeBO(), after the unmap.
++	 */
++	if (!sweet_surface_contig_pin(s)) {
++		s->memory->complete();
++		s->release();
++		sbm_va_free(va, a->size);
++		return kIOReturnNoResources;
++	}
++	held = s->contigVA;
++#endif
+ 	s->memory->retain();
+ 	fBos[handle - 1] = (sbm_bo){ .mem = s->memory, .map = NULL, .va = va, .pages = pages,
+-		                     .surface = a->surface };
++		                     .surface = a->surface, .held = held };
+ 	sbm_count_pages(&fBos[handle - 1], 1);
+ 	a->handle = handle;
+ 	s->release();
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index 1b64e49811f4..bb0d1614ecde 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -12,6 +12,26 @@
+ #include <IOKit/pwr_mgt/IOPMPowerSource.h>
+ #include <libkern/c++/OSCollectionIterator.h>
+ #include <pexpert/pexpert.h>
++#if defined(ARM64_BOARD_CONFIG_VAYU)
++/*
++ * bsd/dev/vayu_battery.c (vayu_battery27=1) reads the PM8150B's charger and fuel gauge and calls this with every
++ * reading; the service publishes it. Until then the service publishes what it always did (100 %, on a charger, not
++ * charging: the static fallback of start()). The structure is bsd/sys/hakios.input.h's, which an IOKit file does not
++ * see (as on the 8796 line, iokit/Kernel/hakios.battery.cpp:19-35).
++ */
++struct hakios_battery_state {
++	uint32_t size;
++	int32_t percent_hundredths;
++	int32_t voltage_uv;
++	int32_t current_ua;             /* more than 0 while the battery takes charge */
++	int32_t temperature_hundredths; /* of a degree Celsius */
++	int32_t present, external, status;
++	int32_t charge_uah, full_uah, design_uah, cycles;
++	int32_t usb_type;
++	int32_t usb_voltage_uv, usb_current_ua;
++};
++extern "C" void HakiosBatteryReport(const void *state, unsigned size);
++#endif
+ #if defined(ARM64_BOARD_CONFIG_HEROLTE)
+ /* bsd/dev/herolte_battery.c: MAX77854 fuel gauge, read-only. */
+ extern "C" int herolte_fg_init(void);
+@@ -38,11 +58,15 @@ public:
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void free(void) APPLE_KEXT_OVERRIDE;
++#if defined(ARM64_BOARD_CONFIG_VAYU)
++	void reportVayu(const struct hakios_battery_state *b);  /* bsd/dev/vayu_battery.c: HakiosBatteryReport() */
++#endif
+ private:
+ 	IOWorkLoop *fLoop;
+ 	IOTimerEventSource *fTimer;
+ 	bool fTimerAdded, fRunning, fReal;
+ 	int fLastMode;
++	int fTemperatureHundredths;
+ 	void putNumber(const char *key, UInt32 value);
+ 	void putBool(const char *key, bool value);
+ 	void publish(unsigned percent, unsigned mv, int ma, bool external,
+@@ -55,6 +79,10 @@ private:
+ };
+ OSDefineMetaClassAndStructors(SweetBattery, IOPMPowerSource);
+ 
++#if defined(ARM64_BOARD_CONFIG_VAYU)
++static SweetBattery *vayuBattery;       /* the registered service the driver's readings go to */
++#endif
++
+ bool
+ SweetBattery::init(OSDictionary *dictionary)
+ {
+@@ -67,6 +95,7 @@ SweetBattery::init(OSDictionary *dictionary)
+ 	fLoop = NULL;
+ 	fTimer = NULL;
+ 	fTimerAdded = fRunning = fReal = false;
++	fTemperatureHundredths = 2500;  /* 25 C: what this service publishes while nothing measures it */
+ 	if (dictionary) {
+ 		OSCollectionIterator *it = OSCollectionIterator::withCollection(dictionary);
+ 		if (!it) {
+@@ -137,8 +166,8 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+ 	putNumber("AppleRawMaxCapacity", BATTERY_DESIGN_MAH);
+ 	putNumber("DesignCapacity", BATTERY_DESIGN_MAH);
+ 	putNumber("InstantAmperage", (UInt32)ma);
+-	/* iOS battery convention: centidegrees C; fixed 25 C, NOT measured. */
+-	putNumber("Temperature", 2500);
++	/* iOS battery convention: centidegrees C; 25 C unless a driver measured it (reportVayu). */
++	putNumber("Temperature", (UInt32)fTemperatureHundredths);
+ 	putBool("SweetBatteryHardwareSampleValid", measured);
+ 	putBool("SweetBatteryCurrentValid", currentValid);
+ 	putBool("SweetBatterySOCEstimated", measured);
+@@ -343,6 +372,9 @@ SweetBattery::start(IOService *provider)
+ 	fReal = real == 1 && sweet_spmi_init() == 0;
+ #endif
+ 	/* Publish a complete source BEFORE registerService wakes powerd. */
++#if defined(ARM64_BOARD_CONFIG_VAYU)
++	vayuBattery = this;     /* from the first report on, the readings of bsd/dev/vayu_battery.c are the source's */
++#endif
+ 	poll();
+ 	if (fReal) {
+ 		fLoop = IOWorkLoop::workLoop();
+@@ -393,4 +425,59 @@ SweetBattery::free(void)
+ 	OSSafeReleaseNULL(fLoop);
+ 	IOPMPowerSource::free();
+ }
++#if defined(ARM64_BOARD_CONFIG_VAYU)
++/*
++ * bsd/dev/vayu_battery.c's reading (vayu_battery27=1): the PM8150B's fuel gauge and charger, which that driver reads
++ * every 0.5 s and hands over only when what iOS shows changes (or every 5 s). Battery installed, the charge, the
++ * voltage and the current are its; a charger that is in makes the source external, and charging is the charger's own
++ * state (POWER_SUPPLY_STATUS_CHARGING), not a current's sign. The charges in mAh stay this file's design capacity:
++ * the DSP's learnt full charge has no 12377 port. One caller at a time (that driver's poll thread).
++ */
++void
++SweetBattery::reportVayu(const struct hakios_battery_state *b)
++{
++	int percent = (b->percent_hundredths + 50) / 100;
++	bool external = b->external != 0;
++	bool charging = external && b->status == 1;             /* POWER_SUPPLY_STATUS_CHARGING */
++	bool full = external && (b->status == 4 || percent >= 100);
++
++	if (percent < 0) {
++		percent = 0;
++	} else if (percent > 100) {
++		percent = 100;
++	}
++	if (b->temperature_hundredths != 0) {                   /* (0: the driver does not know one) */
++		fTemperatureHundredths = b->temperature_hundredths;
++	}
++	publish((unsigned)percent, (unsigned)(b->voltage_uv / 1000), b->current_ua / 1000, external, external,
++	    charging, full, true, true);
++}
++
++extern "C" void
++HakiosBatteryReport(const void *state, unsigned size)
++{
++	const struct hakios_battery_state *b = (const struct hakios_battery_state *)state;
++
++	if (b == NULL || size != sizeof(struct hakios_battery_state) || b->size != sizeof(struct hakios_battery_state)) {
++		static bool said;
++
++		if (!said) {
++			said = true;
++			IOLog("SWEET BATTERY: vayu_battery27: the state is %u bytes, not %lu: bsd/sys/hakios.input.h and "
++			    "this file disagree\n", size, sizeof(struct hakios_battery_state));
++		}
++		return;
++	}
++	if (vayuBattery == NULL) {
++		static bool waiting;
++
++		if (!waiting) {
++			waiting = true;
++			IOLog("SWEET BATTERY: vayu_battery27: the power source is not up yet; the reading waits\n");
++		}
++		return;
++	}
++	vayuBattery->reportVayu(b);
++}
++#endif /* ARM64_BOARD_CONFIG_VAYU */
+ #endif /* ARM64_BOARD_CONFIG_SWEET || ARM64_BOARD_CONFIG_HEROLTE */
 diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
-index 7a10982a32c8..f4b4d2d8248b 100644
+index 7a10982a32c8..d745153b086b 100644
 --- a/iokit/Kernel/arm/SweetCPU.cpp
 +++ b/iokit/Kernel/arm/SweetCPU.cpp
-@@ -30,6 +30,20 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+@@ -2,6 +2,11 @@
+  * Shared IOCPU bring-up from the SWEET donor. A5XELTE currently selects
+  * only its Cortex-A53 boot CPU and uses its own GICv2 self-IPI path.
+  * Donor secondary-CPU PSCI and suspend paths are not enabled on A5XELTE.
++ *
++ * VAYU: vayu_sleep_safe=1 (0, the default: every line of this file behaves as it did) makes the system sleep's CPU
++ * teardown answer instead of panicking. vayu has no CPU suspend and no resume, so the sleep itself is refused in
++ * SweetPlatformExpert::sleepKernel() (no IOCPUSleepKernel); haltCPU() then suspends nothing, quiesceCPU() parks a CPU
++ * that got that far in WFE, and initCPU(false) comes up as a boot does. No PSCI, no PMIC, no GIC, no MMIO either way.
+  */
+ #include <pexpert/arm64/board_config.h>
+ 
+@@ -30,6 +35,33 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
  /* Free page in the first DRAM bank, below the loader log page 0x8ffff000. */
  #define HEROLTE_SMP_TRAMPOLINE_PA 0x8fffe000u
  #endif
@@ -564,17 +1729,30 @@ index 7a10982a32c8..f4b4d2d8248b 100644
 +extern "C" void vayu_smp_cpu_running(unsigned int logical);
 +extern "C" void vayu_smp_report(void);
 +extern "C" void vayu_smp_selftest(void);
-+/* K2b: a secondary's checkpoints while it is waited for (psci_smp.h enum vayu_arrival; keep these the same) */
++/* A-K2b: a secondary's checkpoints while it is waited for (psci_smp.h enum vayu_arrival; keep these the same) */
 +extern "C" int vayu_smp_arrival(unsigned int logical);
 +extern "C" const char *vayu_smp_checkpoint_name(unsigned int logical);
 +#define VAYU_ARRIVAL_NEVER      1
 +#define VAYU_ARRIVAL_GONE       2
 +#define VAYU_ARRIVAL_PARKED     3
++
++/* bsd/dev/vayu_board.c: a vayu boot argument, false when it is absent or 0 */
++extern "C" bool vayu_arg(const char *name);
++
++/*
++ * vayu_sleep_safe=1 (0, the default: a sleep panics here exactly as it did). Asked by the three methods below, by
++ * SweetPlatformExpert::sleepKernel() and by osfmk/arm64/cpu.c's cpu_sleep().
++ */
++extern "C" bool
++vayu_sleep_safe(void)
++{
++	return vayu_arg("vayu_sleep_safe");
++}
 +#endif
  #if defined(A5XELTE)
  extern "C" void a5xelte_send_self_ipi(void);
  extern "C" void a5xelte_send_ipi(unsigned int logical);
-@@ -79,6 +93,7 @@ class SweetCPU;
+@@ -79,6 +111,7 @@ class SweetCPU;
  static SweetCPU *sweet_cpus[MAX_CPUS];
  static uint32_t sweet_cpus_registered;
  
@@ -582,7 +1760,7 @@ index 7a10982a32c8..f4b4d2d8248b 100644
  /* SMCCC 1.0: x0 is the signed PSCI result; do not assume x1-x17 survive. */
  static int32_t
  sweet_psci_cpu_on(uint64_t target, uint64_t entry, uint64_t context)
-@@ -92,6 +107,7 @@ sweet_psci_cpu_on(uint64_t target, uint64_t entry, uint64_t context)
+@@ -92,6 +125,7 @@ sweet_psci_cpu_on(uint64_t target, uint64_t entry, uint64_t context)
  	    "x14", "x15", "x16", "x17", "cc", "memory");
  	return (int32_t)x0;
  }
@@ -590,7 +1768,7 @@ index 7a10982a32c8..f4b4d2d8248b 100644
  
  class SweetCPU : public IOCPU {
  	OSDeclareDefaultStructors(SweetCPU);
-@@ -157,6 +173,17 @@ SweetCPU::start(IOService *provider)
+@@ -157,6 +191,17 @@ SweetCPU::start(IOService *provider)
  		panic(CPU_PORT_NAME " CPU: unsupported topology cpu=%u mpidr=0x%x count=%u",
  		    cpu->cpu_id, cpu->phys_id, topology->num_cpus);
  	}
@@ -608,7 +1786,7 @@ index 7a10982a32c8..f4b4d2d8248b 100644
  #else
  	/* SWEET MPIDR Aff1 = core: 0x000-0x500 A55, 0x600/0x700 A76. */
  	if (cpu->phys_id > 0x700 || ((cpu->phys_id & 0xff) != 0 && !(SWEET_AFF0_CORES && cpu->phys_id < 8)) ||
-@@ -174,6 +201,8 @@ SweetCPU::start(IOService *provider)
+@@ -174,6 +219,8 @@ SweetCPU::start(IOService *provider)
  #else
  	cpuName = OSSymbol::withCStringNoCopy("Cortex-A53");
  #endif
@@ -617,7 +1795,7 @@ index 7a10982a32c8..f4b4d2d8248b 100644
  #else
  	cpuName = OSSymbol::withCStringNoCopy("Kryo 470");
  #endif
-@@ -224,6 +253,9 @@ SweetCPU::startAll(void *arg __unused, wait_result_t result __unused)
+@@ -224,6 +271,9 @@ SweetCPU::startAll(void *arg __unused, wait_result_t result __unused)
  	PE_parse_boot_argn("cpus", &requested, sizeof(requested));
  	IOLog(CPU_PORT_NAME " CPU: requested=%u selected=%u (limit=%u)\n",
  	    requested, topology->num_cpus, SWEET_SMP_MAX_CPUS);
@@ -627,7 +1805,7 @@ index 7a10982a32c8..f4b4d2d8248b 100644
  
  	uint64_t deadline;
  	nanoseconds_to_deadline(10 * NSEC_PER_SEC, &deadline);
-@@ -238,18 +270,49 @@ SweetCPU::startAll(void *arg __unused, wait_result_t result __unused)
+@@ -238,18 +288,49 @@ SweetCPU::startAll(void *arg __unused, wait_result_t result __unused)
  		}
  		IOSleep(1);
  	}
@@ -683,13 +1861,13 @@ index 7a10982a32c8..f4b4d2d8248b 100644
  		SweetCPU *cpu = __atomic_load_n(&sweet_cpus[i], __ATOMIC_ACQUIRE);
  		/* xnu-11417: processor_start from IOKit is a no-op (KERN_FAILURE) and
  		 * ml_processor_register leaves booting to us on these boards
-@@ -259,9 +322,32 @@ SweetCPU::startAll(void *arg __unused, wait_result_t result __unused)
+@@ -259,9 +340,32 @@ SweetCPU::startAll(void *arg __unused, wait_result_t result __unused)
  		nanoseconds_to_deadline(5 * NSEC_PER_SEC, &deadline);
  		while (__atomic_load_n(&cpu->initialized, __ATOMIC_ACQUIRE) == 0 ||
  		    !sweet_cpu_signal_is_enabled(i)) {
 +#if defined(VAYU)
 +			/*
-+			 * K2b: how far it has come (each checkpoint said as it is seen, so the loader's log has it even if
++			 * A-K2b: how far it has come (each checkpoint said as it is seen, so the loader's log has it even if
 +			 * this CPU is never heard of again). One with no checkpoint at all in vayu_smp_arrive_ms never ran
 +			 * kernel code: it is given up and the way back is open (fail-safe). One that did start stays a CPU
 +			 * that may run: the timeout's panic below, and the way back refuses (fail-closed).
@@ -716,7 +1894,7 @@ index 7a10982a32c8..f4b4d2d8248b 100644
  				panic(CPU_PORT_NAME " CPU: cpu=%u startup timeout (reset/MMU/GIC/SGI)", i);
  			}
  			IOSleep(1);
-@@ -272,7 +358,7 @@ SweetCPU::startAll(void *arg __unused, wait_result_t result __unused)
+@@ -272,7 +376,7 @@ SweetCPU::startAll(void *arg __unused, wait_result_t result __unused)
  		/* Both clusters must see one counter: the boot CPU reads it just after
  		 * the secondary did, so vct_lag is small and positive unless the
  		 * firmware gave the cluster its own CNTVOFF. */
@@ -725,7 +1903,7 @@ index 7a10982a32c8..f4b4d2d8248b 100644
  			uint64_t vct = __builtin_arm_rsr64("CNTVCT_EL0");
  			uint64_t pct = __builtin_arm_rsr64("CNTPCT_EL0");
  			IOLog(CPU_PORT_NAME " CPU: cpu=%u midr=0x%llx ctr=0x%llx vct_lag=%lld pct_lag=%lld\n",
-@@ -288,6 +374,9 @@ SweetCPU::startAll(void *arg __unused, wait_result_t result __unused)
+@@ -288,6 +392,9 @@ SweetCPU::startAll(void *arg __unused, wait_result_t result __unused)
  	ml_set_max_cpus(topology->max_cpu_id + 1);
  	IOLog(CPU_PORT_NAME " CPU: %u/%u CPUs initialized, SGI1 verified\n",
  	    topology->num_cpus, topology->num_cpus);
@@ -735,7 +1913,22 @@ index 7a10982a32c8..f4b4d2d8248b 100644
  #if defined(STARLTE) || defined(FRANKEL)
  	/* core power-down in idle: nothing unless sweetc2 or sweetc2dry (osfmk/arm64/sweet_c2.c) */
  	sweet_c2_start();
-@@ -329,6 +418,10 @@ SweetCPU::initCPU(bool boot)
+@@ -324,11 +431,25 @@ void
+ SweetCPU::initCPU(bool boot)
+ {
+ 	if (!boot) {
++#if defined(VAYU)
++		/*
++		 * vayu has no resume: the CPU comes up the way a boot does, and the line says this was a resume. Nothing of
++		 * a sleep is restored, because on vayu a sleep has nothing to save.
++		 */
++		if (vayu_sleep_safe()) {
++			kprintf("VAYU SLEEP: cpu=%u resume with no vayu resume path (vayu_sleep_safe=1)\n",
++			    getCPUNumber());
++		} else
++#endif /* VAYU */
+ 		panic(CPU_PORT_NAME " CPU: cpu=%u resume is not implemented", getCPUNumber());
+ 	}
  	assert(cpu_number() == (int)getCPUNumber());
  
  	ml_broadcast_cpu_event(CPU_BOOTED, getCPUNumber());
@@ -746,7 +1939,7 @@ index 7a10982a32c8..f4b4d2d8248b 100644
  
  	/* Secondary startup runs at splsched: queue the self-IPI and return.
  	 * startAll waits for its delivery after the startup thread unmasks IRQs.
-@@ -375,6 +468,12 @@ SweetCPU::signalCPU(IOCPU *target)
+@@ -375,6 +496,12 @@ SweetCPU::signalCPU(IOCPU *target)
  	}
  	/* Use the TARGET affinity, including Aff1, never the sender's MPIDR. */
  	uint64_t mpidr = topology->cpus[logical].phys_id;
@@ -759,7 +1952,7 @@ index 7a10982a32c8..f4b4d2d8248b 100644
  	unsigned int aff0 = mpidr & 0xff;
  	if (aff0 >= 16) {
  		panic(CPU_PORT_NAME " CPU: SGI target requires unsupported range selector");
-@@ -386,6 +485,7 @@ SweetCPU::signalCPU(IOCPU *target)
+@@ -386,6 +513,7 @@ SweetCPU::signalCPU(IOCPU *target)
  	__builtin_arm_dsb(DSB_ISHST);
  	__builtin_arm_wsr64("ICC_SGI1R_EL1", sgi);
  	__builtin_arm_isb(ISB_SY);
@@ -767,7 +1960,7 @@ index 7a10982a32c8..f4b4d2d8248b 100644
  #endif
  }
  
-@@ -396,6 +496,9 @@ SweetCPU::startCPU(vm_offset_t start_paddr, vm_offset_t arg_paddr)
+@@ -396,6 +524,9 @@ SweetCPU::startCPU(vm_offset_t start_paddr, vm_offset_t arg_paddr)
  	/* cpu_start() passes NULL,NULL: x20/x21 are set by LowResetVectorBase. */
  #if defined(A5XELTE)
  	if (start_paddr != 0 || arg_paddr != 0 || cpu->phys_id == A5XELTE_BOOT_MPIDR ||
@@ -777,7 +1970,7 @@ index 7a10982a32c8..f4b4d2d8248b 100644
  #else
  	if (start_paddr != 0 || arg_paddr != 0 || cpu->phys_id == 0 ||
  #endif
-@@ -438,6 +541,9 @@ SweetCPU::startCPU(vm_offset_t start_paddr, vm_offset_t arg_paddr)
+@@ -438,6 +569,9 @@ SweetCPU::startCPU(vm_offset_t start_paddr, vm_offset_t arg_paddr)
  		starlte_m3_pmu_defaults();
  	}
  	int32_t rc = sweet_psci_cpu_on(target, entry, getCPUNumber());
@@ -787,50 +1980,166 @@ index 7a10982a32c8..f4b4d2d8248b 100644
  #else
  	int32_t rc = sweet_psci_cpu_on(cpu->phys_id, entry, getCPUNumber());
  #endif
+@@ -452,12 +586,40 @@ SweetCPU::startCPU(vm_offset_t start_paddr, vm_offset_t arg_paddr)
+ void
+ SweetCPU::quiesceCPU(void)
+ {
++#if defined(VAYU)
++	/*
++	 * vayu_sleep_safe=1: a CPU that got this far is at splsched on its shutdown stack, and osfmk/kern/machine.c
++	 * processor_offline_intstack() panics ("zombie processor") if it comes back; vayu has nothing to switch it off
++	 * with either. Park it in WFE instead of the panic, as the way back to the loader parks a CPU PSCI refused to
++	 * switch off (osfmk/arm64/psci_smp.c:575, loader_return.c loader_fail_closed()). Nothing is written: no PSCI,
++	 * no MMIO, no GIC. The machine runs on the CPUs that did not get here.
++	 */
++	if (vayu_sleep_safe()) {
++		kprintf("VAYU SLEEP: cpu=%u quiesceCPU: parked in WFE, not powered off (vayu_sleep_safe=1)\n",
++		    getCPUNumber());
++		for (;;) {
++			__builtin_arm_wfe();
++		}
++	}
++#endif /* VAYU */
+ 	panic(CPU_PORT_NAME " CPU: CPU quiesce is not implemented");
+ }
+ 
+ void
+ SweetCPU::haltCPU(void)
+ {
++#if defined(VAYU)
++	/*
++	 * vayu_sleep_safe=1: IOCPUSleepKernel() (iokit/Kernel/IOCPU.cpp:306, :325) calls this for every CPU that runs,
++	 * then hands it to processor_sleep(). Suspend nothing and leave the CPU running: the sleep itself is refused in
++	 * SweetPlatformExpert::sleepKernel(), so this is only the way out for a caller that got past that.
++	 */
++	if (vayu_sleep_safe()) {
++		IOLog("VAYU SLEEP: cpu=%u haltCPU: nothing suspended, this CPU keeps running (vayu_sleep_safe=1)\n",
++		    getCPUNumber());
++		return;
++	}
++#endif /* VAYU */
+ 	panic(CPU_PORT_NAME " CPU: CPU halt/suspend is not implemented");
+ }
+ 
+diff --git a/iokit/Kernel/arm/SweetEntitlements.cpp b/iokit/Kernel/arm/SweetEntitlements.cpp
+index 618654192900..4824c7d5811f 100644
+--- a/iokit/Kernel/arm/SweetEntitlements.cpp
++++ b/iokit/Kernel/arm/SweetEntitlements.cpp
+@@ -11,6 +11,7 @@
+ #include <pexpert/arm64/board_config.h>
+ 
+ #if defined(SWEET)
++#include <pexpert/pexpert.h>            /* printf */
+ #include <IOKit/IOLib.h>
+ #include <libkern/c++/OSArray.h>
+ #include <libkern/c++/OSBoolean.h>
+@@ -180,5 +181,42 @@ sweet_entitlements_copy_object(const void *obj, const char *name)
+ 	}
+ 	return v;
+ }
++
++/*
++ * One line of the boot log (boot-arg vayu_sbx27_fix=1, sweet_amfi.c): what the signature
++ * of who grants under name, as the booleans, strings and arrays of strings these keys use.
++ * Eight values at most, and nothing is written for a key the signature does not carry.
++ */
++void
++sweet_entitlements_log(const void *obj, const char *name, const char *who)
++{
++	SweetEntitlements *ent = sweet_ent(obj);
++	if (ent == NULL || name == NULL) {
++		return;
++	}
++	OSObject *v = ent->dict->getObject(name);
++	if (v == NULL) {
++		return;
++	}
++	if (v == kOSBooleanTrue) {
++		printf("SWEET AMFI: %s: %s = true\n", who, name);
++		return;
++	}
++	OSString *s = OSDynamicCast(OSString, v);
++	if (s != NULL) {
++		printf("SWEET AMFI: %s: %s = %s\n", who, name, s->getCStringNoCopy());
++		return;
++	}
++	OSArray *a = OSDynamicCast(OSArray, v);
++	if (a == NULL) {
++		return;
++	}
++	printf("SWEET AMFI: %s: %s =", who, name);
++	for (unsigned int i = 0; i < a->getCount() && i < 8; i++) {
++		OSString *e = OSDynamicCast(OSString, a->getObject(i));
++		printf(" %s", e != NULL ? e->getCStringNoCopy() : "?");
++	}
++	printf("%s\n", a->getCount() > 8 ? " ..." : "");
++}
+ }
+ #endif /* SWEET */
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
-index 8424072ffe88..f8cdf6c2b74c 100644
+index 8424072ffe88..4c171a7212ce 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
 @@ -36,6 +36,7 @@
   */
  #include "SweetSurface.h"
  #include "hakios.sweetfb_frameinfo.h"   /* scion-kernel drivers/display/sweetfb, profiles/ios-27.copy */
-+#include "vayu_fb_rules.h"              /* VAYU (K5): the boot framebuffer's check, the layout, the SwapEnd length, CRC */
++#include "vayu_fb_rules.h"              /* VAYU : the boot framebuffer's check, the layout, the SwapEnd length, CRC */
  #if defined(ARM64_BOARD_CONFIG_STARLTE)
  #include "hakios.sweetfb_present.h"   /* sweetfb_nowait's state machine (scion-kernel drivers/display/sweetfb, fork_copy) */
  #endif
-@@ -53,6 +54,7 @@ extern "C" uint64_t a5xelte_power_pressed_at;   /* bsd/dev/a5xelte_keys.c */
+@@ -53,6 +54,8 @@ extern "C" uint64_t a5xelte_power_pressed_at;   /* bsd/dev/a5xelte_keys.c */
  #include <IOKit/IOLocks.h>
  #include <IOKit/IOWorkLoop.h>
  #include <IOKit/IOTimerEventSource.h>
++#include <IOKit/pwr_mgt/RootDomain.h>
 +#include <IOKit/IODeviceTreeSupport.h>
  #include <IOKit/system.h>
  #include <pexpert/pexpert.h>
  #include <pexpert/arm64/board_config.h>
-@@ -102,6 +104,10 @@ extern "C" unsigned long long starlte_touch_script_t0;         /* bsd/dev/starlt
+@@ -102,6 +105,10 @@ extern "C" unsigned long long starlte_touch_script_t0;         /* bsd/dev/starlt
  extern "C" void sweet_fb_trace_event(char what, uint32_t arg);
  /* every frame presented since boot (one thread counts): bsd/dev/starlte_touch.c prints it between the scripted input's steps */
  extern "C" { unsigned long long sweet_fb_frames_shown; }
 +#if defined(ARM64_BOARD_CONFIG_VAYU)
 +class SweetSurface;
-+static bool sweet_fb_vayu_gpu_ready(SweetSurface *s, bool for_cpu);  /* K8b, below */
++static bool sweet_fb_vayu_gpu_ready(SweetSurface *s, bool for_cpu);  /* A-K8b, below */
 +#endif
  
  extern "C" void
  sweet_fb_trace_event(char what, uint32_t arg)
-@@ -334,8 +340,9 @@ enum {
+@@ -334,8 +341,9 @@ enum {
  
  /* the shortest swap record taken: macOS 13 (Ventura) sends 0x468, iOS 16 0x46c, iPadOS 18 0x514; every
   * field read here (swap id 0x50 .. enabled mask 0x104, +0x48 on iPadOS 18) lies far inside it */
 -#define SWEET_FB_SWAP_REC_SIZE          0x400
 -#define SWEET_FB_SWAP_REC_MAX           0x600   /* iPadOS 18 sends 0x514 */
 +#define SWEET_FB_SWAP_REC_SIZE          VAYU_FB_REC_MIN         /* 0x400 */
-+/* iPadOS 18 sends 0x514, iOS 27 0x6e0 (kern_SwapEnd): the whole of it is kept (it was cut at 0x600 before K5) */
++/* iPadOS 18 sends 0x514, iOS 27 0x6e0 (kern_SwapEnd): the whole of it is kept (it was cut at 0x600 before A-K5) */
 +#define SWEET_FB_SWAP_REC_MAX           VAYU_FB_REC_KEEP        /* 0x800 */
  #define SWEET_FB_LAYERS                 4
  #define SWEET_FB_NOTIFY_TYPES           16      /* IOMFB 27: 0..11 (7 = relbuf info) */
  #define SWEET_FB_NOTIFY_RELBUF          7
-@@ -419,6 +426,7 @@ class AppleCLCD : public IOMobileFramebuffer {
+@@ -400,6 +408,18 @@ static uint32_t sweet_fb_swap_id(const uint8_t *rec);
+ #define SWEET_FB_LOGICAL_W              1125
+ #define SWEET_FB_LOGICAL_H              2436
+ #define SWEET_FB_FORMAT_BGRA            0x42475241
++#if defined(ARM64_BOARD_CONFIG_VAYU)
++/*
++ * vayu_fb_native_fix=1 (default 0): the panel's own 1080x2400 as the display (as sweetfb_native=1 does), and every frame
++ * of the whole display is mapped from its own size instead of from the presented size: the panel shows the centre of
++ * the frame, so a frame that is already the panel (what iOS 27 renders -- the ADT's disp0 canvas is 1080x2400,
++ * xnuloader/loader.c:5949-5951) lands on the panel 1:1. Without it the presented size's crop -- (1125-1080)/2 = 22 and
++ * (2436-2400)/2 = 18 -- is taken out of that frame and its right and bottom 22/18 pixels fall outside the panel (the
++ * black band, "UI 1058 of 1080", PHONE-RUNS.md:438). The same origin is what the MDP's zero-copy scanout crops
++ * (vayu_mdp_scanout) and what the digitizer maps onto (iokit/Kernel/arm/hid/SweetHID.cpp), so the three agree.
++ */
++static bool sweet_fb_panel_fix;
++#endif
+ 
+ class IOMobileFramebuffer : public IOService {
+ 	OSDeclareDefaultStructors(IOMobileFramebuffer);
+@@ -419,6 +439,7 @@ class AppleCLCD : public IOMobileFramebuffer {
  	static void vsyncFired(OSObject *owner, IOTimerEventSource *sender);
  
  public:
@@ -838,12 +2147,12 @@ index 8424072ffe88..f8cdf6c2b74c 100644
  	uint64_t      fPhys;
  	uint32_t      fWidth, fHeight, fRowBytes;
  	uint32_t      fLogicalW, fLogicalH;     /* size reported to userland */
-@@ -500,6 +508,22 @@ public:
+@@ -500,6 +521,25 @@ public:
  
  OSDefineMetaClassAndStructors(IOMobileFramebufferUserClient, IOUserClient);
  
 +#if defined(ARM64_BOARD_CONFIG_VAYU)
-+/* VAYU (K5), defined at the end of this file: the device tree's word on the framebuffer, the geometry for other
++/* VAYU , defined at the end of this file: the device tree's word on the framebuffer, the geometry for other
 + * drivers, and the boot-arg tests (vayu27=1 vayu_fbstat=N / vayu_fbtest=N) */
 +static void sweet_fb_vayu_compare_dt(IOService *provider, uint64_t base, uint32_t width, uint32_t height,
 +    uint32_t rowbytes, uint64_t bytes);
@@ -856,18 +2165,21 @@ index 8424072ffe88..f8cdf6c2b74c 100644
 +static void sweet_fb_vayu_config(AppleCLCD *fb);
 +static void sweet_fb_vayu_power(bool off);
 +static void sweet_fb_vayu_brightness(const uint8_t *rec, uint32_t size);
++static void sweet_fb_vayu_backlight(IOService *provider);
++static void sweet_fb_vayu_nosleep(IOService *provider);
++static void sweet_fb_vayu_panel_origin(const AppleCLCD *fb, uint32_t w, uint32_t h, uint32_t *x, uint32_t *y);
 +#endif
 +
  /* the panel's memory as start() found it, for hakios_fb_scanned() below */
  static uintptr_t sweet_fb_scan_base;
  static uint32_t sweet_fb_scan_width, sweet_fb_scan_height, sweet_fb_scan_rowbytes;
-@@ -522,6 +546,26 @@ AppleCLCD::start(IOService *provider)
+@@ -522,6 +562,26 @@ AppleCLCD::start(IOService *provider)
  	fHeight = A5XELTE_FB_HEIGHT;
  	fRowBytes = A5XELTE_FB_STRIDE;
  #else
 +#if defined(ARM64_BOARD_CONFIG_VAYU)
 +	/*
-+	 * VAYU (K5): the loader's hand-off is checked in full, in 64 bits, before anything is mapped: 32 bits a pixel,
++	 * VAYU : the loader's hand-off is checked in full, in 64 bits, before anything is mapped: 32 bits a pixel,
 +	 * sides of at most 8192, whole-pixel rows no shorter than the width, rowbytes * height without overflow and at most
 +	 * 256 MiB, no wrap past 2^64. No address is assumed: the panel's is whatever the loader says (0x9c000000 on the
 +	 * phone, the GOP's in QEMU). What the device tree says of it (disp0's canvas, /sweet-fbcon) is compared and logged.
@@ -888,7 +2200,25 @@ index 8424072ffe88..f8cdf6c2b74c 100644
  	fPhys = video.v_baseAddr;
  	fWidth = (uint32_t)video.v_width;
  	fHeight = (uint32_t)video.v_height;
-@@ -567,6 +611,14 @@ AppleCLCD::start(IOService *provider)
+@@ -533,6 +593,17 @@ AppleCLCD::start(IOService *provider)
+ 	}
+ 	int native = 0;
+ 	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
++#if defined(ARM64_BOARD_CONFIG_VAYU)
++	{
++		/* vayu_fb_native_fix=1: the panel is the display, and a frame of the display is taken whole (file's top) */
++		int fix = 0;
++		PE_parse_boot_argn("vayu_fb_native_fix", &fix, sizeof(fix));
++		sweet_fb_panel_fix = fix != 0;
++		if (sweet_fb_panel_fix) {
++			native = 1;
++		}
++	}
++#endif
+ 	fLogicalW = fWidth;
+ 	fLogicalH = fHeight;
+ #if defined(ARM64_BOARD_CONFIG_HEROLTE)
+@@ -567,6 +638,14 @@ AppleCLCD::start(IOService *provider)
  		PE_parse_boot_argn("sweetfb_gpu", &gpu, sizeof(gpu));
  		fGpu = gpu != 0;
  	}
@@ -903,7 +2233,21 @@ index 8424072ffe88..f8cdf6c2b74c 100644
  #elif !defined(ARM64_BOARD_CONFIG_A5XELTE)
  	if (!native && fWidth <= SWEET_FB_LOGICAL_W && fHeight <= SWEET_FB_LOGICAL_H) {
  		fLogicalW = SWEET_FB_LOGICAL_W;
-@@ -711,10 +763,16 @@ AppleCLCD::start(IOService *provider)
+@@ -575,6 +654,13 @@ AppleCLCD::start(IOService *provider)
+ #endif
+ 	fOffX = fScaled ? 0 : (int32_t)(fLogicalW - fWidth) / 2;
+ 	fOffY = fScaled ? 0 : (int32_t)(fLogicalH - fHeight) / 2;
++#if defined(ARM64_BOARD_CONFIG_VAYU)
++	if (sweet_fb_panel_fix) {
++		IOLog("SWEET FB: vayu_fb_native_fix=1: the panel %ux%u as the display (offset %d,%d); a frame of the display "
++		    "is mapped from its own size, so a %ux%u frame lands 1:1\n", fWidth, fHeight, fOffX, fOffY, fWidth,
++		    fHeight);
++	}
++#endif
+ 	fLock = IOLockAlloc();
+ 	fClients = OSArray::withCapacity(4);
+ 	/* The default surface must have the presented size (a mismatch left
+@@ -711,10 +797,18 @@ AppleCLCD::start(IOService *provider)
  #if defined(ARM64_BOARD_CONFIG_STARLTE)
  	sweet_fb_sbx = sweet_speed_flags();
  	hakios_s6e3ha8_init();
@@ -916,11 +2260,13 @@ index 8424072ffe88..f8cdf6c2b74c 100644
  	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH);
 +#if defined(ARM64_BOARD_CONFIG_VAYU)
 +	sweet_fb_vayu_start(this);
++	sweet_fb_vayu_backlight(provider);
++	sweet_fb_vayu_nosleep(provider);
 +#endif
  #if defined(ARM64_BOARD_CONFIG_A5XELTE)
  	IOLog("A5XELTE FB: requested %u Hz, effective %u Hz, copy timing %s\n",
  	    hz, 60 / fFlushTicks, fPerfLog ? "on" : "off");
-@@ -800,6 +858,11 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -800,6 +894,11 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  				}
  			}
  		}
@@ -932,7 +2278,7 @@ index 8424072ffe88..f8cdf6c2b74c 100644
  		sender->setTimeoutUS(SWEET_FB_VSYNC_US);
  		return;
  	}
-@@ -1072,6 +1135,11 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -1072,6 +1171,11 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  		sender->wakeAtTime(next);
  		return;
  	}
@@ -944,7 +2290,7 @@ index 8424072ffe88..f8cdf6c2b74c 100644
  #endif
  	sender->setTimeoutUS(SWEET_FB_VSYNC_US);
  }
-@@ -1282,6 +1350,9 @@ sweet_fb_copy_rows(uintptr_t dst, uint64_t dstStride, uintptr_t src, uint64_t sr
+@@ -1282,6 +1386,9 @@ sweet_fb_copy_rows(uintptr_t dst, uint64_t dstStride, uintptr_t src, uint64_t sr
  void
  AppleCLCD::swap(const uint8_t *rec, uint32_t size)
  {
@@ -954,7 +2300,7 @@ index 8424072ffe88..f8cdf6c2b74c 100644
  #if defined(ARM64_BOARD_CONFIG_STARLTE)
  	if (size >= 0x366) {
  		sweet_fb_swap_brightness(rec);
-@@ -1623,6 +1694,18 @@ AppleCLCD::present(const uint8_t *rec)
+@@ -1623,6 +1730,18 @@ AppleCLCD::present(const uint8_t *rec)
  		}
  	}
  
@@ -973,7 +2319,7 @@ index 8424072ffe88..f8cdf6c2b74c 100644
  	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
  		uint32_t id = get32(rec, 0x54 + sh + 4 * layer);
  		const uint8_t *a = rec + 0x64 + sh + 16 * layer;
-@@ -1646,6 +1729,12 @@ AppleCLCD::present(const uint8_t *rec)
+@@ -1646,6 +1765,12 @@ AppleCLCD::present(const uint8_t *rec)
  			OSSafeReleaseNULL(s);
  			continue;
  		}
@@ -986,7 +2332,30 @@ index 8424072ffe88..f8cdf6c2b74c 100644
  		uintptr_t src = s->kernelAddress();
  		uint32_t bpe = s->bytesPerElement ? s->bytesPerElement : 4;
  #if defined(ARM64_BOARD_CONFIG_STARLTE)
-@@ -1895,6 +1984,9 @@ AppleCLCD::present(const uint8_t *rec)
+@@ -1770,8 +1895,20 @@ AppleCLCD::present(const uint8_t *rec)
+ 			dx = dy = 0;
+ 		}
+ 		/* Logical (presented) display coordinates -> panel coordinates. */
+-		dx -= fOffX;
+-		dy -= fOffY;
++		int32_t ox = fOffX, oy = fOffY;
++#if defined(ARM64_BOARD_CONFIG_VAYU)
++		if (sweet_fb_panel_fix && !fScaled && sx == 0 && sy == 0 && dx == 0 && dy == 0 &&
++		    w == (int32_t)fLogicalW && h == (int32_t)fLogicalH && s->width >= fWidth && s->height >= fHeight) {
++			/* vayu_fb_native_fix=1: the frame is the whole display, so where the panel sits inside it is
++			 * decided by the frame's size and not by the presented size (sweet_fb_vayu_panel_origin). */
++			uint32_t px = 0, py = 0;
++			sweet_fb_vayu_panel_origin(this, s->width, s->height, &px, &py);
++			ox = (int32_t)px;
++			oy = (int32_t)py;
++		}
++#endif
++		dx -= ox;
++		dy -= oy;
+ 		if (dx < 0) {
+ 			sx -= dx;
+ 			w += dx;
+@@ -1895,6 +2032,9 @@ AppleCLCD::present(const uint8_t *rec)
  	if (copied != 0) {
  		hakios_exynos_cpufreq_frame();  /* the governor's frame boost; nothing without cpufreq_gov=1 */
  	}
@@ -996,7 +2365,7 @@ index 8424072ffe88..f8cdf6c2b74c 100644
  #endif
  	return copied;
  }
-@@ -2311,6 +2403,9 @@ IOMobileFramebufferUserClient::notify(uint32_t type, const uint64_t *values, uin
+@@ -2311,6 +2451,9 @@ IOMobileFramebufferUserClient::notify(uint32_t type, const uint64_t *values, uin
  	setAsyncReference64(ref, fPort, (mach_vm_address_t)fFunc[type], fRefcon[type], fTask);
  	sendAsyncResult64WithOptions(ref, kIOReturnSuccess, (io_user_reference_t *)values, count,
  	    kIOUserNotifyOptionCanDrop);
@@ -1006,7 +2375,7 @@ index 8424072ffe88..f8cdf6c2b74c 100644
  }
  
  static uint64_t sweet_fb_logged;        /* selectors already logged (< 64) */
-@@ -2338,19 +2433,44 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -2338,19 +2481,44 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  		outCount = 1;
  		break;
  	case kSweetFBSwapEnd: {
@@ -1018,7 +2387,7 @@ index 8424072ffe88..f8cdf6c2b74c 100644
 +		/*
 +		 * The record inband (<= 4096 bytes: every IOMFB so far) or as a descriptor (larger ones; read bounded): what
 +		 * vayu_fb_swap_len() takes, into a zeroed SWEET_FB_SWAP_REC_MAX record off the stack. iOS 27's 0x6e0 is kept
-+		 * whole (K5; before, inband past 0x600 was cut and a descriptor refused).
++		 * whole (A-K5; before, inband past 0x600 was cut and a descriptor refused).
 +		 */
 +		IOMemoryDescriptor *md = args->structureInputDescriptor;
 +		uint32_t take = 0;
@@ -1038,10 +2407,7 @@ index 8424072ffe88..f8cdf6c2b74c 100644
 +			memcpy(rec, args->structureInput, take);
 +		} else {
 +			ret = why == VAYU_FB_SWAP_OK ? kIOReturnNoMemory : kIOReturnBadArgument;
- 		}
--		uint32_t size = (uint32_t)args->structureInputSize;
--		if (size > sizeof(rec)) {
--			size = sizeof(rec);
++		}
 +		if (ret == kIOReturnSuccess) {
 +			fFB->swap(rec, take);
 +		} else {
@@ -1052,7 +2418,10 @@ index 8424072ffe88..f8cdf6c2b74c 100644
 +				    why == VAYU_FB_SWAP_SHORT ? "shorter than 0x400" : why == VAYU_FB_SWAP_LONG ? "longer than 0x4000" :
 +				    why == VAYU_FB_SWAP_BOTH ? "inband and a descriptor" : "no memory or the descriptor not read");
 +			}
-+		}
+ 		}
+-		uint32_t size = (uint32_t)args->structureInputSize;
+-		if (size > sizeof(rec)) {
+-			size = sizeof(rec);
 +		if (rec != NULL) {
 +			IOFreeData(rec, SWEET_FB_SWAP_REC_MAX);
  		}
@@ -1062,7 +2431,36 @@ index 8424072ffe88..f8cdf6c2b74c 100644
  		break;
  	}
  	case kSweetFBGetID:
-@@ -2449,6 +2569,9 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -2419,6 +2587,28 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 				IOLog("SWEET FB CAV: RequestPowerChange(%llu) at %llu ms: CA renders %s\n", args->scalarInput[0],
+ 				    up / 1000000ULL, off ? "at most 10 Hz from now on (display off)" : "on vsync");
+ 			}
++#if defined(ARM64_BOARD_CONFIG_VAYU)
++			{
++				/*
++				 * A-U3G1 (P7): the black screen was this -- "display off" at each SpringBoard crash, the panel
++				 * faded out (vsyncFired), the thumbnails black. Who asks is logged; vayu_fb_keepon=1 (off by
++				 * default) leaves the panel and the latest frame on when asked for off (the request is told so).
++				 */
++				static int keepon = -1;
++				char who[32];
++				if (keepon < 0) {
++					int v = 0;
++					PE_parse_boot_argn("vayu_fb_keepon", &v, sizeof(v));
++					keepon = v != 0;
++				}
++				proc_selfname(who, sizeof(who));
++				IOLog("SWEET FB: %s asks for the display %s%s\n", who, off ? "off" : "on",
++				    off && keepon ? ": ignored (vayu_fb_keepon=1)" : "");
++				if (off && keepon) {
++					break;
++				}
++			}
++#endif
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE)
+ 			int keep_on = 0;
+ 			if (off && PE_parse_boot_argn("a5fb_keep_on", &keep_on, sizeof(keep_on)) && keep_on) {
+@@ -2449,6 +2639,9 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  			}
  			IOLockUnlock(fFB->fLock);
  			IOLog("SWEET FB: display %s\n", off ? "off" : "on");
@@ -1072,13 +2470,13 @@ index 8424072ffe88..f8cdf6c2b74c 100644
  		}
  		break;
  #if defined(ARM64_BOARD_CONFIG_STARLTE)
-@@ -2585,9 +2708,1068 @@ IOMobileFramebufferUserClient::setProperties(OSObject *properties)
+@@ -2585,9 +2778,1300 @@ IOMobileFramebufferUserClient::setProperties(OSObject *properties)
  	return sweet_fb_set_properties("client", properties);
  }
  #endif
 +#if defined(ARM64_BOARD_CONFIG_VAYU)
 +/*
-+ * VAYU (K5, POCO X3 Pro): the display of xnu-12377, new work of this tree.
++ * VAYU (A-K5, POCO X3 Pro): the display of xnu-12377, new work of this tree.
 + *
 + * The panel (1080x2400, the vendor's j20s DSC video-mode panel) is lit by UEFI and scanned out by the MDP from the
 + * framebuffer the loader hands over in boot_args.Video (0x9c000000 on the phone; in QEMU the GOP's ramfb buffer). This
@@ -1086,11 +2484,10 @@ index 8424072ffe88..f8cdf6c2b74c 100644
 + * vayu_vsync.c read them, behind their own boot-args). What is added on this board:
 + *
 + *  - the hand-off checked before it is used (vayu_fb_check, start() above) and compared with the device tree;
-+ *  - the geometry for other drivers (touch, K7): vayu_fb_geometry() and the registry dictionary "HakiosDisplay";
++ *  - the geometry for other drivers (touch, A-K7): vayu_fb_geometry() and the registry dictionary "HakiosDisplay";
 + *  - with vayu27=1 only, two tests that make what is on the panel provable from the log alone (the owner may not be
 + *    in front of the phone):
 + *      vayu_fbstat=N   every N seconds (at most vayu_fbstat_lines=60 lines), and once at the start: the CRC-32 of the
-+ *                      panel's R, G, B bytes,
 + *                      how many pixels are lit / pure white, how many 32-pixel text rows of the framebuffer console have
 + *                      text in them, and the counters (SwapEnd calls, frames presented, vsync ticks, notifications).
 + *      vayu_fbtest=N   N test frames through IOMobileFramebuffer's own user client, as CoreAnimation sends them:
@@ -1102,6 +2499,17 @@ index 8424072ffe88..f8cdf6c2b74c 100644
 + *                      and a square that moves. Before the frames, the ABI checks of the selectors (sizes, display
 + *                      size, the refusals of a short, a long and a doubled record). The last frame stays up.
 + *    Neither writes anything but the framebuffer memory, and only vayu_fbtest draws.
++ *  - vayu_fb_native_fix=1 (default 0): the display is the panel's own 1080x2400 (as sweetfb_native=1), and a frame of
++ *    the whole display is mapped by its own size: the panel shows its centre, 1:1 for the canvas iOS 27 renders. The
++ *    MDP's scanout and the digitizer take their origin from the same rule (sweet_fb_vayu_panel_origin below); the
++ *    header's SWEET_FB_LOGICAL block says why the crop without it is 22/18.
++ *  - vayu_armbl=1 (B-EDR, default 0, needs vayu27=1): AppleARMBacklight, the built-in display's backlight as iOS 27's
++ *    brightness system looks for it (sweet_fb_vayu_backlight() below). A registry service only: it drives nothing.
++ *  - vayu_nosleep=1 (B-I27b, default 0, needs vayu27=1): the framebuffer holds the kernel's own "no idle sleep" driver
++ *    assertion (IOPMrootDomain::createPMAssertion, kIOPMDriverAssertionPreventSystemIdleSleepBit -- what IOMediaBSDClient
++ *    holds while a disk is open) for the whole run: this port has no system sleep, and p33b's run ended at ~690 s when
++ *    powerd, the display off, put the system to idle sleep ("systemPowerChange to 0x11"). The display still dims and
++ *    turns off as iOS decides; only system sleep is held off, as a bench phone on a cable is kept awake.
 + */
 +extern "C" bool vayu27_enabled(void);           /* bsd/dev/vayu_board.c */
 +extern "C" unsigned char iso_font[256 * 16];    /* osfmk/console/iso_font.c */
@@ -1133,6 +2541,24 @@ index 8424072ffe88..f8cdf6c2b74c 100644
 +	*off_x = fb->fOffX;
 +	*off_y = fb->fOffY;
 +	return 1;
++}
++
++/*
++ * Where the panel's first pixel is inside a frame of the whole display: the centre of the frame. With vayu_fb_native_fix
++ * that is worked out from the frame's own size, so the 1080x2400 canvas iOS 27 renders (the ADT's disp0 canvas) lands
++ * 1:1 whatever size is presented; the layout's (22, 18) -- the crop of the 1125x2436 presented size -- is only for a
++ * frame of that size. Without the fix the layout's offset is used, as before.
++ */
++static void
++sweet_fb_vayu_panel_origin(const AppleCLCD *fb, uint32_t w, uint32_t h, uint32_t *x, uint32_t *y)
++{
++	if (sweet_fb_panel_fix && w >= fb->fWidth && h >= fb->fHeight) {
++		*x = (w - fb->fWidth) / 2;
++		*y = (h - fb->fHeight) / 2;
++		return;
++	}
++	*x = fb->fOffX > 0 ? (uint32_t)fb->fOffX : 0;
++	*y = fb->fOffY > 0 ? (uint32_t)fb->fOffY : 0;
 +}
 +
 +static bool
@@ -1252,9 +2678,11 @@ index 8424072ffe88..f8cdf6c2b74c 100644
 +sweet_fb_vayu_diff(AppleCLCD *fb, SweetSurface *s, uintptr_t px, uint32_t k, uint32_t crc_was)
 +{
 +	uint32_t n = 0, x0 = UINT32_MAX, y0 = UINT32_MAX, x1 = 0, y1 = 0, fx = 0, fy = 0, fp = 0, fs = 0, rows = 0, last_row = 0;
++	uint32_t cx = 0, cy = 0;
 +
++	sweet_fb_vayu_panel_origin(fb, s->width, s->height, &cx, &cy);
 +	for (uint32_t y = 0; y < fb->fHeight; y++) {
-+		const uint32_t *src = (const uint32_t *)(px + (uint64_t)(y + fb->fOffY) * s->bytesPerRow + (uint64_t)fb->fOffX * 4);
++		const uint32_t *src = (const uint32_t *)(px + (uint64_t)(y + cy) * s->bytesPerRow + (uint64_t)cx * 4);
 +		bool row_differs = false;
 +		memcpy(sweet_fb_vayu_row, (const void *)(fb->fPixels + (uint64_t)y * fb->fRowBytes), (size_t)fb->fWidth * 4);
 +		for (uint32_t x = 0; x < fb->fWidth; x++) {
@@ -1395,13 +2823,13 @@ index 8424072ffe88..f8cdf6c2b74c 100644
 +	return true;
 +}
 +
-+/* ---- K8b: the GPU's frames (fence-to-present) ------------------------------------------------------------- */
++/* ---- A-K8b: the GPU's frames (fence-to-present) ------------------------------------------------------------- */
 +
 +/*
 + * A surface the GPU draws into carries the last submission that named it (SweetSurface::gpuFence, HakiosGPU's SUBMIT).
 + * Before the display takes such a surface -- a flip (the MDP fetches it) or a copy (the CPU reads it) -- the GPU must be
 + * done with it: asked for up to vayu_gpu_present_ms (default 50) without a lock. Not done in time: the frame is not
-+ * shown (a half-drawn frame is not one), counted. For a copy the CPU's view is then refreshed (dc ivac, K8's
++ * shown (a half-drawn frame is not one), counted. For a copy the CPU's view is then refreshed (dc ivac, A-K8's
 + * GPU -> CPU half); a flip needs nothing more (the MDP reads memory, the GPU's CACHE_FLUSH event wrote it there).
 + */
 +extern "C" {
@@ -1450,12 +2878,13 @@ index 8424072ffe88..f8cdf6c2b74c 100644
 +/*
 + * vayu27=1 fb_zero=1 vayu_mdp=2 (default 0): a frame that is one layer, one physically contiguous surface below 4 GB
 + * of the presented size (sweet_surface_create_contig) with whole rects, is not copied: the CPU's writes are cleaned to
-+ * memory and VIG0 is pointed at the surface, cropped at the panel's offset (bsd/dev/vayu_mdp.c vayu_mdp_scanout). The
-+ * surface shown is held until the next flip is taken (the hardware may still fetch it); a frame that cannot be
-+ * flipped (another surface, a flip not taken) is copied into the boot framebuffer and VIG0 put back on it after the
-+ * copy. Userland's IOSurfaces are not contiguous today: until they are (U3G1), only the test's frames flip.
++ * memory and VIG0 is pointed at the surface, cropped at the panel's origin inside it (sweet_fb_vayu_panel_origin,
++ * bsd/dev/vayu_mdp.c vayu_mdp_scanout). The surface shown is held until the next flip is taken (the hardware may still
++ * fetch it); a frame that cannot be flipped (another surface, a flip not taken) is copied into the boot framebuffer and
++ * VIG0 put back on it after the copy. Userland's IOSurfaces are not contiguous today: until they are (A-U3G1), only the
++ * test's frames flip.
 + */
-+extern "C" bool vayu_mdp_scanout(uint64_t phys, uint32_t stride, uint32_t x, uint32_t y);
++extern "C" bool vayu_mdp_scanout(uint64_t phys, uint32_t stride, uint32_t src_w, uint32_t src_h, uint32_t x, uint32_t y);
 +extern "C" bool vayu_mdp_unscanout(void);
 +extern "C" void vayu_crumb(const char *format, ...) __printflike(1, 2);  /* vayu_crumb=1: bsd/sys/vayu_mdp.h */
 +extern "C" int vayu_crumb_level(void);
@@ -1492,16 +2921,22 @@ index 8424072ffe88..f8cdf6c2b74c 100644
 +		}
 +		return (uint64_t)fb->fWidth * fb->fHeight * 4;  /* (the GPU's frame is not done: nothing shown, nothing copied) */
 +	}
-+	bool fits = s != NULL && s->contigPA != 0 && whole && !fb->fScaled && s->width == fb->fLogicalW &&
-+	    s->height == fb->fLogicalH && s->bytesPerElement == 4 && s->offset == 0 && fb->fOffX >= 0 && fb->fOffY >= 0;
++	bool fits = s != NULL && s->contigPA != 0 && whole && !fb->fScaled && s->bytesPerElement == 4 && s->offset == 0 &&
++	    (sweet_fb_panel_fix ? s->width >= fb->fWidth && s->height >= fb->fHeight :
++	    s->width == fb->fLogicalW && s->height == fb->fLogicalH) && fb->fOffX >= 0 && fb->fOffY >= 0;
++	uint32_t cx = 0, cy = 0;
++	if (fits) {
++		sweet_fb_vayu_panel_origin(fb, s->width, s->height, &cx, &cy);
++	}
 +	if (crumbs) {
 +		vayu_crumb("fb_zero: %s; the CPU's lines out to memory\n", fits ? "one whole surface" : "does not fit: copied");
 +	}
 +	bool synced = fits && sweet_surface_sync_for_device(s);
 +	if (crumbs && fits) {
-+		vayu_crumb("fb_zero: %s; VIG0 at (%d,%d)\n", synced ? "synced" : "NOT synced", fb->fOffX, fb->fOffY);
++		vayu_crumb("fb_zero: %s; VIG0 at (%u,%u) of %ux%u\n", synced ? "synced" : "NOT synced", cx, cy, s->width,
++		    s->height);
 +	}
-+	bool taken = synced && vayu_mdp_scanout(s->contigPA, s->bytesPerRow, (uint32_t)fb->fOffX, (uint32_t)fb->fOffY);
++	bool taken = synced && vayu_mdp_scanout(s->contigPA, s->bytesPerRow, s->width, s->height, cx, cy);
 +	if (crumbs && synced) {
 +		vayu_crumb("fb_zero: the flip %s\n", taken ? "taken" : "NOT taken: copied");
 +	}
@@ -2111,6 +3546,201 @@ index 8424072ffe88..f8cdf6c2b74c 100644
 +	/* (returning ends the thread: thread_continue() terminates it) */
 +}
 +
++/* ---- vayu_nosleep=1: no system idle sleep while the run lasts (B-I27b) ------------------------------------------- */
++
++static void
++sweet_fb_vayu_nosleep(IOService *provider)
++{
++	uint32_t on = 0;
++	IOPMrootDomain *root;
++	IOPMDriverAssertionID id;
++
++	if (!PE_parse_boot_argn("vayu_nosleep", &on, sizeof(on)) || on == 0) {
++		return;
++	}
++	if (!vayu27_enabled()) {
++		IOLog("VAYU FB: vayu_nosleep=1 needs vayu27=1: no assertion\n");
++		return;
++	}
++	root = IOService::getPMRootDomain();
++	id = root != NULL ? root->createPMAssertion(kIOPMDriverAssertionPreventSystemIdleSleepBit,
++	    kIOPMDriverAssertionLevelOn, provider, "vayu-bench: no system sleep (vayu_nosleep=1)") : 0;
++	IOLog("VAYU FB: vayu_nosleep=1: %s\n", id != 0 ? "PreventSystemIdleSleep driver assertion held for the run" :
++	    "the assertion could NOT be made");
++}
++
++/* ---- vayu_armbl=1: AppleARMBacklight for iOS 27's brightness system (B-EDR) ------------------------------------- */
++
++/*
++ * backboardd's CoreBrightness (24A446) makes the built-in display's module only for a backlight it finds:
++ * -[CBDisplayContaineriOS findBacklight] matches IOPropertyMatch {backlight-control: true} and takes the first service
++ * that IOObjectConformsTo "AppleARMBacklight"; -[... setupInternalModules] then creates CBDisplayModuleiOS, whose
++ * DisplayCreateWithCapabilitiesAndID calls CBEDRServerStartServer: dlopen libEDR, EDRServerStartService, which checks
++ * in com.apple.libEDR.Notification (the MachService backboardd's launchd plist declares) and gives it a MACH_RECV
++ * dispatch source. With no such service (P24..P26: "IOK backboardd: matching ...backlight-control... -> 0 found") the
++ * server never starts, launchd keeps the receive right, the queue fills, and every EDR call of CoreAnimation's waits out
++ * its 5 s timeout -- EDRGetDefaultMinScalingFactor under CA::EDRClient's lock, with the display thread waiting on that
++ * lock (reports/ios27-perf/edr-answer.md). iOS 16.5 on this phone, with the same service published by the k33 kernel
++ * (MiniIOMobileFramebuffer.cpp), logged "EDR - Local Port: ... (com.apple.libEDR.Notification)" (a5-data ipa2-live:4960).
++ *
++ * What DisplayCreateWithCapabilitiesAndID requires of the service (else it returns NULL; the rest has defaults):
++ * IODisplayParameters with brightness {min, max, value} (value 0 would start the display's factor at 0), and
++ * backlight-marketing-table, IOFixed nits read by CBIORegistryParser (IORegistryEntrySearchCFProperty: the service and
++ * its parents). An iPhone's driver takes the table from its /backlight node; this one is the shape of n104ap's (the
++ * 24A446 device tree's /backlight: 17 steps, 2.8 .. 650 nits) scaled to vayu_bright_nits, the panel's full scale the
++ * SwapEnd brightness above already assumes (default 500, a HYPOTHESIS there too).
++ * And backlight-calibration-parameters, {lMaxProduct, lMidProduct, lMinProduct, lMaxPanel, lMidPanel, lMinPanel} in
++ * IOFixed nits (-[CBBacklightNode getBacklightCalibrationParser:]): without it DisplayCreateWithCapabilitiesAndID takes
++ * a default path that reads the marketing table before it has loaded it (0x22b1305a4, ldr s2, [x8] with x8 NULL):
++ * backboardd died of it in p28a (SIGSEGV, far 0). An iPhone's driver makes the dictionary from its node's LmaxProduct /
++ * LmidProduct / LminProduct (n104ap: 650, 155, 2.8 nits: the table's last, middle and first steps) and the unit's
++ * calibration (syscfg BLCl); with no calibration here the panel's values are the product's: the table's steps again.
++ *
++ * The service drives nothing: what is set on it (CoreBrightness's DisplayBrightness and the like) is kept as a property
++ * and logged (the first 64 keys); no backlight driver, PMIC or pin is touched. The light stays with the SwapEnd path
++ * (vayu_wled=2) as before.
++ */
++class AppleARMBacklight : public IOService {
++	OSDeclareDefaultStructors(AppleARMBacklight);
++public:
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
++
++static uint32_t sweet_fb_vayu_bl_said;
++
++IOReturn
++AppleARMBacklight::setProperties(OSObject *properties)
++{
++	OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
++	char who[32] = "?";
++
++	if (dict == NULL) {
++		return kIOReturnBadArgument;
++	}
++	OSCollectionIterator *keys = OSCollectionIterator::withCollection(dict);
++	if (keys == NULL) {
++		return kIOReturnNoMemory;
++	}
++	proc_selfname(who, sizeof(who));
++	while (OSObject *next = keys->getNextObject()) {
++		const OSSymbol *key = OSDynamicCast(OSSymbol, next);
++		OSObject *value = key != NULL ? dict->getObject(key) : NULL;
++
++		if (value == NULL) {
++			continue;
++		}
++		if (sweet_fb_vayu_bl_said < 64) {
++			OSSerialize *s = OSSerialize::withCapacity(256);
++
++			sweet_fb_vayu_bl_said++;
++			IOLog("VAYU FB: AppleARMBacklight: %s sets %s = %.200s\n", who, key->getCStringNoCopy(),
++			    s != NULL && value->serialize(s) ? s->text() : value->getMetaClass()->getClassName());
++			OSSafeReleaseNULL(s);
++		}
++		if (key->isEqualTo("backlight-control") || key->isEqualTo("IODisplayParameters") ||
++		    key->isEqualTo("backlight-marketing-table") || key->isEqualTo("backlight-calibration-parameters")) {
++			continue;       /* (what CoreBrightness reads of the service stays as published) */
++		}
++		setProperty(key, value);
++	}
++	keys->release();
++	return kIOReturnSuccess;
++}
++
++/* n104ap's backlight-marketing-table (24A446's device tree, /backlight): IOFixed nits, 2.8 .. 650 */
++static const uint32_t sweet_fb_vayu_n104_table[] = {
++	0x2cccc, 0x8a666, 0x12281a, 0x20349e, 0x336478, 0x4bc480, 0x673a26, 0x82e186, 0x9b0000,
++	0xb979ba, 0xdd8f79, 0x1086897, 0x13b6e60, 0x1795e4c, 0x1c3cda9, 0x21d86f8, 0x28a0000,
++};
++
++static OSDictionary *
++sweet_fb_vayu_bl_param(uint32_t min, uint32_t max, uint32_t value)
++{
++	OSDictionary *d = OSDictionary::withCapacity(3);
++	const struct {
++		const char *key;
++		uint32_t v;
++	} kv[] = { { "min", min }, { "max", max }, { "value", value } };
++
++	for (unsigned i = 0; d != NULL && i < sizeof(kv) / sizeof(kv[0]); i++) {
++		OSNumber *n = OSNumber::withNumber(kv[i].v, 32);
++		if (n != NULL) {
++			d->setObject(kv[i].key, n);
++			n->release();
++		}
++	}
++	return d;
++}
++
++static void
++sweet_fb_vayu_backlight(IOService *provider)
++{
++	uint32_t on = 0, nits = 500;
++	uint32_t table[sizeof(sweet_fb_vayu_n104_table) / sizeof(sweet_fb_vayu_n104_table[0])];
++	const uint32_t n104_max = sweet_fb_vayu_n104_table[sizeof(table) / sizeof(table[0]) - 1];
++	AppleARMBacklight *bl;
++	OSDictionary *params, *brightness, *calibration;
++	OSData *data;
++
++	if (!PE_parse_boot_argn("vayu_armbl", &on, sizeof(on)) || on == 0) {
++		return;
++	}
++	if (!vayu27_enabled()) {
++		IOLog("VAYU FB: vayu_armbl=1 needs vayu27=1: no AppleARMBacklight\n");
++		return;
++	}
++	PE_parse_boot_argn("vayu_bright_nits", &nits, sizeof(nits));
++	if (nits == 0 || nits > 2000) {
++		nits = 500;
++	}
++	for (unsigned i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
++		table[i] = (uint32_t)((uint64_t)sweet_fb_vayu_n104_table[i] * (nits << 16) / n104_max);
++	}
++	params = OSDictionary::withCapacity(1);
++	brightness = sweet_fb_vayu_bl_param(0, 65536, 32768);
++	data = OSData::withBytes(table, sizeof(table));
++	calibration = OSDictionary::withCapacity(6);
++	for (unsigned i = 0; calibration != NULL && i < 6; i++) {
++		static const char *const keys[] = {
++			"lMaxProduct", "lMidProduct", "lMinProduct", "lMaxPanel", "lMidPanel", "lMinPanel",
++		};
++		const unsigned step[] = { sizeof(table) / sizeof(table[0]) - 1, sizeof(table) / sizeof(table[0]) / 2, 0 };
++		OSNumber *n = OSNumber::withNumber(table[step[i % 3]], 32);
++
++		if (n != NULL) {
++			calibration->setObject(keys[i], n);
++			n->release();
++		}
++	}
++	bl = OSTypeAlloc(AppleARMBacklight);
++	if (params == NULL || brightness == NULL || data == NULL || calibration == NULL || bl == NULL || !bl->init() ||
++	    !bl->attach(provider)) {
++		IOLog("VAYU FB: vayu_armbl=1: AppleARMBacklight could not be made\n");
++	} else {
++		params->setObject("brightness", brightness);
++		bl->setName("backlight");
++		bl->setProperty("backlight-control", kOSBooleanTrue);
++		bl->setProperty("IODisplayParameters", params);
++		bl->setProperty("backlight-marketing-table", data);
++		bl->setProperty("backlight-calibration-parameters", calibration);
++		bl->registerService();
++		IOLog("VAYU FB: vayu_armbl=1: AppleARMBacklight published under %s for iOS 27's brightness system (CoreBrightness "
++		    "and its libEDR server): %u marketing steps %u.%02u .. %u nits, calibration max/mid/min %u/%u/%u nits, "
++		    "brightness 32768 of 65536; it drives nothing\n",
++		    provider->getName(), (unsigned)(sizeof(table) / sizeof(table[0])), table[0] >> 16,
++		    (unsigned)(((uint64_t)(table[0] & 0xffff) * 100) >> 16), table[sizeof(table) / sizeof(table[0]) - 1] >> 16,
++		    table[sizeof(table) / sizeof(table[0]) - 1] >> 16, table[sizeof(table) / sizeof(table[0]) / 2] >> 16,
++		    table[0] >> 16);
++	}
++	OSSafeReleaseNULL(bl);
++	OSSafeReleaseNULL(calibration);
++	OSSafeReleaseNULL(data);
++	OSSafeReleaseNULL(brightness);
++	OSSafeReleaseNULL(params);
++}
++
 +static void
 +sweet_fb_vayu_start(AppleCLCD *fb)
 +{
@@ -2143,30 +3773,394 @@ index 8424072ffe88..f8cdf6c2b74c 100644
  uint64_t sweet_fb_first_present;
  /* the pointer layer's position (SweetHID's steering reads it; set by the STARLTE present path only) */
  volatile int32_t sweet_fb_cur_x, sweet_fb_cur_y;
+diff --git a/iokit/Kernel/arm/SweetMedia.cpp b/iokit/Kernel/arm/SweetMedia.cpp
+index 2b8bae7db91a..ff8be9c32d24 100644
+--- a/iokit/Kernel/arm/SweetMedia.cpp
++++ b/iokit/Kernel/arm/SweetMedia.cpp
+@@ -12,10 +12,22 @@
+  * UFS LUN the GPT lies on (64 GB phone: about 64 * 10^9 bytes; About rounds it to whole GB). The node is
+  * a plain IOService under the platform expert with "BSD Name" = disk0, "Size" and "Whole". It is not an
+  * IOMedia: DiskArbitration and the IOStorage matching never see it.
++ *
++ * VAYU (AO-mus27, boot-arg vayu_media27_fix=1, default 0). This phone's machine config defines
++ * ARM64_BOARD_CONFIG_SWEET and _VAYU, never _HEROLTE, so the body below did not exist in a vayu kernel,
++ * and no driver called it either: the registry has no disk0 there, MobileGestalt's NANDSize() answers -1,
++ * About reads "Capacity: 0 KB", and the media stack that asks the same question (the photo library's
++ * volume, the iTunes_Control volume of the media library) gets nothing. With vayu_media27_fix=1 --
++ * and only with it -- bsd/dev/vayu_ufs.c publishes the node after its devfs nodes are made, with the
++ * size of the logical unit the root partition (ufsroot) lies on, i.e. the same number herolte_ufs.c
++ * gives. Unset or 0: nothing is published on VAYU, exactly as before; other boards are unaffected
++ * (they publish as they always did). Read only in every case: the node is a registry entry, no storage
++ * path of ours is opened for it.
+  */
+ #include <pexpert/arm64/board_config.h>
+ 
+-#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++#if defined(ARM64_BOARD_CONFIG_HEROLTE) || defined(ARM64_BOARD_CONFIG_VAYU)
++#include <pexpert/pexpert.h>
+ #include <IOKit/IOService.h>
+ #include <IOKit/IOPlatformExpert.h>
+ #include <IOKit/IOLib.h>
+@@ -24,6 +36,19 @@
+ 
+ extern "C" void sweet_media_publish(uint64_t bytes);
+ 
++/* VAYU asks for the node by boot argument; the boards that had it keep it unconditionally. */
++static bool
++sweet_media_wanted(void)
++{
++#if defined(ARM64_BOARD_CONFIG_VAYU) && !defined(ARM64_BOARD_CONFIG_HEROLTE)
++	uint32_t on = 0;
++
++	return PE_parse_boot_argn("vayu_media27_fix", &on, sizeof(on)) && on != 0;
++#else
++	return true;
++#endif
++}
++
+ void
+ sweet_media_publish(uint64_t bytes)
+ {
+@@ -31,7 +56,7 @@ sweet_media_publish(uint64_t bytes)
+ 	IOService *platform = IOService::getPlatform();
+ 	IOService *disk;
+ 
+-	if (published || bytes == 0 || platform == NULL) {
++	if (published || bytes == 0 || platform == NULL || !sweet_media_wanted()) {
+ 		return;
+ 	}
+ 	disk = new IOService;
+@@ -57,4 +82,4 @@ sweet_media_publish(uint64_t bytes)
+ 	published = true;
+ 	IOLog("SWEET MEDIA: disk0 registered, Size %llu\n", bytes);
+ }
+-#endif /* ARM64_BOARD_CONFIG_HEROLTE */
++#endif /* ARM64_BOARD_CONFIG_HEROLTE || ARM64_BOARD_CONFIG_VAYU */
+diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+index 193845fce4f1..3c1930d70cbc 100644
+--- a/iokit/Kernel/arm/SweetPlatformExpert.cpp
++++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+@@ -2,6 +2,10 @@
+  * Minimal device-tree platform expert for Redmi Note 10 Pro (sweet).
+  * Uses XNU's normal platform, power-domain and nub initialization. Hardware
+  * interrupt and power-management services are supplied by separate drivers.
++ *
++ * VAYU: vayu_sleep_safe=1 (0, the default: every line of this file behaves as it did) refuses a system sleep in
++ * sleepKernel(), so IOPMrootDomain's request never reaches IOCPUSleepKernel() and the CPU halt it wants (SweetCPU has
++ * no vayu suspend) is never asked for. See sleepKernel() below for what the refusal is worth.
+  */
+ #include <pexpert/arm64/board_config.h>
+ 
+@@ -10,11 +14,16 @@
+ #include <IOKit/IODeviceTreeSupport.h>
+ #include <IOKit/IOLib.h>
+ 
++#if defined(VAYU)
++extern "C" bool vayu_sleep_safe(void);   /* iokit/Kernel/arm/SweetCPU.cpp: vayu_sleep_safe=1, false if 0 or absent */
++#endif
++
+ class SweetPlatformExpert : public IODTPlatformExpert {
+ 	OSDeclareDefaultStructors(SweetPlatformExpert);
+ 
+ public:
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void sleepKernel(void) APPLE_KEXT_OVERRIDE;
+ 	void processTopLevel(IORegistryEntry *root) APPLE_KEXT_OVERRIDE;
+ 	const char *deleteList(void) APPLE_KEXT_OVERRIDE;
+ 	const char *excludeList(void) APPLE_KEXT_OVERRIDE;
+@@ -42,6 +51,34 @@ SweetPlatformExpert::start(IOService *provider)
+ 	return true;
+ }
+ 
++/*
++ * vayu_sleep_safe=1 (0, the default: IOCPUSleepKernel() runs as it did): refuse the sleep here, before
++ * IOCPUSleepKernel() (iokit/Kernel/IOCPU.cpp:257) asks every running CPU to haltCPU() and then to quiesce.
++ * SweetCPU has neither a vayu suspend nor a resume, so a sleep that gets that far panics on the boot CPU, and the
++ * panic's way back to the loader (osfmk/arm64/psci_smp.c vayu_smp_stop_others()) answers for the CPUs that are still
++ * running: one of them not confirmed off and the loader does not get the machine back (loader_return.c
++ * loader_fail_closed(): a black phone, no reset). Refused, every CPU keeps running and the request leaves a line in
++ * the log instead. Nothing is written on this path: no PSCI, no PMIC, no GIC, no display, no flash.
++ */
++void
++SweetPlatformExpert::sleepKernel(void)
++{
++#if defined(VAYU)
++	if (vayu_sleep_safe()) {
++		static uint32_t refused;
++		uint32_t n = __atomic_add_fetch(&refused, 1, __ATOMIC_RELAXED);
++
++		/* an idle sleep is asked for again and again: the first few and then every 64th, not every one */
++		if (n <= 4 || (n & 63) == 0) {
++			IOLog("VAYU SLEEP: sleep #%u refused (vayu_sleep_safe=1): no IOCPUSleepKernel, every CPU keeps running\n",
++			    n);
++		}
++		return;
++	}
++#endif /* VAYU */
++	IOPlatformExpert::sleepKernel();
++}
++
+ const char *
+ SweetPlatformExpert::deleteList(void)
+ {
 diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
-index 36e4ef51b336..15ffb425dfec 100644
+index 36e4ef51b336..9080361aff84 100644
 --- a/iokit/Kernel/arm/SweetSurface.cpp
 +++ b/iokit/Kernel/arm/SweetSurface.cpp
-@@ -78,6 +78,12 @@ static uint32_t      sweet_surface_users[SWEET_SURFACE_MAX_ID];
+@@ -78,8 +78,242 @@ static uint32_t      sweet_surface_users[SWEET_SURFACE_MAX_ID];
  static uint32_t      sweet_surface_next_id = 1;
  static uint32_t      sweet_surface_creates_logged;
  static uint64_t      sweet_surface_wired;       /* bytes of buffer surfaces */
 +#if defined(ARM64_BOARD_CONFIG_VAYU)
-+/* K3's DMA contract (bsd/sys/vayu_dma_compat.h, osfmk/arm64/vayu_mem.c): not visible from iokit, so declared here */
++/* A-K3's DMA contract (bsd/sys/vayu_dma_compat.h, osfmk/arm64/vayu_mem.c): not visible from iokit, so declared here */
 +extern "C" kern_return_t vayu_dma_alloc_contig_below4g(vm_size_t size, vm_offset_t *va, uint64_t *pa);
++extern "C" bool vayu_surface_pool_enabled(void);
++extern "C" kern_return_t vayu_surface_pool_alloc(vm_size_t size, vm_offset_t *va, uint64_t *pa);
++extern "C" bool vayu_surface_pool_free(vm_offset_t va, vm_size_t size, uint32_t id);
++extern "C" void vayu_surface_pool_result(const char *caller, int pid, uint32_t id, uint32_t bytes, bool pooled, int result);
 +extern "C" void vayu_dma_free(vm_offset_t va, vm_size_t size);
 +extern "C" bool vayu_dma_sync_for_device(vm_offset_t va, vm_size_t len);
++/* vayu_mem_guard=1: the flag itself, the pool's per-slot count, and the GPU's own fences (bsd/dev/vayu_gpu_abi.c) */
++extern "C" bool vayu_mem_guard_enabled(void);
++extern "C" bool vayu_surface_pool_hold(vm_offset_t va);
++extern "C" void vayu_surface_pool_unhold(vm_offset_t va);
++extern "C" bool hakios_gpu_done(uint32_t fence);
 +#endif
++
  #define SWEET_SURFACE_WIRED_MAX         (1536ull << 20)
  
++#if defined(ARM64_BOARD_CONFIG_VAYU)
++/*
++ * vayu_mem_guard=1 (osfmk/arm64/vayu_mem.c): a contiguous surface's pages are the device's while a GPU buffer maps
++ * them, and this surface does not know: StarbiteMali's import has an IOMemoryDescriptor and drops its SweetSurface
++ * (importSurface), so free() here can run -- giving the run back to the pool, which clears it for the next owner --
++ * with the GPU still writing into it. Each GPU mapping therefore pins the run here with the fence it was mapped
++ * under; free() hands the run over parked instead of giving the pages back, and the last unpin gives them.
++ */
++#define SWEET_SURFACE_PINS      32u
++
++struct sweet_surface_pin {
++	uintptr_t va;
++	uint64_t  size;
++	uint32_t  id;
++	uint32_t  refs;         /* GPU buffers that map these pages */
++	uint32_t  fence;        /* the last submission that named the surface (SweetSurface::gpuFence, 0: none) */
++	bool      parked;       /* the surface is gone: the pages wait here for the references above */
++};
++
++static struct sweet_surface_pin sweet_surface_pins[SWEET_SURFACE_PINS];
++static IOLock  *sweet_surface_pin_lock;
++static uint64_t sweet_surface_pins_taken, sweet_surface_pins_parked, sweet_surface_pins_late,
++    sweet_surface_pins_full;
++
++/* The table's lock; allocated on first use, as sweet_surface_lock is (a GPU import may come first). */
++static IOLock *
++sweet_surface_pins_lock(void)
++{
++	if (sweet_surface_pin_lock == NULL) {
++		IOLock *lock = IOLockAlloc();
++		if (!OSCompareAndSwapPtr(NULL, lock, &sweet_surface_pin_lock)) {
++			IOLockFree(lock);
++		}
++	}
++	return sweet_surface_pin_lock;
++}
++
++static struct sweet_surface_pin *
++sweet_surface_pin_find(uintptr_t va)                            /* lock held */
++{
++	for (unsigned int i = 0; i < SWEET_SURFACE_PINS; i++) {
++		if (sweet_surface_pins[i].va == va) {
++			return &sweet_surface_pins[i];
++		}
++	}
++	return NULL;
++}
++
++static void
++sweet_surface_pin_clear(struct sweet_surface_pin *pin)          /* lock held: the run belongs to nobody here */
++{
++	vayu_surface_pool_unhold((vm_offset_t)pin->va);
++	bzero(pin, sizeof(*pin));
++}
++
++/* lock held: the pages go back, to the pool when they were a slot of it and to the VM when they never were */
++static void
++sweet_surface_pin_give(struct sweet_surface_pin *pin)
++{
++	vayu_surface_pool_unhold((vm_offset_t)pin->va);
++	if (!vayu_surface_pool_free((vm_offset_t)pin->va, (vm_size_t)pin->size, pin->id)) {
++		vayu_dma_free((vm_offset_t)pin->va, (vm_size_t)pin->size);
++	}
++	bzero(pin, sizeof(*pin));
++}
++
++/* lock held: every parked run whose references are gone and whose fence is quiet goes now */
++static void
++sweet_surface_pins_sweep(void)
++{
++	for (unsigned int i = 0; i < SWEET_SURFACE_PINS; i++) {
++		struct sweet_surface_pin *pin = &sweet_surface_pins[i];
++
++		if (pin->va == 0 || !pin->parked || pin->refs != 0) {
++			continue;
++		}
++		if (pin->fence != 0 && !hakios_gpu_done(pin->fence)) {
++			sweet_surface_pins_late++;      /* (kept: the GPU has not said it is done with them) */
++			continue;
++		}
++		sweet_surface_pin_give(pin);
++	}
++}
++
++/*
++ * The run is about to be given to a device: counted here, and the slot kept from the pool's next owner. false: there
++ * is no room to count it (or its pages were given up already), so the caller must not map them.
++ */
++bool
++sweet_surface_contig_pin(SweetSurface *s)
++{
++	struct sweet_surface_pin *pin;
++	bool ok = true;
++
++	if (!vayu_mem_guard_enabled() || s == NULL || s->contigVA == 0) {
++		return true;                    /* (nothing to keep, or the guard is off: as before) */
++	}
++	IOLockLock(sweet_surface_pins_lock());
++	pin = sweet_surface_pin_find(s->contigVA);
++	if (pin != NULL && pin->parked) {
++		ok = false;                     /* its pages were given up: not handed to a device again */
++	} else if (pin == NULL) {
++		for (unsigned int i = 0; i < SWEET_SURFACE_PINS && pin == NULL; i++) {
++			if (sweet_surface_pins[i].va == 0) {
++				pin = &sweet_surface_pins[i];
++			}
++		}
++		if (pin == NULL || !vayu_surface_pool_hold((vm_offset_t)s->contigVA)) {
++			ok = false;
++			sweet_surface_pins_full++;
++		} else {
++			bzero(pin, sizeof(*pin));
++			pin->va = s->contigVA;
++			pin->size = s->contigSize;
++			pin->id = s->id;
++			sweet_surface_pins_taken++;
++		}
++	}
++	if (ok) {
++		pin->refs++;
++	}
++	sweet_surface_pins_sweep();
++	IOLockUnlock(sweet_surface_pins_lock());
++	if (!ok) {
++		IOLog("SWEET SURF: surface %u (%llu bytes at %#lx): not held (%llu taken, %llu full): no mapping\n",
++		    s->id, (unsigned long long)s->contigSize, (unsigned long)s->contigVA,
++		    (unsigned long long)sweet_surface_pins_taken, (unsigned long long)sweet_surface_pins_full);
++	}
++	return ok;
++}
++
++void
++sweet_surface_contig_unpin(uintptr_t contigVA)
++{
++	struct sweet_surface_pin *pin;
++
++	if (!vayu_mem_guard_enabled() || contigVA == 0) {
++		return;
++	}
++	IOLockLock(sweet_surface_pins_lock());
++	pin = sweet_surface_pin_find(contigVA);
++	if (pin != NULL) {
++		if (pin->refs != 0) {
++			pin->refs--;
++		}
++		if (pin->refs == 0 && !pin->parked) {
++			sweet_surface_pin_clear(pin);       /* (the surface is still alive: its own free() will tell) */
++		}
++	}
++	sweet_surface_pins_sweep();
++	IOLockUnlock(sweet_surface_pins_lock());
++}
++
++/*
++ * free()'s question: may the pages go back now? vayu_mem_guard=1 -- only once nothing maps them, and after waiting
++ * (vayu_mem_guard_ms, default 50, at most 1000) for the last submission that named the surface. A run that is still
++ * mapped, or whose fence does not end in time, is parked instead: a device may still write there.
++ */
++static bool
++sweet_surface_contig_may_go(SweetSurface *s)
++{
++	struct sweet_surface_pin *pin;
++	uint32_t fence = __atomic_load_n(&s->gpuFence, __ATOMIC_ACQUIRE);
++	uint32_t refs = 0;
++	bool fenced, now = true;
++
++	if (!vayu_mem_guard_enabled()) {
++		return true;
++	}
++	if (fence != 0 && !hakios_gpu_done(fence)) {
++		uint32_t ms = 50, waited;
++
++		PE_parse_boot_argn("vayu_mem_guard_ms", &ms, sizeof(ms));
++		for (waited = 0; !hakios_gpu_done(fence) && waited < (ms > 1000 ? 1000 : ms); waited++) {
++			IOSleep(1);
++		}
++	}
++	fenced = fence != 0 && !hakios_gpu_done(fence);
++	IOLockLock(sweet_surface_pins_lock());
++	pin = sweet_surface_pin_find(s->contigVA);
++	if (pin == NULL && fenced) {
++		/* the wait outlives the surface: a record of its own (no GPU buffer maps it, only a submission) */
++		for (unsigned int i = 0; i < SWEET_SURFACE_PINS && pin == NULL; i++) {
++			if (sweet_surface_pins[i].va == 0) {
++				pin = &sweet_surface_pins[i];
++			}
++		}
++		if (pin != NULL) {
++			bzero(pin, sizeof(*pin));
++			pin->va = s->contigVA;
++			pin->size = s->contigSize;
++			pin->id = s->id;
++		}
++	}
++	if (pin != NULL && (pin->refs != 0 || fenced)) {
++		pin->parked = true;
++		pin->size = s->contigSize;
++		pin->id = s->id;
++		pin->fence = fence;
++		refs = pin->refs;
++		sweet_surface_pins_parked++;
++		now = false;
++	} else if (pin != NULL) {
++		sweet_surface_pin_clear(pin);
++	}
++	sweet_surface_pins_sweep();
++	IOLockUnlock(sweet_surface_pins_lock());
++	if (!now && (sweet_surface_pins_parked <= 8 || sweet_surface_pins_parked % 64 == 0)) {
++		IOLog("SWEET SURF: surface %u: %u GPU reference(s), fence %u: its %llu bytes wait (%llu parked, %llu "
++		    "late)\n", s->id, refs, fence, (unsigned long long)s->contigSize,
++		    (unsigned long long)sweet_surface_pins_parked, (unsigned long long)sweet_surface_pins_late);
++	}
++	return now;
++}
++#else
++static inline bool sweet_surface_contig_may_go(SweetSurface *) { return true; }
++#endif
++
  OSDefineMetaClassAndStructors(SweetSurface, OSObject);
-@@ -94,12 +100,24 @@ SweetSurface::free()
+ 
+ void
+@@ -94,12 +328,28 @@ SweetSurface::free()
  	}
  	OSSafeReleaseNULL(memory);
  	OSSafeReleaseNULL(state);
 +#if defined(ARM64_BOARD_CONFIG_VAYU)
 +	if (contigVA != 0) {
-+		vayu_dma_free((vm_offset_t)contigVA, (vm_size_t)contigSize);
++		/* vayu_mem_guard=1: not while a device maps the pages, nor before its last submission is done */
++		if (sweet_surface_contig_may_go(this) &&
++		    !vayu_surface_pool_free((vm_offset_t)contigVA, (vm_size_t)contigSize, id)) {
++			vayu_dma_free((vm_offset_t)contigVA, (vm_size_t)contigSize);
++		}
 +		OSAddAtomic64(-(SInt64)contigSize, (volatile SInt64 *)&sweet_surface_wired);
 +		contigVA = 0;
 +	}
@@ -2185,7 +4179,7 @@ index 36e4ef51b336..15ffb425dfec 100644
  	IOBufferMemoryDescriptor *buffer = OSDynamicCast(IOBufferMemoryDescriptor, memory);
  	if (buffer != NULL) {
  		return (uintptr_t)buffer->getBytesNoCopy();
-@@ -302,6 +320,47 @@ sweet_surface_create_buffer(uint32_t width, uint32_t height, uint32_t pixelForma
+@@ -302,6 +552,47 @@ sweet_surface_create_buffer(uint32_t width, uint32_t height, uint32_t pixelForma
  	return s;
  }
  
@@ -2233,7 +4227,7 @@ index 36e4ef51b336..15ffb425dfec 100644
  mach_port_name_t
  sweet_surface_port_in_task(SweetSurface *s, task_t task)
  {
-@@ -853,6 +912,57 @@ sweet_surface_wrap_memory(SweetSurface *s, task_t task, uint64_t address, uint64
+@@ -853,6 +1144,61 @@ sweet_surface_wrap_memory(SweetSurface *s, task_t task, uint64_t address, uint64
  	return kIOReturnSuccess;
  }
  
@@ -2264,14 +4258,18 @@ index 36e4ef51b336..15ffb425dfec 100644
 +	uint64_t pa = 0;
 +
 +	if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) + s->allocSize >
-+	    SWEET_SURFACE_WIRED_MAX || vayu_dma_alloc_contig_below4g(s->allocSize, &va, &pa) != KERN_SUCCESS || va == 0) {
++	    SWEET_SURFACE_WIRED_MAX ||
++	    (vayu_surface_pool_enabled() ? vayu_surface_pool_alloc(s->allocSize, &va, &pa) :
++	    vayu_dma_alloc_contig_below4g(s->allocSize, &va, &pa)) != KERN_SUCCESS || va == 0) {
 +		OSAddAtomic64(-(SInt64)s->allocSize, (volatile SInt64 *)&sweet_surface_wired);
 +		OSIncrementAtomic64((volatile SInt64 *)&sweet_surface_contig_refused);
 +		return false;
 +	}
 +	s->memory = IOMemoryDescriptor::withPhysicalAddress(pa, s->allocSize, kIODirectionInOut);
 +	if (s->memory == NULL) {
-+		vayu_dma_free(va, s->allocSize);
++		if (!vayu_surface_pool_free(va, s->allocSize, s->id)) {
++			vayu_dma_free(va, s->allocSize);
++		}
 +		OSAddAtomic64(-(SInt64)s->allocSize, (volatile SInt64 *)&sweet_surface_wired);
 +		OSIncrementAtomic64((volatile SInt64 *)&sweet_surface_contig_refused);
 +		return false;
@@ -2291,7 +4289,7 @@ index 36e4ef51b336..15ffb425dfec 100644
  IOReturn
  IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
  {
-@@ -922,6 +1032,10 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+@@ -922,6 +1268,10 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
  			    name, s->id, s->width, s->height, s->pixelFormat, client->unsigned64BitValue(), need, s->offset,
  			    s->mapCache & kIOMapReadOnly ? " ro" : "", set, look, ret);
  		}
@@ -2302,47 +4300,76 @@ index 36e4ef51b336..15ffb425dfec 100644
  	} else if (ret == kIOReturnSuccess) {
  		IOBufferMemoryDescriptor *mem = NULL;
  		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
+@@ -951,11 +1301,16 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 		    client != NULL ? (s->mapCache & kIOMapReadOnly ? " client memory (ro)" : " client memory") : "", ret);
+ 	}
+ 	props->release();
+-	if (ret != kIOReturnSuccess) {
+-		s->release();
+-		return ret;
++	if (ret == kIOReturnSuccess) {
++		ret = returnSurface(s, args);   /* takes the creator's user count */
++	}
++#if defined(ARM64_BOARD_CONFIG_VAYU)
++	if (client == NULL && vayu_surface_pool_enabled() && sweet_surface_want_contig(s)) {
++		char name[32];
++		proc_selfname(name, sizeof(name));
++		vayu_surface_pool_result(name, proc_selfpid(), s->id, s->allocSize, s->contigVA != 0, ret);
+ 	}
+-	ret = returnSurface(s, args);   /* takes the creator's user count */
++#endif
+ 	s->release();
+ 	return ret;
+ }
 diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
-index 11e52f1eca66..168adf4b6fbb 100644
+index 11e52f1eca66..dce927681e4d 100644
 --- a/iokit/Kernel/arm/SweetSurface.h
 +++ b/iokit/Kernel/arm/SweetSurface.h
 @@ -44,6 +44,14 @@ public:
  	task_t                    snapTask;
  	uint64_t                  snapAddress, snapSize;
  	uint32_t                  snapLead, snapLooks, snapChanges;
-+	/* VAYU (K5, fb_zero): physically contiguous memory below 4 GB that the display controller can fetch (K3's
++	/* VAYU (A-K5, fb_zero): physically contiguous memory below 4 GB that the display controller can fetch (A-K3's
 +	 * vayu_dma_alloc_contig_below4g); 0 for every other surface */
 +	uintptr_t                 contigVA;
 +	uint64_t                  contigPA;
 +	uint64_t                  contigSize;
-+	/* VAYU (K8): the last GPU submission that named this surface (HakiosGPU's SUBMIT, 0: none) -- the display
++	/* VAYU : the last GPU submission that named this surface (HakiosGPU's SUBMIT, 0: none) -- the display
 +	 * waits for it before it shows the surface (fence-to-present); stored with release, read with acquire */
 +	volatile uint32_t         gpuFence;
  
  	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
  	void free() APPLE_KEXT_OVERRIDE;
-@@ -66,6 +74,19 @@ SweetSurface *sweet_surface_create_physical(uint64_t phys, uint32_t width,
+@@ -66,6 +74,27 @@ SweetSurface *sweet_surface_create_physical(uint64_t phys, uint32_t width,
  /* Publish a zeroed kernel buffer as a surface (retained, as above). */
  SweetSurface *sweet_surface_create_buffer(uint32_t width, uint32_t height, uint32_t pixelFormat);
  
 +#if defined(ARM64_BOARD_CONFIG_VAYU)
 +/*
-+ * VAYU (K5): a zeroed surface in one physically contiguous run below 4 GB, write-back cached for the CPU, that the
++ * VAYU : a zeroed surface in one physically contiguous run below 4 GB, write-back cached for the CPU, that the
 + * MDP can scan out without a copy (SweetFramebuffer's fb_zero); its rows 64-byte aligned. Retained, as above.
 + * Before the display fetches it the CPU's writes go to memory: sweet_surface_sync_for_device().
 + */
 +SweetSurface *sweet_surface_create_contig(uint32_t width, uint32_t height, uint32_t pixelFormat);
 +bool sweet_surface_sync_for_device(SweetSurface *surface);
-+/* K8: vayu_surface_contig=1 -- a user's full-screen 32-bit surface (one plane, rows 64-byte aligned, at least the
++/* A-K8: vayu_surface_contig=1 -- a user's full-screen 32-bit surface (one plane, rows 64-byte aligned, at least the
 + * panel's size) is made contiguous below 4 GB as above, so that the GPU draws into what the MDP scans out (fb_zero) */
 +extern uint64_t sweet_surface_contig_made, sweet_surface_contig_refused;
++/*
++ * vayu_mem_guard=1 (default 0, osfmk/arm64/vayu_mem.c invents it): a contiguous surface's pages stay while a device
++ * maps them. pin() before the run is given to the GPU (false: no room to count it, so no mapping), unpin() when the
++ * mapping is gone. free() then gives the run back only when every pin is gone and the last GPU submission that named
++ * the surface (gpuFence) is done.
++ */
++bool sweet_surface_contig_pin(SweetSurface *surface);
++void sweet_surface_contig_unpin(uintptr_t contigVA);
 +#endif
 +
  /* Send right for the surface in task (IOSurfaceLookupFromMachPort). */
  mach_port_name_t sweet_surface_port_in_task(SweetSurface *surface, task_t task);
  
 diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
-index 35091fa12d14..1212e43953fb 100644
+index 35091fa12d14..abeb1b19a8f1 100644
 --- a/iokit/Kernel/arm/hid/SweetHID.cpp
 +++ b/iokit/Kernel/arm/hid/SweetHID.cpp
 @@ -23,6 +23,7 @@
@@ -2353,7 +4380,20 @@ index 35091fa12d14..1212e43953fb 100644
  
  #include "IOHIDEventService.h"
  #include "IOHIDEventServiceUserClient.h"
-@@ -398,6 +399,7 @@ OSDefineMetaClassAndStructors(SweetHIDTouch, IOHIDEventService);
+@@ -32,6 +33,12 @@
+ #include "IOHIDUsageTables.h"
+ 
+ extern "C" uint64_t mach_absolute_time(void);
++#if defined(ARM64_BOARD_CONFIG_VAYU)
++/* the display's geometry as AppleCLCD has it (iokit/Kernel/arm/SweetFramebuffer.cpp, vayu_fb_geometry): 0 before it has
++ * started. The digitizer maps the panel onto what is presented, not onto its own reading of the boot arguments. */
++extern "C" int vayu_fb_geometry(uint64_t *phys, uint32_t *width, uint32_t *height, uint32_t *rowbytes,
++    uint32_t *logical_w, uint32_t *logical_h, int32_t *off_x, int32_t *off_y);
++#endif
+ 
+ /* One open client: the user client and its event callback. */
+ class IOHIDEventServiceClient : public OSObject {
+@@ -398,6 +405,7 @@ OSDefineMetaClassAndStructors(SweetHIDTouch, IOHIDEventService);
  
  static SweetHIDButtons *gSweetButtons;
  static SweetHIDTouch *gSweetTouch;
@@ -2361,7 +4401,42 @@ index 35091fa12d14..1212e43953fb 100644
  
  bool
  SweetHIDButtons::start(IOService *provider)
-@@ -593,7 +595,7 @@ SweetHIDTouch::start(IOService *provider)
+@@ -540,6 +548,34 @@ SweetHIDTouch::start(IOService *provider)
+ 	fPanelH = 2400;
+ 	fLogicalW = native ? 1080 : 1125;
+ 	fLogicalH = native ? 2400 : 2436;
++#if defined(ARM64_BOARD_CONFIG_VAYU)
++	/*
++	 * vayu_fb_native_fix=1: AppleCLCD presents the panel's own 1080x2400, whatever sweetfb_native said here (it may be
++	 * given without it), and its geometry -- vayu_fb_geometry, iokit/Kernel/arm/SweetFramebuffer.cpp -- is the one to
++	 * map the digitizer onto: the two are read from one place instead of each parsing the argument. A touch is then a
++	 * panel pixel of a panel-sized display (offset 0,0), not 22/18 px away from where the finger is.
++	 */
++	{
++		int fix = 0;
++		if (PE_parse_boot_argn("vayu_fb_native_fix", &fix, sizeof(fix)) && fix != 0) {
++			uint64_t phys = 0;
++			uint32_t pw = 0, ph = 0, rb = 0, lw = 0, lh = 0;
++			int32_t ox = 0, oy = 0;
++
++			fLogicalW = fPanelW;    /* what AppleCLCD presents with the fix (before it has started) */
++			fLogicalH = fPanelH;
++			if (vayu_fb_geometry(&phys, &pw, &ph, &rb, &lw, &lh, &ox, &oy) != 0 && pw != 0 && ph != 0 && lw != 0 &&
++			    lh != 0) {
++				fPanelW = (int)pw;
++				fPanelH = (int)ph;
++				fLogicalW = (int)lw;
++				fLogicalH = (int)lh;
++			}
++			IOLog("SWEET HID: vayu_fb_native_fix=1: the digitizer maps the %dx%d panel onto the %dx%d display\n", fPanelW,
++			    fPanelH, fLogicalW, fLogicalH);
++		}
++	}
++#endif
+ #endif
+ 	fOffX = (fLogicalW - fPanelW) / 2;
+ 	fOffY = (fLogicalH - fPanelH) / 2;
+@@ -593,7 +629,7 @@ SweetHIDTouch::start(IOService *provider)
  		setProperty("HIDPointerButtonCount", 2ULL, 32);
  		setProperty("HIDPointerReportRate", 120ULL, 32);
  	}
@@ -2370,7 +4445,7 @@ index 35091fa12d14..1212e43953fb 100644
  	registerService();
  	if (fMouse) {
  		fSteer = IOTimerEventSource::timerEventSource(this, &SweetHIDTouch::steerFired);
-@@ -1122,6 +1124,7 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+@@ -1122,6 +1158,7 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
  	}
  	dispatchEvent(collection);
  	collection->release();
@@ -2378,13 +4453,13 @@ index 35091fa12d14..1212e43953fb 100644
  }
  
  /* key: 0 power (side button), 1 volume up, 2 volume down, 3 home */
-@@ -1145,3 +1148,20 @@ sweet_hid_touch(int finger, int down, int x, int y)
+@@ -1145,3 +1182,20 @@ sweet_hid_touch(int finger, int down, int x, int y)
  		gSweetTouch->touch(finger, down != 0, x, y);
  	}
  }
 +
 +/*
-+ * VAYU (K7, bsd/dev/vayu_input.c): whether the digitizer service has started -- a sample before it would be lost
++ * VAYU (A-K7, bsd/dev/vayu_input.c): whether the digitizer service has started -- a sample before it would be lost
 + * by sweet_hid_touch(), so the bridge keeps the fingers' state and gives the service the held ones once it is there --
 + * and how many digitizer collections it has dispatched (the bridge's selftest counts them).
 + */
@@ -2422,10 +4497,10 @@ index 699127d46deb..c39a4c77ce04 100644
      "     'IONameMatch'     = ('qcom,kryo470', 'arm,armv9');"        /* FRANKEL: the Tensor G5's A520, A725, X4 */
  #endif
 diff --git a/iokit/conf/files b/iokit/conf/files
-index 73c997ae7623..9195cc584075 100644
+index 73c997ae7623..0bb870a1e7fa 100644
 --- a/iokit/conf/files
 +++ b/iokit/conf/files
-@@ -80,7 +80,8 @@ iokit/Kernel/IOSubMemoryDescriptor.cpp			optional iokitcpp
+@@ -80,8 +80,11 @@ iokit/Kernel/IOSubMemoryDescriptor.cpp			optional iokitcpp
  iokit/Kernel/IOGuardPageMemoryDescriptor.cpp		optional iokitcpp
  
  iokit/Kernel/IOPlatformExpert.cpp			optional iokitcpp
@@ -2433,10 +4508,13 @@ index 73c997ae7623..9195cc584075 100644
 +# the S9's Wi-Fi node (copied in from scion-kernel by profiles/ios-27.copy): every generic board but VAYU
 +iokit/Kernel/hakios.wlan.cpp				optional iokitcpp scion_exynos
  iokit/Kernel/starlte_wifi_dt.cpp			optional iokitcpp
++# VAYU's "marconi-bt"/"bluetooth" property carrier (vayu_bt_dt_publish(), bsd/dev/vayu_bt.c's vayu_bt_dt=1)
++iokit/Kernel/vayu.bt.dt.cpp			optional iokitcpp scion_vayu
  # HakiOS drivers: made by tools/hakios-config.py kernel from drivers/*/conf. Edit those, not these lines.
  # end of the HakiOS drivers
+ iokit/Kernel/IOPlatformIO.cpp				optional iokitcpp
 diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
-index e505a74153bf..f031df08f3c1 100644
+index e505a74153bf..9fe13fc738de 100644
 --- a/iokit/conf/files.arm64
 +++ b/iokit/conf/files.arm64
 @@ -16,15 +16,43 @@ iokit/Kernel/arm/SweetWatchdog.cpp                               optional iokitc
@@ -2463,30 +4541,30 @@ index e505a74153bf..f031df08f3c1 100644
 +
 +# --- VAYU driver ports: one block per port (PORTING.md); a port adds its lines inside its own block only ---
 +
-+# K1 (boot, start.s, loader, PE):
-+# end K1
++# A-K1 (boot, start.s, loader, PE):
++# end A-K1
 +
-+# K2 (CPU, GIC, timer, PSCI):
-+# end K2
++# A-K2 (CPU, GIC, timer, PSCI):
++# end A-K2
 +
-+# K3 (VM, pmap, DMA):
-+# end K3
++# A-K3 (VM, pmap, DMA):
++# end A-K3
 +
-+# K4 (PAC / arm64e):
-+# end K4
++# A-K4 (PAC / arm64e):
++# end A-K4
 +
-+# K5 (IOKit GUI, KeyStore, display):
-+# end K5
++# A-K5 (IOKit GUI, KeyStore, display):
++# end A-K5
 +
-+# K6 (storage (UFS, NBD, HFS/APFS), USB-NCM):
-+# end K6
++# A-K6 (storage (UFS, NBD, HFS/APFS), USB-NCM):
++# end A-K6
 +
-+# K7 (touch, buttons, haptics):
-+# end K7
++# A-K7 (touch, buttons, haptics):
++# end A-K7
 +
-+# K8 (Adreno 640, HakiosGPU):
++# A-K8 (Adreno 640, HakiosGPU):
 +iokit/Kernel/hakios.gpu.cpp	optional scion_vayu
-+# end K8
++# end A-K8
 +
 diff --git a/libkern/conf/Makefile.template b/libkern/conf/Makefile.template
 index aadbcc6427b1..b1145cdec4b7 100644
@@ -2574,10 +4652,20 @@ index 071fad12dad3..d189c8099e7b 100644
  else
  INCFLAGS_SDK    = -I$(SDKROOT)/usr/local/include/kernel -I$(SDKROOT)/usr/local/include/iBoot -I$(SDKROOT)/$(KPINCDIR)/AppleFeatures
 diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
-index c18e93b65fdf..a8959c0de030 100644
+index c18e93b65fdf..472181223509 100644
 --- a/osfmk/arm/arm_init.c
 +++ b/osfmk/arm/arm_init.c
-@@ -615,6 +615,31 @@ arm_slide_rebase_and_sign_image(void)
+@@ -61,6 +61,9 @@
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE) || defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <arm64/sweet_early.h>
+ #endif
++#if defined(ARM64_BOARD_CONFIG_VAYU)
++#include <arm64/vayu_gic.h>
++#endif
+ #include <arm/pmap.h>
+ #include <arm/caches_internal.h>
+ #include <arm/cpu_internal.h>
+@@ -615,6 +618,31 @@ arm_slide_rebase_and_sign_image(void)
  	vm_kernel_slide = slide;
  }
  
@@ -2609,7 +4697,7 @@ index c18e93b65fdf..a8959c0de030 100644
  void arm_static_if_init(boot_args *args);
  MARK_AS_FIXUP_TEXT void
  arm_static_if_init(boot_args *args)
-@@ -1003,6 +1028,9 @@ arm_init(
+@@ -1003,6 +1031,9 @@ arm_init(
  
  	/* setup console output */
  	PE_init_printf(FALSE);
@@ -2619,7 +4707,18 @@ index c18e93b65fdf..a8959c0de030 100644
  
  #if __arm64__
  #if DEBUG
-@@ -1062,6 +1090,9 @@ arm_init(
+@@ -1039,6 +1070,10 @@ arm_init(
+ #endif /* KPERF */
+ 
+ 	PE_init_cpu();
++#if defined(ARM64_BOARD_CONFIG_VAYU)
++	/* vayu_gic_fix=1: this CPU's redistributor, which pe_init_fiq() has just mapped and set up */
++	vayu_gic_cpu_fixup();
++#endif
+ #if __arm64__
+ 	apt_msg_init();
+ 	apt_msg_init_cpu();
+@@ -1062,6 +1097,9 @@ arm_init(
  	 * against string vulnerabilities
  	 */
  	__stack_chk_guard &= ~(0xFFULL << 8);
@@ -2629,13 +4728,13 @@ index c18e93b65fdf..a8959c0de030 100644
  	machine_startup(args);
  }
  
-@@ -1079,6 +1110,13 @@ arm_init_cpu(
+@@ -1079,6 +1117,13 @@ arm_init_cpu(
  #if __ARM_PAN_AVAILABLE__
  	__builtin_arm_wsr("pan", 1);
  #endif
 +#if defined(ARM64_BOARD_CONFIG_VAYU)
 +	{
-+		/* K2b: in C (osfmk/arm64/psci_smp.h VAYU_CRUMB_ARM_INIT), for the boot CPU that watches */
++		/* A-K2b: in C (osfmk/arm64/psci_smp.h VAYU_CRUMB_ARM_INIT), for the boot CPU that watches */
 +		extern void vayu_smp_crumb(unsigned int logical, uint32_t step);
 +		vayu_smp_crumb((unsigned int)cpu_data_ptr->cpu_number, 8);
 +	}
@@ -2643,8 +4742,18 @@ index c18e93b65fdf..a8959c0de030 100644
  
  #ifdef __arm64__
  	configure_timer_apple_regs();
+@@ -1161,6 +1206,9 @@ arm_init_cpu(
+ 		commpage_update_timebase();
+ 	}
+ 	PE_init_cpu();
++#if defined(ARM64_BOARD_CONFIG_VAYU)
++	vayu_gic_cpu_fixup();           /* as on the boot CPU: an earlier kernel may have left an SGI active here */
++#endif
+ #if __arm64__
+ 	apt_msg_init_cpu();
+ #endif
 diff --git a/osfmk/arm/io_map.c b/osfmk/arm/io_map.c
-index f81176e5c720..6c60ed48df8a 100644
+index f81176e5c720..a9f0b5b7f6b6 100644
 --- a/osfmk/arm/io_map.c
 +++ b/osfmk/arm/io_map.c
 @@ -57,8 +57,14 @@
@@ -2668,7 +4777,7 @@ index f81176e5c720..6c60ed48df8a 100644
  {
 +#if defined(ARM64_BOARD_CONFIG_VAYU)
 +	/*
-+	 * VAYU (K3): the same two paths, with the sizes checked first (vayu_mem_rules.h) and the early cursor moved by
++	 * VAYU : the same two paths, with the sizes checked first (vayu_mem_rules.h) and the early cursor moved by
 +	 * what is mapped. Nothing is mapped or moved before every check has passed. A mapping of 0 bytes gets 0 back, not
 +	 * the cursor's address, which the next early mapping would have been given as well.
 +	 */
@@ -2727,7 +4836,7 @@ index f81176e5c720..6c60ed48df8a 100644
 +#endif /* !ARM64_BOARD_CONFIG_VAYU */
  }
 diff --git a/osfmk/arm/model_dep.c b/osfmk/arm/model_dep.c
-index be2252cd21c7..df9c6116e921 100644
+index be2252cd21c7..5bdf7074b243 100644
 --- a/osfmk/arm/model_dep.c
 +++ b/osfmk/arm/model_dep.c
 @@ -101,6 +101,10 @@
@@ -2756,7 +4865,7 @@ index be2252cd21c7..df9c6116e921 100644
  
 +#if defined(ARM64_BOARD_CONFIG_VAYU)
 +	{
-+		/* K2b: how the cross call to the other CPUs went, in the loader's log and in RAM */
++		/* A-K2b: how the cross call to the other CPUs went, in the loader's log and in RAM */
 +		extern void loader_log_line(const char *line);
 +		extern void loader_log_sync(void);
 +		char vline[128];
@@ -2782,7 +4891,7 @@ index be2252cd21c7..df9c6116e921 100644
  			found_SIGPdebug = true;
  			break;
 diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
-index 58d0c4410661..956a1e234f1a 100644
+index 58d0c4410661..e125fc91fa72 100644
 --- a/osfmk/arm/pmap/pmap.c
 +++ b/osfmk/arm/pmap/pmap.c
 @@ -1926,11 +1926,174 @@ pmap_construct_io_pte(pmap_paddr_t paddr, pt_entry_t tmplate)
@@ -2792,7 +4901,7 @@ index 58d0c4410661..956a1e234f1a 100644
 -#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_A5XELTE)
 +#if defined(ARM64_BOARD_CONFIG_VAYU)
 +/*
-+ * VAYU (K3): with vayu27=1 vayu_wcomb_safe=1 only verified RAM is Normal NC: the loader's window, the extra RAM
++ * VAYU : with vayu27=1 vayu_wcomb_safe=1 only verified RAM is Normal NC: the loader's window, the extra RAM
 + * taken, and the RAM the loader hands over by name (boot framebuffer, panic log); everything else is Device, as on
 + * the other xnu-12377 boards (osfmk/arm/vayu_mem_rules.h). Off (the default): the SWEET rule above, unchanged.
 + * Set once in pmap_bootstrap(), before the first early mapping (serial_init comes after arm_vm_init()).
@@ -2995,7 +5104,7 @@ index 58d0c4410661..956a1e234f1a 100644
  	pvh_unlock(pai);
  
 +#if defined(ARM64_BOARD_CONFIG_VAYU)
-+	/* VAYU (K3): the physical aperture keeps its WB block for this page (no __ARM_PTE_PHYSMAP__): count the alias */
++	/* VAYU : the physical aperture keeps its WB block for this page (no __ARM_PTE_PHYSMAP__): count the alias */
 +	if (wimg_bits_prev == VM_WIMG_DEFAULT && wimg_bits_new != VM_WIMG_DEFAULT) {
 +		os_atomic_inc(&vayu_pmap_alias_pages, relaxed);
 +	} else if (wimg_bits_prev != VM_WIMG_DEFAULT && wimg_bits_new == VM_WIMG_DEFAULT) {
@@ -3056,8 +5165,40 @@ index 45511551ea41..fd363c040a00 100644
  	/* The final TTBR1 is live; leave the outgoing VA=PA framebuffer alias. */
  	sweet_early_relocate(SWEET_EARLY_FB_VA);
  #elif defined(A5XELTE)
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index cf837a3f9de2..fd51cb6f24ae 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -74,6 +74,11 @@
+ #include <libkern/section_keywords.h>
+ #include <arm64/sweet_c2.h>
+ 
++#if defined(VAYU)
++/* iokit/Kernel/arm/SweetCPU.cpp: vayu_sleep_safe=1, false when the argument is 0 or absent */
++extern bool vayu_sleep_safe(void);
++#endif
++
+ extern boolean_t        idle_enable;
+ extern uint64_t         wake_abstime;
+ 
+@@ -355,6 +360,15 @@ cpu_sleep(void)
+ #endif /* APPLEVIRTUALPLATFORM */
+ 	}
+ #else
++#if defined(VAYU)
++	/*
++	 * vayu_sleep_safe=1: the line says which CPU leaves the scheduler, and SweetCPU::quiesceCPU() parks it in WFE
++	 * instead of the panic this board has no power-down to answer with. A log of a sleep attempt needs both.
++	 */
++	if (vayu_sleep_safe()) {
++		kprintf("VAYU SLEEP: cpu=%d in cpu_sleep: quiesce with vayu_sleep_safe=1\n", cpu_number());
++	}
++#endif /* VAYU */
+ 	PE_cpu_machine_quiesce(cpu_data_ptr->cpu_id);
+ #endif
+ 	/*NOTREACHED*/
 diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
-index a54e779899aa..cadf5d93bed5 100644
+index a54e779899aa..a8e40f0f6a08 100644
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
 @@ -28,6 +28,9 @@
@@ -3081,6 +5222,35 @@ index a54e779899aa..cadf5d93bed5 100644
  #endif
  
  	// The cpus=N and cpumask=N boot args cannot be used simultaneously. Flag this
+@@ -2816,8 +2823,16 @@ _enable_timebase_event_stream(uint32_t bit_index)
+ #endif
+ }
+ 
++#if defined(VAYU)
++extern bool vayu_arg(const char *name);         /* bsd/dev/vayu_board.c */
++#endif
++
+ /*
+  * Turn timer on, unmask that interrupt.
++ *
++ * vayu_cntp_fix=1 (default 0, this CPU, no other board reads it): leaves the EL1 physical timer alone. Vayu runs at EL1
++ * under the firmware's EL2, which traps the physical timer's registers -- the 8796 kernel running on this phone does
++ * virtual timer only. Absent the argument both writes are there, as they were.
+  */
+ static void
+ _enable_virtual_timer(void)
+@@ -2825,6 +2840,11 @@ _enable_virtual_timer(void)
+ 	uint64_t cntvctl = CNTV_CTL_EL0_ENABLE; /* One wants to use 32 bits, but "mrs" prefers it this way */
+ 
+ 	__builtin_arm_wsr64(KERNEL_CNTV_CTL_EL0, cntvctl);
++#if defined(VAYU)
++	if (vayu_arg("vayu_cntp_fix")) {
++		return;
++	}
++#endif
+ 	/* disable the physical timer as a precaution, as its registers reset to architecturally unknown values */
+ 	__builtin_arm_wsr64("CNTP_CTL_EL0", CNTP_CTL_EL0_IMASKED);
+ #if HAS_APPLE_GENERIC_TIMER
 diff --git a/osfmk/arm64/pcb.c b/osfmk/arm64/pcb.c
 index 4538d50a3157..e0690bb19f50 100644
 --- a/osfmk/arm64/pcb.c
@@ -3094,7 +5264,7 @@ index 4538d50a3157..e0690bb19f50 100644
  	thread->machine.rop_pid = task->rop_pid;
  	thread->machine.jop_pid = task->jop_pid;
 diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
-index a4ef42706171..e1eb2cc0c1d4 100644
+index a4ef42706171..d31101bc8660 100644
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
 @@ -48,6 +48,11 @@
@@ -3138,7 +5308,7 @@ index a4ef42706171..e1eb2cc0c1d4 100644
 +}
 +
 +/*
-+ * K2b: where the emulation runs, for a run that hangs (psmpA: vayu_pacemu=1 with 7 CPUs). Per CPU: the traps taken,
++ * A-K2b: where the emulation runs, for a run that hangs (psmpA: vayu_pacemu=1 with 7 CPUs). Per CPU: the traps taken,
 + * the first one said (MIDR: an A55 or an A76), the one being emulated now ("in"); a thread that leaves the emulation
 + * on another CPU than it entered (preempted and migrated in the middle) is said once. The heartbeat (loader_return.c,
 + * every 10 s) says the counts when they moved and any CPU still in the same emulation as a beat ago; the log goes
@@ -3358,7 +5528,7 @@ index a4ef42706171..e1eb2cc0c1d4 100644
  		if (cdp->interrupt_handler) {
  			cdp->interrupt_handler(cdp->interrupt_target,
 diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
-index 4c8c3a0ca499..b4c642d5e84c 100644
+index 4c8c3a0ca499..8b282a19dd4c 100644
 --- a/osfmk/arm64/start.s
 +++ b/osfmk/arm64/start.s
 @@ -88,6 +88,39 @@
@@ -3367,7 +5537,7 @@ index 4c8c3a0ca499..b4c642d5e84c 100644
  
 +#if defined(ARM64_BOARD_CONFIG_VAYU)
 +/*
-+ * K2b: a secondary's checkpoints on its way in (osfmk/arm64/psci_smp.h VAYU_CRUMB_*). psci_smp.c's struct
++ * A-K2b: a secondary's checkpoints on its way in (osfmk/arm64/psci_smp.h VAYU_CRUMB_*). psci_smp.c's struct
 + * vayu_smp_slot, 192 bytes a CPU: the early line at +0 ([0] checkpoint, [1] MPIDR_EL1, [2] CurrentEL, [3] SCTLR_EL1 as
 + * found, [4] ESR, [5] ELR, [6] FAR, [7] LR), the late line at +64 (cached, C), the gate at +128 ([0] closed, [1]
 + * MPIDR[23:0] | 1 << 32, [2] HVC, [3] a negative test). x27 is the physical address of this CPU's slot, or 0: sweet_secondary_entry sets
@@ -3401,14 +5571,13 @@ index 4c8c3a0ca499..b4c642d5e84c 100644
  /*
   * Checks the reset handler for global and CPU-specific reset-assist functions,
   * then jumps to the reset handler with boot args and cpu data. This is copied
-@@ -126,6 +159,22 @@ LEXT(LowResetVectorBase)
+@@ -126,6 +159,21 @@ LEXT(LowResetVectorBase)
  	.globl EXT(reset_vector)
  LEXT(reset_vector)
  	// Preserve x0 for start_first_cpu, if called
 +#if defined(ARM64_BOARD_CONFIG_VAYU)
 +	/*
-+	 * K2b: only a secondary comes here (sweet_secondary_entry, which set the early vectors and SCTLR_EL1). The
-+	 * order of the 8796 kernel that runs SMP on this phone (the iOS 16.5 line (tree 6a36d992) start.s reset_vector): interrupts
++	 * A-K2b: only a secondary comes here (sweet_secondary_entry, which set the early vectors and SCTLR_EL1). The
 +	 * off and the vectors in before the OS lock write, which a third-party hypervisor may trap.
 +	 */
 +	msr		DAIFSet, #(DAIFSC_ALL)				// Disable all interrupts
@@ -3424,7 +5593,7 @@ index 4c8c3a0ca499..b4c642d5e84c 100644
  	// Unlock the core for debugging
  	msr		OSLAR_EL1, xzr
  	msr		DAIFSet, #(DAIFSC_ALL)				// Disable all interrupts
-@@ -136,6 +185,7 @@ LEXT(reset_vector)
+@@ -136,6 +184,7 @@ LEXT(reset_vector)
  	add     x0, x0, EXT(LowExceptionVectorBase)@pageoff
  	msr     VBAR_EL1, x0
  #endif
@@ -3432,7 +5601,7 @@ index 4c8c3a0ca499..b4c642d5e84c 100644
  
  
  
-@@ -178,6 +228,9 @@ Lnext_cpu_data_entry:
+@@ -178,6 +227,9 @@ Lnext_cpu_data_entry:
  	b.eq	Lskip_cpu_reset_handler				// Not found
  	b		Lcheck_cpu_data_entry	// loop
  Lfound_cpu_data_entry:
@@ -3442,25 +5611,24 @@ index 4c8c3a0ca499..b4c642d5e84c 100644
  
  #ifdef APPLEEVEREST
  	/*
-@@ -218,6 +271,11 @@ Lfound_cpu_data_entry:
+@@ -218,6 +270,11 @@ Lfound_cpu_data_entry:
  
  	blr		x0
  Lskip_cpu_reset_handler:
 +#if defined(ARM64_BOARD_CONFIG_VAYU)
-+	// K2b: it has only read memory: say so and switch itself off (a CPU that spins here would block the way back)
++	// A-K2b: it has only read memory: say so and switch itself off (a CPU that spins here would block the way back)
 +	VAYU_SMP_CRUMB 0xD000
 +	b		Lvayu_secondary_off
 +#endif
  	b		.									// Hang if the handler is NULL or returns
  
  	.align 3
-@@ -263,44 +321,174 @@ LEXT(_start)
+@@ -263,44 +320,172 @@ LEXT(_start)
   * code triggers an exception. This is copied to the second physical page
   * during CPU bootstrap (see cpu.c).
   */
 +#if defined(ARM64_BOARD_CONFIG_VAYU)
 +/*
-+ * VAYU: an early exception is reported to the XNU loader instead of spinning (osfmk/arm64/loader_return.c; from the iOS 16.5 line
 + * b4-tree 6a36d992 osfmk/arm64/start.s:250-339). Only the boot processor goes back: a secondary core started by
 + * SweetCPU has this table too (sweet_secondary_entry) and spins as before.
 + */
@@ -3545,7 +5713,7 @@ index 4c8c3a0ca499..b4c642d5e84c 100644
 +	add		x10, x10, EXT(loader_boot_mpidr)@pageoff
 +	ldr		x10, [x10]
 +	cmp		x9, x10
-+	b.ne	Lvayu_secondary_fault		// not the boot processor (K2b: recorded in its slot, then CPU_OFF)
++	b.ne	Lvayu_secondary_fault		// not the boot processor (A-K2b: recorded in its slot, then CPU_OFF)
 +	mov		x6, lr
 +	mov		x7, sp
 +	mrs		x3, ESR_EL1
@@ -3577,8 +5745,7 @@ index 4c8c3a0ca499..b4c642d5e84c 100644
 +	br		x9
 +
 +/*
-+ * K2b: a secondary's exception before the kernel's vectors (its MMU is off: physical addresses). As the 8796 kernel's
-+ * Lsecondary_early_exception (the iOS 16.5 line (tree 6a36d992) start.s): what it was, where the boot CPU looks (its slot), then
++ * A-K2b: a secondary's exception before the kernel's vectors (its MMU is off: physical addresses). As the 8796 kernel's
 + * PSCI CPU_OFF. Without a slot (x27 not one) it spins as before: unknown, so it blocks the way back.
 + */
 +Lvayu_secondary_fault:
@@ -3645,13 +5812,13 @@ index 4c8c3a0ca499..b4c642d5e84c 100644
  	.align 12, 0
  
  #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR)
-@@ -323,6 +511,57 @@ LEXT(bootstrap_instructions)
+@@ -323,6 +508,57 @@ LEXT(bootstrap_instructions)
  	.globl EXT(sweet_secondary_entry)
  LEXT(sweet_secondary_entry)
  	msr		DAIFSet, #0xf
 +#if defined(ARM64_BOARD_CONFIG_VAYU)
 +	/*
-+	 * K2b. At EL1 the early vectors first (VBAR_EL1 is UNKNOWN after CPU_ON: an exception would go anywhere, at a
++	 * A-K2b. At EL1 the early vectors first (VBAR_EL1 is UNKNOWN after CPU_ON: an exception would go anywhere, at a
 +	 * physical address, with the MMU off). Then this CPU's slot, by MPIDR: the boot CPU wrote its gate to memory
 +	 * before CPU_ON. Its first checkpoint, DSB, then the gate: closed means the boot CPU has given it up (no
 +	 * checkpoint in time) and it switches itself off (psci_smp.c vayu_smp_arrival: the other half of the handshake).
@@ -3703,13 +5870,12 @@ index 4c8c3a0ca499..b4c642d5e84c 100644
  	mrs		x1, CurrentEL
  	cmp		x1, #0x4
  	b.eq	Lsweet_secondary_el1
-@@ -361,6 +600,27 @@ LEXT(sweet_secondary_entry)
+@@ -361,6 +597,26 @@ LEXT(sweet_secondary_entry)
  Lsweet_secondary_bad_el:
  	b		.
  Lsweet_secondary_el1:
 +#if defined(ARM64_BOARD_CONFIG_VAYU)
 +	/*
-+	 * K2b, as the 8796 kernel's reset_vector (the iOS 16.5 line (tree 6a36d992)): PSCI says the MMU and the caches are off and
 +	 * nothing of the rest of SCTLR_EL1; only its RES1 bits until common_start. The vectors again (the EL2 way came
 +	 * here by ERET).
 +	 */
@@ -3731,7 +5897,7 @@ index 4c8c3a0ca499..b4c642d5e84c 100644
  	/* x0 is deliberately unused; reset_vector selects CPU data by MPIDR. */
  	msr		SPSel, #1
  	b		EXT(LowResetVectorBase)
-@@ -382,6 +642,9 @@ LEXT(start_cpu)
+@@ -382,6 +638,9 @@ LEXT(start_cpu)
  
  	.align 2
  start_cpu:
@@ -3741,7 +5907,7 @@ index 4c8c3a0ca499..b4c642d5e84c 100644
  #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR)
  	// This is done right away in reset vector for pre-KTRR devices
  	// Set low reset vector now that we are in the KTRR-free zone
-@@ -540,6 +803,37 @@ start_cpu:
+@@ -540,6 +799,36 @@ start_cpu:
   * Cold boot init routine.  Called from __start
   *   x0 - Boot args
   */
@@ -3749,7 +5915,6 @@ index 4c8c3a0ca499..b4c642d5e84c 100644
 +/*
 + * LOADER_CHECKPOINT n (VAYU): bring-up aid. If the loader asked to stop at checkpoint n (its payload's "checkpoint"
 + * entry), return to it right here (reason 2, code n). Only while executing at physical addresses, the MMU off or on
-+ * with V=P. Clobbers x0-x3, x9-x11. (the iOS 16.5 line (tree 6a36d992) osfmk/arm64/start.s:615-637.)
 + *   1 start_first_cpu entered, 2 low vectors set, 3 bootstrap page tables built, 4 before the MMU is on, 5 after.
 + */
 +.macro LOADER_CHECKPOINT
@@ -3779,7 +5944,7 @@ index 4c8c3a0ca499..b4c642d5e84c 100644
  	.align 2
  	.globl EXT(start_first_cpu)
  LEXT(start_first_cpu)
-@@ -550,6 +844,16 @@ LEXT(start_first_cpu)
+@@ -550,6 +839,16 @@ LEXT(start_first_cpu)
  
  	mov		x20, x0
  	mov		x21, #0
@@ -3796,7 +5961,7 @@ index 4c8c3a0ca499..b4c642d5e84c 100644
  
  #if defined(ARM64_BOARD_CONFIG_A5XELTE) || defined(ARM64_BOARD_CONFIG_SWEET)
  #if defined(A5XELTE)
-@@ -583,7 +887,7 @@ La5_entry_pixel:
+@@ -583,7 +882,7 @@ La5_entry_pixel:
  #endif /* A5XELTE_EARLY_FB_DEBUG */
  #endif
  
@@ -3805,7 +5970,7 @@ index 4c8c3a0ca499..b4c642d5e84c 100644
  	/* Stage 0: white 64x32 band, no stack or page tables needed. */
  	MOV64	x0, (0x9c000000 + 2368 * 4320)
  	mov		w1, #-1
-@@ -607,6 +911,7 @@ Lsweet_mark_pixel:
+@@ -607,6 +906,7 @@ Lsweet_mark_pixel:
  	adrp	x0, EXT(LowExceptionVectorBase)@page
  	add		x0, x0, EXT(LowExceptionVectorBase)@pageoff
  	MSR_VBAR_EL1_X0
@@ -3813,7 +5978,7 @@ index 4c8c3a0ca499..b4c642d5e84c 100644
  
  
  	// Get the kernel memory parameters from the boot args
-@@ -772,7 +1077,7 @@ La5_fb_attr:
+@@ -772,7 +1072,7 @@ La5_fb_attr:
  	b.ne	La5_fb_attr
  #endif
  
@@ -3822,7 +5987,7 @@ index 4c8c3a0ca499..b4c642d5e84c 100644
  	/*
  	 * Splash framebuffer: one 32MB Normal-NC block in the EXISTING V=P
  	 * L2 table. Both framebuffer and RAM use L1 index 0; another call to
-@@ -793,6 +1098,7 @@ La5_fb_attr:
+@@ -793,6 +1093,7 @@ La5_fb_attr:
  	/* Ensure TTEs are visible */
  	dsb		ish
  
@@ -3830,7 +5995,7 @@ index 4c8c3a0ca499..b4c642d5e84c 100644
  
  	b		common_start
  
-@@ -923,10 +1229,24 @@ common_start:
+@@ -923,10 +1224,24 @@ common_start:
  	PAC_INIT_KEY_STATE tmp=x0, tmp2=x1
  #endif /* HAS_APPLE_PAC */
  
@@ -3838,7 +6003,7 @@ index 4c8c3a0ca499..b4c642d5e84c 100644
 +	cbnz	x21, 1f								// boot CPU cold start only
 +	LOADER_CHECKPOINT 4
 +1:
-+	cbz		x21, 2f								// K2b: a secondary (x27 is the boot CPU's garbage)
++	cbz		x21, 2f								// A-K2b: a secondary (x27 is the boot CPU's garbage)
 +	VAYU_SMP_CRUMB 6
 +2:
 +#endif
@@ -4091,7 +6256,7 @@ index 0ed830ff4098..a5f9b5f220d6 100644
 +void sweet_early_disable(void) { }
 +#endif /* VAYU */
 diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
-index 68f208705dd9..1e0f1048f721 100644
+index 68f208705dd9..5654639db7d4 100644
 --- a/osfmk/conf/files.arm64
 +++ b/osfmk/conf/files.arm64
 @@ -62,9 +62,42 @@ osfmk/arm/arm_init.c	optional config_pmap_ppl
@@ -4105,40 +6270,96 @@ index 68f208705dd9..1e0f1048f721 100644
 +
 +# --- VAYU driver ports: one block per port (PORTING.md); a port adds its lines inside its own block only ---
 +
-+# K1 (boot, start.s, loader, PE):
++# A-K1 (boot, start.s, loader, PE):
 +osfmk/arm64/loader_return.c	optional scion_vayu
 +osfmk/arm64/user_exception_trace.c	optional scion_vayu
-+# end K1
++# end A-K1
 +
-+# K2 (CPU, GIC, timer, PSCI):
++# A-K2 (CPU, GIC, timer, PSCI):
 +osfmk/arm64/gic_v3_irq.c	optional scion_vayu
 +osfmk/arm64/psci_smp.c	optional scion_vayu
-+# end K2
++# end A-K2
 +
-+# K3 (VM, pmap, DMA):
++# A-K3 (VM, pmap, DMA):
 +osfmk/arm64/vayu_mem.c	optional scion_vayu
-+# end K3
++# end A-K3
 +
-+# K4 (PAC / arm64e):
-+# end K4
++# A-K4 (PAC / arm64e):
++# end A-K4
 +
-+# K5 (IOKit GUI, KeyStore, display):
-+# end K5
++# A-K5 (IOKit GUI, KeyStore, display):
++# end A-K5
 +
-+# K6 (storage (UFS, NBD, HFS/APFS), USB-NCM):
-+# end K6
++# A-K6 (storage (UFS, NBD, HFS/APFS), USB-NCM):
++# end A-K6
 +
-+# K7 (touch, buttons, haptics):
-+# end K7
++# A-K7 (touch, buttons, haptics):
++# end A-K7
 +
-+# K8 (Adreno 640, HakiosGPU):
-+# end K8
++# A-K8 (Adreno 640, HakiosGPU):
++# end A-K8
 +
  osfmk/arm64/arm64_hypercall.c	standard
  osfmk/arm/io_map.c		standard
  osfmk/arm64/loose_ends.c	standard
+diff --git a/osfmk/ipc/ipc_port.c b/osfmk/ipc/ipc_port.c
+index e30f90c39161..21616a1a286a 100644
+--- a/osfmk/ipc/ipc_port.c
++++ b/osfmk/ipc/ipc_port.c
+@@ -3240,6 +3240,41 @@ ipc_port_free(
+ 	ip_free(port);
+ }
+ 
++/*
++ * VAYU (B-EDR), boot-arg vayu_edr_trace=1 (default off): for a sender blocked on a full queue, where the port's
++ * receive right is and what its queue holds, in the wait record's flags (kern/kcdata.h VAYU_WAITINFO_*, printed by
++ * bsd/dev/vayu_stackshot.c). A port launchd holds for an on-demand job (MACH_PORT_TEMPOWNER, no importance task yet)
++ * otherwise reads as STACKSHOT_WAITOWNER_INTRANSIT ("in transit") although it sits in launchd's space: then the
++ * owner becomes the pid of the space that holds it. Debugger context, as the caller: fields read, no lock taken
++ * (the caller has checked the port is not locked).
++ */
++static TUNABLE(bool, vayu_edr_trace, "vayu_edr_trace", false);
++
++static void
++kdp_mqueue_send_vayu_trace(ipc_port_t port, thread_waitinfo_v2_t *waitinfo)
++{
++	uint32_t f = VAYU_WAITINFO_TRACED;
++
++	f |= port->ip_tempowner ? VAYU_WAITINFO_TEMPOWNER : 0;
++	f |= port->ip_has_watchport ? VAYU_WAITINFO_WATCHPORT : 0;
++	f |= port->ip_sync_bootstrap_checkin ? VAYU_WAITINFO_CHECKIN : 0;
++	f |= circle_queue_empty(&port->ip_messages.imq_messages) ? VAYU_WAITINFO_EMPTY : 0;
++	f |= (uint32_t)MIN(port->ip_messages.imq_msgcount, 0xff) << 16;
++	f |= (uint32_t)MIN(port->ip_messages.imq_qlimit, 0xff) << 8;
++	if (waitinfo->owner == STACKSHOT_WAITOWNER_INTRANSIT && ip_in_a_space(port)) {
++		ipc_space_t space = port->ip_receiver;
++
++		if (space == ipc_space_kernel) {
++			waitinfo->owner = STACKSHOT_WAITOWNER_KERNEL;
++			f |= VAYU_WAITINFO_RECEIVER;
++		} else if (space != IS_NULL && space->is_task != TASK_NULL) {
++			waitinfo->owner = pid_from_task(space->is_task);
++			f |= VAYU_WAITINFO_RECEIVER;
++		}
++	}
++	waitinfo->wait_flags |= f;
++}
++
+ /*
+  *	Routine:	kdp_mqueue_send_find_owner
+  *	Purpose:
+@@ -3313,6 +3348,9 @@ kdp_mqueue_send_find_owner(
+ 		} else if (ip_is_bootstrap_port(port)) {
+ 			waitinfo->wait_flags |= STACKSHOT_WAITINFO_FLAGS_BOOTSTRAP;
+ 		}
++		if (vayu_edr_trace) {
++			kdp_mqueue_send_vayu_trace(port, waitinfo);
++		}
+ 	}
+ }
+ 
 diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
-index a710bb962c59..a2a193a798e1 100644
+index a710bb962c59..fd035cbdabee 100644
 --- a/osfmk/kern/debug.c
 +++ b/osfmk/kern/debug.c
 @@ -1258,10 +1258,36 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
@@ -4147,7 +6368,7 @@ index a710bb962c59..a2a193a798e1 100644
  
 +#if defined(ARM64_BOARD_CONFIG_VAYU)
 +	/*
-+	 * K2b: the whole panic on one CPU. Below, the debugger state of THIS CPU is counted (CPUDEBUGGERCOUNT, per CPU)
++	 * A-K2b: the whole panic on one CPU. Below, the debugger state of THIS CPU is counted (CPUDEBUGGERCOUNT, per CPU)
 +	 * and the nested-panic check and the platform hooks run, all while still preemptible; interrupts and preemption
 +	 * go off only after them. With SMP a thread that panics where it may be preempted (pid 1's exit: "initproc failed
 +	 * to start") can be moved to another CPU in between, whose state then says it is not in a panic: the first console
@@ -4165,7 +6386,7 @@ index a710bb962c59..a2a193a798e1 100644
  #endif
 +#if defined(ARM64_BOARD_CONFIG_VAYU)
 +	{
-+		/* K2b: which CPU panics, said to the loader's log and written back to RAM before anything else */
++		/* A-K2b: which CPU panics, said to the loader's log and written back to RAM before anything else */
 +		extern void loader_log_line(const char *line);
 +		extern void loader_log_sync(void);
 +		char vline[96];
@@ -4200,7 +6421,7 @@ index a710bb962c59..a2a193a798e1 100644
  	if (sweet_panic_hook != NULL && !sweet_panic_hook_ran) {
 +#if defined(ARM64_BOARD_CONFIG_VAYU)
 +		{
-+			/* K2b: this CPU begins the way back (loader_return) */
++			/* A-K2b: this CPU begins the way back (loader_return) */
 +			extern void loader_log_line(const char *line);
 +			extern void loader_log_sync(void);
 +			char vline[96];
@@ -4261,6 +6482,338 @@ index 66bb14fbb72f..cdb53efcbe82 100644
  	assert(exception != EXC_RPC_ALERT);
  
  	/*
+diff --git a/osfmk/kern/kcdata.h b/osfmk/kern/kcdata.h
+index 633aac8b8565..9c36c80c2389 100644
+--- a/osfmk/kern/kcdata.h
++++ b/osfmk/kern/kcdata.h
+@@ -1146,6 +1146,15 @@ typedef struct stackshot_thread_waitinfo_v2 {
+ 	uint32_t wait_flags;    /* info about the wait */
+ #define STACKSHOT_WAITINFO_FLAGS_SPECIALREPLY 0x1  /* We're waiting on a special reply port */
+ #define STACKSHOT_WAITINFO_FLAGS_BOOTSTRAP 0x2  /* We're waiting on a bootstrap port */
++/* VAYU, boot-arg vayu_edr_trace=1 only: a send wait's port as kdp_mqueue_send_find_owner saw it (bsd/dev/vayu_stackshot.c) */
++#define VAYU_WAITINFO_TRACED            0x80000000 /* the bits below were filled in */
++#define VAYU_WAITINFO_TEMPOWNER         0x40000000 /* ip_tempowner: importance held for a later receiver */
++#define VAYU_WAITINFO_RECEIVER          0x20000000 /* owner: the pid of the space holding the receive right (not INTRANSIT) */
++#define VAYU_WAITINFO_WATCHPORT         0x10000000 /* ip_has_watchport: pushes go to a spawned task's thread */
++#define VAYU_WAITINFO_CHECKIN           0x08000000 /* ip_sync_bootstrap_checkin */
++#define VAYU_WAITINFO_EMPTY             0x04000000 /* no message queued (the count includes places senders reserved) */
++#define VAYU_WAITINFO_COUNT(f)          (((f) >> 16) & 0xff)    /* imq_msgcount, at most 255 */
++#define VAYU_WAITINFO_LIMIT(f)          (((f) >> 8) & 0xff)     /* imq_qlimit, at most 255 */
+ } __attribute__((packed)) thread_waitinfo_v2_t;
+ 
+ 
+diff --git a/osfmk/kern/mk_timer.c b/osfmk/kern/mk_timer.c
+index fc9d9a72b4fa..0c6734ff3d4d 100644
+--- a/osfmk/kern/mk_timer.c
++++ b/osfmk/kern/mk_timer.c
+@@ -46,6 +46,16 @@
+ 
+ #include <kern/lock_group.h>
+ #include <kern/thread_call.h>
++#include <kern/thread.h>
++#include <kern/cpu_number.h>
++#include <kern/clock.h>
++#include <kern/misc_protos.h>
++#include <os/atomic_private.h>
++#include <pexpert/pexpert.h>
++#include <string.h>
++#if defined(__arm64__)
++#include <pexpert/arm64/board_config.h>
++#endif
+ 
+ struct mk_timer {
+ 	decl_simple_lock_data(, lock);
+@@ -55,6 +65,7 @@ struct mk_timer {
+ 	int                     active;
+ 	ipc_port_t XNU_PTRAUTH_SIGNED_PTR("mk_timer.port") port;
+ 	ipc_kmsg_t XNU_PTRAUTH_SIGNED_PTR("mk_timer.prealloc") prealloc;
++	int                     vt_slot;        /* vayu_ca_timer_trace: its slot + 1, 0 when not traced */
+ };
+ 
+ static ZONE_DEFINE_TYPE(mk_timer_zone, "mk_timer",
+@@ -62,6 +73,179 @@ static ZONE_DEFINE_TYPE(mk_timer_zone, "mk_timer",
+ 
+ static void mk_timer_expire(void *p0, void *p1);
+ 
++/*
++ * VAYU diagnostics (B-I27b; Sol's next SMP probe, reports/ios27-perf/smp-sol-answer.md): vayu_ca_timer_trace=1 (default 0:
++ * nothing here runs) follows the Mach timers of backboardd and SpringBoard -- CoreAnimation's display timer and the
++ * run loops' timers are mk_timers -- through arm, cancel and expiry, without changing what they do. p30a/p30b (2 and 7
++ * CPUs) ran with 0 presents while SpringBoard's main thread sat idle in its run loop; on 1 CPU (p29/p32) the same
++ * build draws. What tells the cases apart (Sol's table): a deadline long past with no expiry while the CPU's timer
++ * ticks stop or go on; expiries whose message is not sent; arm/expire/re-arm going on regularly (then the timers are
++ * not it); a timer cancelled and not armed again.
++ *
++ * Each traced timer gets a slot of counters at creation (at most VT_SLOTS, 192; it is freed
++ * with the timer). The counters are bumped under the timer's own lock or with relaxed atomics; nothing prints there.
++ * A thread prints, every vayu_ca_timer_trace_ms (default 10000), one line per slot that changed or is overdue
++ *   VAYU CATIMER: SpringBoard[30] port 0x2a03: +arms N +cancels N +expiries N (sent N, no message N, unarmed N) late
++ *       max M us; armed: deadline in D ms | D ms past (armed on cpu C T ms ago); last expiry E ms ago on cpu C [OVERDUE]
++ * and one line of each CPU's timer interrupts since the last round (vayu_timer_ticks, osfmk/arm64/sleh.c).
++ */
++#define VT_SLOTS        192             /* (SpringBoard alone has a run loop timer per thread and mode) */
++#define VT_OVERDUE_MS   250
++
++struct vt_slot {
++	uint32_t in_use, pid, name, cpu_arm, cpu_exp, flags;
++	char comm[17];
++	uint64_t arms, cancels, expiries, sent, nomsg, unarmed;
++	uint64_t late_max;                      /* abs units, since the last print */
++	uint64_t deadline, armed_at, expired_at, created;
++	uint64_t p_arms, p_cancels, p_expiries; /* at the last print */
++	bool armed;
++	bool said;                              /* printed once at least (a never-armed timer is said once too) */
++};
++
++static struct vt_slot vt_slots[VT_SLOTS];
++static uint32_t vt_on = 2;                      /* 2: not looked at yet */
++static uint32_t vt_every_ms = 10000;
++static uint32_t vt_thread_started, vt_full;
++
++extern void IOSleep(unsigned int milliseconds);
++extern int proc_selfpid(void);
++extern void proc_selfname(char *buf, int size);
++#if defined(VAYU)
++extern uint64_t vayu_timer_ticks[];
++#endif
++
++static uint64_t
++vt_ms(uint64_t abs)
++{
++	uint64_t ns = 0;
++
++	absolutetime_to_nanoseconds(abs, &ns);
++	return ns / NSEC_PER_MSEC;
++}
++
++static void
++vt_print_thread(__unused void *arg, __unused wait_result_t wr)
++{
++#if defined(VAYU)
++	uint64_t ticks_then[MAX_CPUS] = { 0 };
++#endif
++	for (;;) {
++		uint64_t now;
++
++		IOSleep(vt_every_ms);
++		now = mach_absolute_time();
++		for (int i = 0; i < VT_SLOTS; i++) {
++			struct vt_slot *v = &vt_slots[i];
++			uint64_t arms, cancels, expiries, deadline, armed_at, expired_at, late;
++			bool armed, overdue;
++			char when[48];
++
++			if (os_atomic_load(&v->in_use, acquire) != 1) {   /* (2: being filled) */
++				continue;
++			}
++			arms = os_atomic_load(&v->arms, relaxed);
++			cancels = os_atomic_load(&v->cancels, relaxed);
++			expiries = os_atomic_load(&v->expiries, relaxed);
++			deadline = os_atomic_load(&v->deadline, relaxed);
++			armed_at = os_atomic_load(&v->armed_at, relaxed);
++			expired_at = os_atomic_load(&v->expired_at, relaxed);
++			armed = os_atomic_load(&v->armed, relaxed);
++			late = os_atomic_xchg(&v->late_max, 0, relaxed);
++			overdue = armed && deadline != 0 && now > deadline && vt_ms(now - deadline) >= VT_OVERDUE_MS;
++			if (arms == v->p_arms && cancels == v->p_cancels && expiries == v->p_expiries && !overdue && v->said) {
++				continue;       /* (quiet, and said once already) */
++			}
++			if (!armed) {
++				snprintf(when, sizeof(when), "not armed");
++			} else if (deadline > now) {
++				snprintf(when, sizeof(when), "armed: deadline in %llu ms", vt_ms(deadline - now));
++			} else {
++				snprintf(when, sizeof(when), "armed: deadline %llu ms past", vt_ms(now - deadline));
++			}
++			printf("VAYU CATIMER: %s[%u] port 0x%x: +arms %llu +cancels %llu +expiries %llu (sent %llu, no message %llu, "
++			    "unarmed %llu) late max %llu us; %s (armed on cpu %u %llu ms ago); last expiry %s%llu ms ago on cpu %u%s\n",
++			    v->comm, v->pid, v->name, arms - v->p_arms, cancels - v->p_cancels, expiries - v->p_expiries,
++			    os_atomic_load(&v->sent, relaxed), os_atomic_load(&v->nomsg, relaxed),
++			    os_atomic_load(&v->unarmed, relaxed), vt_ms(late * 1000), when, os_atomic_load(&v->cpu_arm, relaxed),
++			    armed_at ? vt_ms(now - armed_at) : 0, expired_at ? "" : "(none) ", expired_at ? vt_ms(now - expired_at) : 0,
++			    os_atomic_load(&v->cpu_exp, relaxed), overdue ? " OVERDUE" : "");
++			v->said = true;
++			v->p_arms = arms;
++			v->p_cancels = cancels;
++			v->p_expiries = expiries;
++		}
++#if defined(VAYU)
++		{
++			char line[256];
++			int at = 0;
++
++			for (int c = 0; c < MAX_CPUS && at < (int)sizeof(line) - 24; c++) {
++				uint64_t t = os_atomic_load(&vayu_timer_ticks[c], relaxed);
++
++				at += snprintf(line + at, sizeof(line) - (size_t)at, " c%d +%llu", c, t - ticks_then[c]);
++				ticks_then[c] = t;
++			}
++			printf("VAYU CATIMER: timer interrupts in %u ms:%s; slots full %u times\n", vt_every_ms, line,
++			    os_atomic_load(&vt_full, relaxed));
++		}
++#endif
++	}
++}
++
++/* At creation: a slot if this process is one of the two and the trace is on (vt_slot is 0 otherwise). */
++static void
++vt_created(struct mk_timer *timer, mach_port_name_t name)
++{
++	char comm[17] = "";
++
++	if (vt_on == 2) {
++		uint32_t on = 0;
++
++		PE_parse_boot_argn("vayu_ca_timer_trace", &on, sizeof(on));
++		PE_parse_boot_argn("vayu_ca_timer_trace_ms", &vt_every_ms, sizeof(vt_every_ms));
++		vt_every_ms = vt_every_ms < 1000 ? 1000 : vt_every_ms > 600000 ? 600000 : vt_every_ms;
++		vt_on = on != 0;
++	}
++	if (!vt_on) {
++		return;
++	}
++	proc_selfname(comm, sizeof(comm));
++	if (strcmp(comm, "backboardd") != 0 && strcmp(comm, "SpringBoard") != 0) {
++		return;
++	}
++	if (os_atomic_cmpxchg(&vt_thread_started, 0, 1, relaxed)) {
++		thread_t thread;
++
++		if (kernel_thread_start(vt_print_thread, NULL, &thread) == KERN_SUCCESS) {
++			thread_deallocate(thread);
++			printf("VAYU CATIMER: vayu_ca_timer_trace=1: the Mach timers of backboardd and SpringBoard, a line per "
++			    "changed timer every %u ms (at most %d timers)\n", vt_every_ms, VT_SLOTS);
++		}
++	}
++	for (int i = 0; i < VT_SLOTS; i++) {
++		struct vt_slot *v = &vt_slots[i];
++
++		if (os_atomic_cmpxchg(&v->in_use, 0, 2, acquire)) {     /* 2: being filled */
++			bzero((char *)v + sizeof(v->in_use), sizeof(*v) - sizeof(v->in_use));
++			v->pid = (uint32_t)proc_selfpid();
++			v->name = name;
++			strlcpy(v->comm, comm, sizeof(v->comm));
++			v->created = mach_absolute_time();
++			os_atomic_store(&v->in_use, 1, release);
++			timer->vt_slot = i + 1;
++			return;
++		}
++	}
++	os_atomic_inc(&vt_full, relaxed);
++}
++
++static inline struct vt_slot *
++vt_of(struct mk_timer *timer)
++{
++	return timer->vt_slot != 0 ? &vt_slots[timer->vt_slot - 1] : NULL;
++}
++
+ mach_port_name_t
+ mk_timer_create_trap(
+ 	__unused struct mk_timer_create_trap_args *args)
+@@ -101,6 +285,7 @@ mk_timer_create_trap(
+ 
+ 	ip_mq_unlock(port);
+ 
++	vt_created(timer, name);
+ 	return name;
+ }
+ 
+@@ -108,8 +293,12 @@ static void
+ mk_timer_unlock_and_destroy(struct mk_timer *timer, ipc_port_t port)
+ {
+ 	ipc_kmsg_t kmsg = timer->prealloc;
++	struct vt_slot *v = vt_of(timer);
+ 
+ 	simple_unlock(&timer->lock);
++	if (v != NULL) {
++		os_atomic_store(&v->in_use, 0, release);
++	}
+ 
+ 	zfree(mk_timer_zone, timer);
+ 	ipc_kmsg_keep_alive_abandon(kmsg);
+@@ -153,6 +342,22 @@ mk_timer_expire(
+ 	assert(port != IP_NULL);
+ 	assert(timer->active > 0);
+ 
++	struct vt_slot *vt = vt_of(timer);
++	if (vt != NULL) {
++		uint64_t now = mach_absolute_time(), deadline = os_atomic_load(&vt->deadline, relaxed);
++
++		os_atomic_inc(&vt->expiries, relaxed);
++		os_atomic_store(&vt->expired_at, now, relaxed);
++		os_atomic_store(&vt->cpu_exp, (uint32_t)cpu_number(), relaxed);
++		if (!(timer->is_armed && timer->active == 1)) {
++			os_atomic_inc(&vt->unarmed, relaxed);
++		}
++		if (deadline != 0 && now > deadline && now - deadline > os_atomic_load(&vt->late_max, relaxed)) {
++			os_atomic_store(&vt->late_max, now - deadline, relaxed);
++		}
++		os_atomic_store(&vt->armed, false, relaxed);
++	}
++
+ 	while (timer->is_armed && timer->active == 1) {
+ 		timer->is_armed = false;
+ 		simple_unlock(&timer->lock);
+@@ -160,6 +365,10 @@ mk_timer_expire(
+ 		if (ipc_kmsg_keep_alive_try_reusing(kmsg)) {
+ 			mk_timer_expire_msg_t *msg;
+ 
++			if (vt != NULL) {
++				os_atomic_inc(&vt->sent, relaxed);
++			}
++
+ 			msg = __container_of(ikm_header(kmsg),
+ 			    mk_timer_expire_msg_t, header);
+ 			bzero(msg, sizeof(mk_timer_expire_msg_t));
+@@ -169,6 +378,8 @@ mk_timer_expire(
+ 			msg->header.msgh_remote_port = port;
+ 
+ 			kernel_mach_msg_send_kmsg(kmsg);
++		} else if (vt != NULL) {
++			os_atomic_inc(&vt->nomsg, relaxed);
+ 		}
+ 
+ 		simple_lock(&timer->lock, LCK_GRP_NULL);
+@@ -281,6 +492,20 @@ mk_timer_arm_trap_internal(mach_port_name_t name, uint64_t expire_time, uint64_t
+ 				now = mach_absolute_time();
+ 			}
+ 
++			struct vt_slot *vt = vt_of(timer);
++			if (vt != NULL) {
++				/* (a continuous deadline is kept as the absolute one it stands for) */
++				uint64_t deadline = (mk_timer_flags & MK_TIMER_CONTINUOUS) ?
++				    mach_absolute_time() + (expire_time > now ? expire_time - now : 0) : expire_time;
++
++				os_atomic_inc(&vt->arms, relaxed);
++				os_atomic_store(&vt->deadline, deadline, relaxed);
++				os_atomic_store(&vt->armed_at, mach_absolute_time(), relaxed);
++				os_atomic_store(&vt->cpu_arm, (uint32_t)cpu_number(), relaxed);
++				os_atomic_store(&vt->flags, (uint32_t)mk_timer_flags, relaxed);
++				os_atomic_store(&vt->armed, true, relaxed);
++			}
++
+ 			if (expire_time > now) {
+ 				uint32_t tcflags = THREAD_CALL_DELAY_USER_NORMAL;
+ 
+@@ -374,11 +599,17 @@ mk_timer_cancel_trap(
+ 		ip_mq_unlock(port);
+ 
+ 		if (timer->is_armed) {
++			struct vt_slot *vt = vt_of(timer);
++
+ 			armed_time = thread_call_get_armed_deadline(&timer->mkt_thread_call);
+ 			if (thread_call_cancel(&timer->mkt_thread_call)) {
+ 				timer->active--;
+ 			}
+ 			timer->is_armed = false;
++			if (vt != NULL) {
++				os_atomic_inc(&vt->cancels, relaxed);
++				os_atomic_store(&vt->armed, false, relaxed);
++			}
+ 		}
+ 
+ 		simple_unlock(&timer->lock);
 diff --git a/osfmk/kern/task.c b/osfmk/kern/task.c
 index a80e96fcf5cf..35d3549c32a5 100644
 --- a/osfmk/kern/task.c
@@ -4294,10 +6847,10 @@ index a80e96fcf5cf..35d3549c32a5 100644
  #else
  #ifdef MACH_BSD
 diff --git a/pexpert/arm/pe_bootargs.c b/pexpert/arm/pe_bootargs.c
-index 3251cf1e96a6..ec49bfbe9df2 100644
+index 3251cf1e96a6..cd01eb60bbb5 100644
 --- a/pexpert/arm/pe_bootargs.c
 +++ b/pexpert/arm/pe_bootargs.c
-@@ -3,12 +3,27 @@
+@@ -3,12 +3,25 @@
   */
  #include <pexpert/pexpert.h>
  #include <pexpert/boot.h>
@@ -4314,9 +6867,7 @@ index 3251cf1e96a6..ec49bfbe9df2 100644
 +/*
 + * VAYU: the boot arguments are the loader's whole command line when it has put one in the device tree as /chosen
 + * "hakios-bootargs" (xnuloader 1.9): boot_args.CommandLine holds BOOT_LINE_LENGTH - 1 = 1023 characters on this XNU
-+ * (607 on 8796), and a line with all the vayu drivers' arguments is about 2.5 KB (the iOS 16.5 daily build 3: the camera,
 + * Bluetooth, NFC and sensor arguments came last and were cut). Until the device tree can be read, and with a loader
-+ * that does not give it, boot_args' own copy is the answer. From the iOS 16.5 line (tree 6a36d992) pexpert/arm/pe_bootargs.c.
 + */
 +static char vayu_bootargs[PE_BOOT_ARGS_LENGTH];
 +static volatile int vayu_bootargs_state;       /* 0: not looked for yet; 1: the device tree's copy; -1: boot_args' */
@@ -4325,7 +6876,7 @@ index 3251cf1e96a6..ec49bfbe9df2 100644
  char *
  PE_boot_args(
  	void)
-@@ -17,6 +32,28 @@ PE_boot_args(
+@@ -17,6 +30,28 @@ PE_boot_args(
  	if (starlte_boot_line[0] != '\0') {
  		return starlte_boot_line;
  	}
@@ -4355,7 +6906,7 @@ index 3251cf1e96a6..ec49bfbe9df2 100644
  	return (char *)((boot_args *)PE_state.bootArgs)->CommandLine;
  }
 diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
-index 73b33b05098d..91da4f644ac7 100644
+index 73b33b05098d..7936ce022e2c 100644
 --- a/pexpert/arm/pe_fiq.c
 +++ b/pexpert/arm/pe_fiq.c
 @@ -53,13 +53,42 @@ _gic_write32(vm_offset_t addr, uint32_t value)
@@ -4401,7 +6952,7 @@ index 73b33b05098d..91da4f644ac7 100644
  		vm_offset_t gicr_pe_base = gicr_base + offset;
  		uint64_t gicr_typer = gicr_read64(GICR_TYPER);
  		uint32_t aff_value = (uint32_t) (gicr_typer >> GICR_TYPER_AFFINITY_VALUE_SHIFT) & (MPIDR_AFF1_MASK | MPIDR_AFF0_MASK);
-@@ -148,9 +177,27 @@ pe_init_fiq()
+@@ -148,9 +177,26 @@ pe_init_fiq()
  
  	// Find the redistributor for this processor
  	vm_offset_t gicr_pe_base = find_gicr_pe_base();
@@ -4418,7 +6969,6 @@ index 73b33b05098d..91da4f644ac7 100644
  	uint32_t gicr_waker = gicr_read32(GICR_WAKER);
 +#if defined(VAYU)
 +	/*
-+	 * K2b, with vayu_smp=1: as the 8796 kernel that runs SMP on this phone (the iOS 16.5 line (tree 6a36d992) gic_v3_irq.c
 +	 * gic_v3_irq_cpu_init): wake the redistributor when either bit says asleep. A core the firmware has just powered
 +	 * up may have ProcessorSleep set with ChildrenAsleep already clear, and then the test below leaves it asleep.
 +	 */
@@ -4429,12 +6979,12 @@ index 73b33b05098d..91da4f644ac7 100644
  	if (gicr_waker & GICR_WAKER_CHILDRENASLEEP) {
  		gicr_waker &= ~GICR_WAKER_PROCESSORSLEEP;
  
-@@ -200,6 +247,12 @@ pe_init_fiq()
+@@ -200,6 +246,12 @@ pe_init_fiq()
  	__builtin_arm_wsr64("ICC_BPR0_EL1", 0);
  #endif /* SWEET */
  	__builtin_arm_wsr64("ICC_PMR_EL1", 0xFF);
 +#if defined(VAYU)
-+	/* K2b, vayu_smp=1 (b4 gic_v3_irq_cpu_init): no priority left active by whatever ran on this core before */
++	/* A-K2b, vayu_smp=1 (b4 gic_v3_irq_cpu_init): no priority left active by whatever ran on this core before */
 +	if (vayu_smp_enabled()) {
 +		__builtin_arm_wsr64("S3_0_C12_C9_0", 0);       /* ICC_AP1R0_EL1 */
 +	}
@@ -4442,6 +6992,37 @@ index 73b33b05098d..91da4f644ac7 100644
  
  	// Set EOI mode of this processor
  	uint64_t icc_ctlr = __builtin_arm_rsr64("ICC_CTLR_EL1");
+diff --git a/pexpert/arm/pe_init.c b/pexpert/arm/pe_init.c
+index 07ff9496c23f..d75ec5bd3c95 100644
+--- a/pexpert/arm/pe_init.c
++++ b/pexpert/arm/pe_init.c
+@@ -972,3 +972,26 @@ PE_device_is_simulated(void)
+ {
+ 	return strnstr(gTargetTypeBuffer, "sim", sizeof(gTargetTypeBuffer)) != NULL;
+ }
++
++/* I27-RESET D1a: invoked only by vayu_pram_cal=1, with a loader present, before switch_root. */
++bool PE_vayu_pram_calibrate(void);
++_Static_assert(sizeof(struct embedded_panic_header) == 225, "update xnuloader/prevpanic.h for this panic ABI");
++bool
++PE_vayu_pram_calibrate(void)
++{
++	uint8_t marker[64] = { 0 };
++	uint32_t fields[4] = { 0x49323743u, 0, 1, sizeof(marker) };
++	static const char text[] = "I27-PRAM-CAL cold ResetSystem/PBRP";
++
++	if (gPanicBase == 0 || gPanicSize != 0x80000) {
++		return false;
++	}
++	memcpy(marker, fields, sizeof(fields));
++	memcpy(marker + sizeof(fields), text, sizeof(text));
++	fields[1] = crc32(0, marker + 8, sizeof(marker) - 8);
++	memcpy(marker + 4, &fields[1], sizeof(fields[1]));
++	memcpy((void *)gPanicBase, marker, sizeof(marker));
++	__asm__ volatile ("dsb sy" ::: "memory");
++	printf("pram-cal: marker I27-PRAM-CAL bytes=%lu crc=%#x; controlled loader return\n", sizeof(marker), fields[1]);
++	return true;
++}
 diff --git a/pexpert/pexpert/arm64/Makefile b/pexpert/pexpert/arm64/Makefile
 index c524202a7155..146b8c0eb238 100644
 --- a/pexpert/pexpert/arm64/Makefile

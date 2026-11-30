@@ -7,15 +7,14 @@
  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
  */
 /*
- * VAYU (K5): the arithmetic of the display, without the kernel. New work of this tree. Every function here is pure
+ * VAYU : the arithmetic of the display, without the kernel. New work of this tree. Every function here is pure
  * (integers and caller-given memory in, integers out, no global state, no kernel header), so the very code
- * SweetFramebuffer.cpp runs is what tools/vayu/tests/k5 runs on a host.
+ * SweetFramebuffer.cpp runs is what tools/vayu/tests/a-k5 runs on a host.
  *
  *   vayu_fb_check()        is the framebuffer the loader handed over (boot_args.Video) one the kernel may draw into?
  *   vayu_fb_layout()       where the presented ("logical") display lies on the panel
  *   vayu_fb_swap_len()     how much of a SwapEnd record is taken, from the inband bytes or a descriptor
  *   vayu_fb_crc_*()        the CRC-32 (IEEE, zlib's) of a picture's R, G, B bytes, row-major: what the kernel logs
- *                          for each frame and what a host computes from a saved picture
  */
 #ifndef _VAYU_FB_RULES_H_
 #define _VAYU_FB_RULES_H_

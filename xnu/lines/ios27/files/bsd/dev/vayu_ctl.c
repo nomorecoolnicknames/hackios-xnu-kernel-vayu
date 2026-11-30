@@ -15,7 +15,7 @@
  *     file's data, published by physical address through osfmk/arm64/loader_return.c) and
  *     answers each request;
  *   - touches and buttons go to whatever input driver registered itself (vayu_ctl_set_input(),
- *     sys/vayu_ctl.h: the touch port, K7); with none, those requests are answered
+ *     sys/vayu_ctl.h: the touch port, A-K7); with none, those requests are answered
  *     VAYU_CTL_ERR_NOINPUT and nothing is pretended;
  *   - shell commands and file reads are handed to /redwood/bin/usbctld through
  *     /dev/vayu-ctl, a character device with one job in flight: the agent reads a command,
@@ -27,7 +27,6 @@
  * "oem screenshot".  Nothing here talks to the USB controller: the loader keeps it, which is
  * what makes this work in the middle of a run.
  *
- * Origin: the iOS 16.5 line's NBD branch (d0e149d) bsd/dev/vayu_ctl.c (the 8796 line). Ported to xnu-12377 (K6): off unless
  * vayu27=1 usbctl=1 (the 8796 line was on unless usbctl=0); the synthetic input through a registered driver
  * instead of hakios.input.c's calls, which are not in this tree.
  */
@@ -290,16 +289,23 @@ vctl_button(uint32_t which, uint32_t ms)
 	vctl_post(HAKIOS_BUTTON_UP, which, 0, 0);
 }
 
+void
+vayu_ctl_home_swipe(void)
+{
+	const uint32_t center = (UINT16_MAX + 1) / 2;
+	const uint32_t bottom = UINT16_MAX * 996 / 1000;
+	const uint32_t end = UINT16_MAX * 55 / 100;
+
+	/* The swipe takes panel fractions, just like explicit swipe commands. */
+	vctl_swipe(center, bottom, center, end, 250);
+}
+
 static int64_t
 vctl_key(uint32_t key)
 {
-	uint32_t w = 0, h = 0;
-
-	vctl_panel_size(&w, &h);
 	switch (key) {
 	case VAYU_CTL_KEY_HOME:
-		/* the gesture, not the HID button: an iPhone of this generation has no home button */
-		vctl_swipe(w / 2, h > 1 ? h - 1 : h, w / 2, (uint32_t)(h * 55 / 100), 250);
+		vayu_ctl_home_swipe();
 		return VAYU_CTL_OK;
 	case VAYU_CTL_KEY_POWER:
 		vctl_button(HAKIOS_BUTTON_LOCK, 80);

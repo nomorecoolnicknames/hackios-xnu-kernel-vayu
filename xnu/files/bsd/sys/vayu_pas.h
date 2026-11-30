@@ -87,6 +87,7 @@ bool vayu_soc_check(const char *who);
 uint32_t vayu_smem_alloc(uint16_t host, uint32_t item, uint32_t size, const char *who);
 uint32_t vayu_smem_item(uint16_t host, uint32_t item, uint32_t *size);  /* the item's offset in the shared memory; 0: not there */
 bool vayu_smem_peek(uint64_t offset, void *to, uint32_t size);
+bool vayu_smem_view(uint64_t offset, uint32_t size, uint64_t *phys, const volatile uint8_t **virt);
 void vayu_smem_census_all(const char *who);      /* every partition of the table of contents, sizes, first bytes (masked) and text */
 void vayu_smem_census(const char *who, uint16_t host);   /* every item of partitions 0+host and global, sizes and text (reads only) */
 uint32_t vayu_smem_word(uint32_t offset);
