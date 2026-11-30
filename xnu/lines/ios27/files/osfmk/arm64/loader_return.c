@@ -40,6 +40,7 @@
 #include <arm/cpu_internal.h>
 #include <arm/machine_routines.h>
 #include <arm64/proc_reg.h>
+#include <arm64/vayu_irq_diag.h>
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
 #include <pexpert/arm64/board_config.h>
@@ -800,6 +801,11 @@ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_
 	if (as_panic) {
 		panic("return_panic: the panic that was asked for, on cpu %d", cpu_number());
 	}
+#if SCHED_HYGIENE_DEBUG
+	if (vayu_irq_diag_min_ticks != 0) {
+		vayu_irq_diag_finish();
+	}
+#endif
 	loader_stops(true);
 	loader_return();
 }

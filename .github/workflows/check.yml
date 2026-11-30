@@ -1,0 +1,34 @@
+name: check
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Python compiles
+        run: |
+          git ls-files '*.py' | xargs -r python3 -m py_compile
+      - name: Shell scripts parse
+        run: |
+          git ls-files '*.sh' xl | xargs -r -n1 bash -n
+      - name: Makefile help
+        run: make help
+      - name: Provenance check
+        run: python3 tools/provenance-check.py
+      - name: Kernel patches apply cleanly
+        run: |
+          git clone -q --depth 1 --branch xnu-8796.121.2 https://github.com/apple-oss-distributions/xnu.git /tmp/xnu-8796
+          git -C /tmp/xnu-8796 apply --whitespace=nowarn --check "$PWD/xnu/hakios.patch"
+          git -C /tmp/xnu-8796 apply --whitespace=nowarn --check "$PWD/xnu/lines/macos13/hakios.patch"
+          git init -q /tmp/xnu-12377
+          git -C /tmp/xnu-12377 remote add origin https://github.com/Scion-Project/xnu.git
+          git -C /tmp/xnu-12377 fetch -q --depth 1 origin c2f63b275f83406995066d6e6e29e4ce7a8ba56d
+          git -C /tmp/xnu-12377 checkout -q FETCH_HEAD
+          git -C /tmp/xnu-12377 apply --whitespace=nowarn --check "$PWD/xnu/lines/ios27/hakios.patch"
+      - name: SoC args self-test
+        run: sh tools/soc-args-test.sh

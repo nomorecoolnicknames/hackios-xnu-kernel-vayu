@@ -21,6 +21,8 @@ its own).
   `kern.hakios_switch_root` -> `launchd` -> `backboardd` -> `SpringBoard`.
 - With `vayu_spawnattr=27`, `Adreno 640` GPU zero-copy scanout (`vayu_adreno`), and the Novatek `NT36675` 240 Hz touch
   driver (`vayu_nvt`), SpringBoard draws the Home Screen, App Library, Settings, and Control Center on the panel.
+- Multi-core SMP stability (`vayu_sched_scan_fix=1`, batched clutch runqueue scan dropping worst IRQ-masked sections
+  under 500 us) verified across a 22-minute run with 0 panics and panic watchdog enabled (`vayu_irq_masked_diag_mode=2`).
 - The VAYU driver suite (audio, Wi-Fi, Bluetooth, cellular/IPA/QMI, cameras, GNSS, FastRPC, cpufreq, haptics, IR,
   UFS/NBD, IRQ-masked tracing) is ported behind `vayu27=1` and individual opt-in boot arguments (all off by default).
 - Single-core (`cpus=1`) and SMP (`cpus=7`) runs complete cleanly with `interrupt-masked-debug-mode=0` (`p39f-irqoff`

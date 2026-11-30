@@ -9,7 +9,10 @@ loader must be unlocked. This is a research bench with known defects, not a dail
 
 This repository is a fork of [HakiOS](https://github.com/oosexgang/hakios-xnu-kernel) by OOSEX GANG, from before the common
 repository was split into device repositories; the POCO X5 Pro (`redwood`) port it started from is still in
-`devices/poco-x5-pro/`.
+`devices/poco-x5-pro/`. Upstream HakiOS now describes each board in `board.dts` and `soc.dtsi` checked by
+`tools/device.py` and `tools/boards.py`; this phone's standalone device package is kept in
+[hakios-sm8150](https://github.com/nomorecoolnicknames/hakios-sm8150), while `devices/poco-x3-pro/` remains the vayu
+line's own tree.
 
 ## What works
 
@@ -65,7 +68,8 @@ Two more kernel lines are here, each a patch and new files over the tree it star
 
 - **iOS 27** (`xnu/lines/ios27/`, xnu-12377 on Scion's iOS 27 kernel). Boots from USB NBD or the UFS `ios27` partition
   (`sda34` with RAM copy-on-write) into SpringBoard local UI (`Home`, App Library, Settings, Control Center) with Adreno
-  640 GPU scanout and Novatek `NT36675` 240 Hz touch; the full VAYU driver suite is ported behind `vayu27=1` (default 0).
+  640 GPU scanout, Novatek `NT36675` 240 Hz touch, and multi-core SMP with `vayu_sched_scan_fix=1` (verified 22-minute
+  run with 0 panics); the full VAYU driver suite is ported behind `vayu27=1` (default 0).
 - **macOS 13.4** (`xnu/lines/macos13/`, xnu-8796.121.2). Boots from USB NBD disks into a working desktop with
   WindowServer, loginwindow, Dock, Finder, Settings, and Firefox 115.46 ESR via HakiosMetal on Adreno 640, with touch
   pointer, display rotation, and physical volume key OSD.
@@ -113,7 +117,7 @@ Apple's artwork). The user spaces of these two lines (how their system images ar
 | Repository | What |
 |---|---|
 | this one | the port: kernel, loader, user space, tools, this phone's directory |
-| [hakios-sm8150](https://github.com/nomorecoolnicknames/hakios-sm8150) | the same phone as a device repository in the common repository's newer layout (`device.conf`, `configs/`, `soc/`), from 2026-10-29; behind this one |
+| [hakios-sm8150](https://github.com/nomorecoolnicknames/hakios-sm8150) | standalone device package in the current HakiOS layout (`board.dts`, `soc.dtsi`, `BUILDING.md`, CI check, UEFI/firmware scripts) |
 | [hackios-xnu-userland-vayu](https://github.com/nomorecoolnicknames/hackios-xnu-userland-vayu) | early notes; the user space is in `userland/` here |
 
 ## Credits

@@ -7,7 +7,9 @@ drivers, and the iOS 16.5 user space from your own IPSW on top: launchd, backboa
 It is started with `fastboot boot` and runs from RAM; a reboot brings back the phone's own Android. The boot loader must be
 unlocked. It is a research bench with known defects, not a daily system.
 
-The state of each part is also in [`device.conf`](device.conf), in the common repository's words.
+The state of each part is also in [`device.conf`](device.conf) (its status lines belong to the iOS 16.5 line, and its
+header indexes the three OS lines). The standalone HakiOS device package (`board.dts`, `soc.dtsi`) lives in
+[hakios-sm8150](https://github.com/nomorecoolnicknames/hakios-sm8150).
 
 ## What works
 

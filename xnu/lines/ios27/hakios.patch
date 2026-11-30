@@ -4752,6 +4752,52 @@ index c18e93b65fdf..472181223509 100644
  #if __arm64__
  	apt_msg_init_cpu();
  #endif
+diff --git a/osfmk/arm/cpu_common.c b/osfmk/arm/cpu_common.c
+index eadffaf4d9ab..49bae36b3af4 100644
+--- a/osfmk/arm/cpu_common.c
++++ b/osfmk/arm/cpu_common.c
+@@ -56,6 +56,7 @@
+ #include <sys/kdebug.h>
+ #include <arm/machine_routines.h>
+ #include <arm64/proc_reg.h>
++#include <arm64/vayu_irq_diag.h>
+ #include <libkern/OSAtomic.h>
+ 
+ SECURITY_READ_ONLY_LATE(struct percpu_base) percpu_base;
+@@ -418,8 +419,14 @@ cpu_signal_internal(cpu_data_t *target_proc,
+ {
+ 	cpu_signal_t    current_signals;
+ 	bool            swap_success;
++#if defined(ARM64_BOARD_CONFIG_VAYU) && SCHED_HYGIENE_DEBUG
++	uintptr_t diag_lr = VAYU_IRQ_DIAG_CALLER();
++#endif
+ 	boolean_t       interruptible = ml_set_interrupts_enabled(FALSE);
+ 	cpu_data_t      *current_proc = getCpuDatap();
++#if defined(ARM64_BOARD_CONFIG_VAYU) && SCHED_HYGIENE_DEBUG
++	uint64_t diag_start = vayu_irq_diag_min_ticks != 0 ? ml_get_speculative_timebase() : 0;
++#endif
+ 
+ 	/* We'll mandate that only IPIs meant to kick a core out of idle may ever be deferred. */
+ 	if (defer) {
+@@ -530,6 +537,18 @@ cpu_signal_internal(cpu_data_t *target_proc,
+ 		}
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_VAYU) && SCHED_HYGIENE_DEBUG
++	if (__improbable(diag_start != 0)) {
++		uint64_t end = ml_get_speculative_timebase();
++		if (vayu_irq_diag_long(diag_start, end)) {
++			vayu_irq_diag_record(VAYU_IRQ_DIAG_IPI, (struct vayu_irq_diag_event){
++				.start = diag_start, .end = end, .caller_pc = diag_lr, .end_lr = diag_lr,
++				.orig_ctid = current_thread()->ctid, .orig_cpu = -1,
++				.detail = target_proc->cpu_number,
++			});
++		}
++	}
++#endif
+ 	ml_set_interrupts_enabled(interruptible);
+ 	return KERN_SUCCESS;
+ }
 diff --git a/osfmk/arm/io_map.c b/osfmk/arm/io_map.c
 index f81176e5c720..a9f0b5b7f6b6 100644
 --- a/osfmk/arm/io_map.c
@@ -4835,6 +4881,394 @@ index f81176e5c720..a9f0b5b7f6b6 100644
  	return start + start_offset;
 +#endif /* !ARM64_BOARD_CONFIG_VAYU */
  }
+diff --git a/osfmk/arm/machine_routines_common.c b/osfmk/arm/machine_routines_common.c
+index b65f76c8af58..39ff36be7bfd 100644
+--- a/osfmk/arm/machine_routines_common.c
++++ b/osfmk/arm/machine_routines_common.c
+@@ -52,6 +52,14 @@
+ #include <pexpert/pexpert.h>
+ #include <pexpert/device_tree.h>
+ #include <pexpert/arm64/apple_arm64_cpu.h>
++#include <arm64/vayu_irq_diag.h>
++
++#if defined(ARM64_BOARD_CONFIG_VAYU) && SCHED_HYGIENE_DEBUG
++#include <kern/backtrace.h>
++#include <kern/clock.h>
++#include <kern/thread_call.h>
++#include <mach/mach_time.h>
++#endif
+ 
+ #include <mach/machine.h>
+ #include <mach/machine/sdt.h>
+@@ -831,6 +839,255 @@ ml_get_current_core_type(void)
+ 
+ #if SCHED_HYGIENE_DEBUG
+ 
++#if defined(ARM64_BOARD_CONFIG_VAYU)
++/* vayu_irq_masked_diag=1 retains slow IRQ, scheduler lock and IPI intervals. */
++static TUNABLE(unsigned int, vayu_irq_masked_diag, "vayu_irq_masked_diag", 0);
++uint64_t vayu_irq_diag_min_ticks;
++
++#define VAYU_IRQ_DIAG_TOP 4
++#define VAYU_IRQ_DIAG_FRAMES 6
++#define VAYU_IRQ_DIAG_WINDOW_START_SEC 200
++#define VAYU_IRQ_DIAG_CHECKPOINT_SEC 250
++#define VAYU_IRQ_DIAG_CHECKPOINTS 2
++
++static_assert(VAYU_IRQ_DIAG_KINDS * (VAYU_IRQ_DIAG_TOP + VAYU_IRQ_DIAG_CHECKPOINTS) + 2 <= 32);
++
++struct vayu_irq_diag_sample {
++	struct vayu_irq_diag_event event;
++	uintptr_t stack[VAYU_IRQ_DIAG_FRAMES];
++	unsigned cpu;
++	uint32_t ctid;
++};
++
++struct __attribute__((aligned(64))) vayu_irq_diag_cpu {
++	uint64_t mask_start;
++	uintptr_t mask_pc;
++	struct {
++		uint64_t start;
++		uintptr_t pc;
++	} pset[MAX_PSETS];
++	unsigned busy;
++	struct vayu_irq_diag_sample top[VAYU_IRQ_DIAG_KINDS][VAYU_IRQ_DIAG_TOP];
++	struct vayu_irq_diag_sample window[VAYU_IRQ_DIAG_KINDS];
++};
++
++static struct vayu_irq_diag_cpu vayu_irq_diag_cpus[MAX_CPUS];
++static uint64_t vayu_irq_diag_window_start;
++static thread_call_t vayu_irq_diag_call;
++static unsigned vayu_irq_diag_checkpoints;
++
++extern void loader_log_line(const char *line);
++
++static uint64_t
++vayu_irq_diag_duration(const struct vayu_irq_diag_sample *sample)
++{
++	return sample->event.end - sample->event.start;
++}
++
++static void
++vayu_irq_diag_insert(struct vayu_irq_diag_sample *top, const struct vayu_irq_diag_sample *sample)
++{
++	for (unsigned i = 0; i < VAYU_IRQ_DIAG_TOP; i++) {
++		if (vayu_irq_diag_duration(sample) > vayu_irq_diag_duration(&top[i])) {
++			for (unsigned j = VAYU_IRQ_DIAG_TOP - 1; j > i; j--) {
++				top[j] = top[j - 1];
++			}
++			top[i] = *sample;
++			break;
++		}
++	}
++}
++
++static void
++vayu_irq_diag_stack(uintptr_t stack[VAYU_IRQ_DIAG_FRAMES], uintptr_t fp)
++{
++	uintptr_t top = getCpuDatap()->intstack_top;
++	uintptr_t bottom = top - INTSTACK_SIZE;
++
++	if (fp < bottom || fp >= top) {
++		struct backtrace_control ctl = { .btc_frame_addr = fp };
++		backtrace(stack, VAYU_IRQ_DIAG_FRAMES, &ctl, NULL);
++		return;
++	}
++	/* The regular kernel backtrace is limited to the thread stack. */
++	for (unsigned i = 0; i < VAYU_IRQ_DIAG_FRAMES && fp <= top - 2 * sizeof(uintptr_t) && (fp & 15) == 0; i++) {
++		const uintptr_t *frame = (const uintptr_t *)fp;
++		stack[i] = (uintptr_t)ptrauth_strip((void *)frame[1], ptrauth_key_return_address);
++		uintptr_t next = (uintptr_t)ptrauth_strip((void *)frame[0], ptrauth_key_frame_pointer);
++		if (next <= fp) {
++			break;
++		}
++		fp = next;
++	}
++}
++
++void
++vayu_irq_diag_record(enum vayu_irq_diag_kind kind, struct vayu_irq_diag_event event)
++{
++	unsigned cpu = cpu_number();
++	struct vayu_irq_diag_cpu *data = &vayu_irq_diag_cpus[cpu];
++	uint64_t duration = event.end - event.start;
++
++	/* The flusher can be preempted here. A writer skips a busy CPU buffer. */
++	if (!os_atomic_cmpxchg(&data->busy, 0, 1, acquire)) {
++		return;
++	}
++	bool window = event.end >= vayu_irq_diag_window_start &&
++	    duration > vayu_irq_diag_duration(&data->window[kind]);
++	if (window ||
++	    duration > vayu_irq_diag_duration(&data->top[kind][VAYU_IRQ_DIAG_TOP - 1])) {
++		struct vayu_irq_diag_sample sample = { .event = event, .cpu = cpu, .ctid = current_thread()->ctid };
++		vayu_irq_diag_stack(sample.stack, (uintptr_t)__builtin_frame_address(0));
++		if (window) {
++			data->window[kind] = sample;
++		}
++		vayu_irq_diag_insert(data->top[kind], &sample);
++	}
++	os_atomic_store(&data->busy, 0, release);
++}
++
++int
++vayu_irq_diag_owner_cpu(uint32_t ctid)
++{
++	thread_t owner = ctid_get_thread_unsafe(ctid);
++
++	if (owner != THREAD_NULL) {
++		int max_cpu = ml_early_cpu_max_number();
++		for (int cpu = 0; cpu <= max_cpu; cpu++) {
++			cpu_data_t *data = cpu_datap(cpu);
++
++			if (data && os_atomic_load(&data->cpu_active_thread, relaxed) == owner) {
++				return cpu;
++			}
++		}
++	}
++	return -1;
++}
++
++void
++vayu_irq_diag_pset_lock(processor_set_t pset)
++{
++	uintptr_t lr = VAYU_IRQ_DIAG_CALLER();
++	lck_ticket_lock(&pset->sched_lock, &pset_lck_grp);
++	struct vayu_irq_diag_cpu *data = &vayu_irq_diag_cpus[cpu_number()];
++	data->pset[pset->pset_id].start = ml_get_speculative_timebase();
++	data->pset[pset->pset_id].pc = lr;
++}
++
++void
++vayu_irq_diag_pset_unlock(processor_set_t pset)
++{
++	uintptr_t lr = VAYU_IRQ_DIAG_CALLER();
++	struct vayu_irq_diag_cpu *data = &vayu_irq_diag_cpus[cpu_number()];
++	uint64_t end = ml_get_speculative_timebase();
++	uint64_t start = data->pset[pset->pset_id].start;
++	uintptr_t pc = data->pset[pset->pset_id].pc;
++
++	data->pset[pset->pset_id].start = 0;
++	lck_ticket_unlock(&pset->sched_lock);
++	if (vayu_irq_diag_long(start, end)) {
++		vayu_irq_diag_record(VAYU_IRQ_DIAG_PSET, (struct vayu_irq_diag_event){
++			.start = start, .end = end, .caller_pc = pc,
++			.end_lr = lr, .lock = (uintptr_t)&pset->sched_lock,
++			.orig_ctid = current_thread()->ctid, .orig_cpu = cpu_number(), .detail = pset->pset_id,
++		});
++	}
++}
++
++static void
++vayu_irq_diag_print(const char *phase, const char *kind, const struct vayu_irq_diag_sample *sample)
++{
++	const struct vayu_irq_diag_event *event = &sample->event;
++	char line[512];
++	uint64_t ns;
++
++	absolutetime_to_nanoseconds(vayu_irq_diag_duration(sample), &ns);
++	snprintf(line, sizeof(line), "vayu-irqdiag: %s %s cpu=%u ctid=%#x us=%llu.%03llu start=%llu end=%llu caller_pc=%#lx end_lr=%#lx "
++	    "lock=%#lx orig_ctid=%#x orig_cpu=%d detail=%u stack=%#lx,%#lx,%#lx,%#lx,%#lx,%#lx\n",
++	    phase, kind, sample->cpu, sample->ctid, ns / 1000, ns % 1000, event->start, event->end,
++	    VM_KERNEL_ADDRHIDE(event->caller_pc), VM_KERNEL_ADDRHIDE(event->end_lr),
++	    event->lock, event->orig_ctid, event->orig_cpu, event->detail,
++	    VM_KERNEL_ADDRHIDE(sample->stack[0]), VM_KERNEL_ADDRHIDE(sample->stack[1]),
++	    VM_KERNEL_ADDRHIDE(sample->stack[2]), VM_KERNEL_ADDRHIDE(sample->stack[3]),
++	    VM_KERNEL_ADDRHIDE(sample->stack[4]), VM_KERNEL_ADDRHIDE(sample->stack[5]));
++	loader_log_line(line);
++}
++
++static void
++vayu_irq_diag_dump(bool final)
++{
++	static const char *const names[] = { "mask", "handler", "pset-hold", "ticket-wait", "ipi" };
++	struct vayu_irq_diag_sample best[VAYU_IRQ_DIAG_KINDS][VAYU_IRQ_DIAG_TOP] = {};
++
++	for (unsigned cpu = 0; cpu < MAX_CPUS; cpu++) {
++		struct vayu_irq_diag_cpu *data = &vayu_irq_diag_cpus[cpu];
++
++		if (!os_atomic_cmpxchg(&data->busy, 0, 1, acquire)) {
++			continue;
++		}
++		for (unsigned kind = 0; kind < VAYU_IRQ_DIAG_KINDS; kind++) {
++			if (final) {
++				for (unsigned i = 0; i < VAYU_IRQ_DIAG_TOP; i++) {
++					vayu_irq_diag_insert(best[kind], &data->top[kind][i]);
++				}
++			} else {
++				vayu_irq_diag_insert(best[kind], &data->window[kind]);
++				data->window[kind] = (struct vayu_irq_diag_sample){};
++			}
++		}
++		os_atomic_store(&data->busy, 0, release);
++	}
++	for (unsigned kind = 0; kind < VAYU_IRQ_DIAG_KINDS; kind++) {
++		for (unsigned i = 0; i < (final ? VAYU_IRQ_DIAG_TOP : 1); i++) {
++			if (vayu_irq_diag_duration(&best[kind][i]) != 0) {
++				vayu_irq_diag_print(final ? "top" : "checkpoint", names[kind], &best[kind][i]);
++			}
++		}
++	}
++}
++
++static void
++vayu_irq_diag_checkpoint(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
++{
++	uint64_t deadline;
++
++	vayu_irq_diag_dump(false);
++	if (++vayu_irq_diag_checkpoints < VAYU_IRQ_DIAG_CHECKPOINTS) {
++		clock_interval_to_deadline(VAYU_IRQ_DIAG_CHECKPOINT_SEC, NSEC_PER_SEC, &deadline);
++		thread_call_enter_delayed(vayu_irq_diag_call, deadline);
++	}
++}
++
++void
++vayu_irq_diag_finish(void)
++{
++	vayu_irq_diag_dump(true);
++	loader_log_line("vayu-irqdiag: top complete\n");
++}
++
++__startup_func
++static void
++vayu_irq_diag_init(void)
++{
++	if (vayu_irq_masked_diag != 1) {
++		return;
++	}
++	char line[112];
++	uint64_t deadline;
++
++	clock_interval_to_deadline(VAYU_IRQ_DIAG_WINDOW_START_SEC, NSEC_PER_SEC, &vayu_irq_diag_window_start);
++	nanoseconds_to_absolutetime(500 * NSEC_PER_USEC, &vayu_irq_diag_min_ticks);
++	vayu_irq_diag_call = thread_call_allocate_with_options(vayu_irq_diag_checkpoint, NULL,
++	    THREAD_CALL_PRIORITY_LOW, THREAD_CALL_OPTIONS_ONCE);
++	clock_interval_to_deadline(VAYU_IRQ_DIAG_CHECKPOINT_SEC, NSEC_PER_SEC, &deadline);
++	thread_call_enter_delayed(vayu_irq_diag_call, deadline);
++	snprintf(line, sizeof(line), "vayu-irqdiag: enabled min_us=500 mode=%u timeout_ticks=%llu\n",
++	    interrupt_masked_debug_mode, os_atomic_load(&interrupt_masked_timeout, relaxed));
++	loader_log_line(line);
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, vayu_irq_diag_init);
++#endif /* ARM64_BOARD_CONFIG_VAYU */
++
+ __options_decl(int_mask_hygiene_flags_t, uint8_t, {
+ 	INT_MASK_BASE = 0x00,
+ 	INT_MASK_FROM_HANDLER = 0x01,
+@@ -981,7 +1238,8 @@ __ml_trigger_interrupts_disabled_handle(thread_t thread, uint64_t timeout, int_m
+ #endif // !defined(KASAN)
+ 
+ static inline void
+-__ml_handle_interrupts_disabled_duration(thread_t thread, uint64_t timeout, int_mask_hygiene_flags_t int_flags)
++__ml_handle_interrupts_disabled_duration(thread_t thread, uint64_t timeout, int_mask_hygiene_flags_t int_flags,
++    uintptr_t __unused end_lr)
+ {
+ 	const timeout_flags_t flags = ML_TIMEOUT_TIMEBASE_FLAGS;
+ 
+@@ -991,6 +1249,25 @@ __ml_handle_interrupts_disabled_duration(thread_t thread, uint64_t timeout, int_
+ 
+ 	kern_timeout_end(&thread->machine.int_timeout, flags);
+ 
++#if defined(ARM64_BOARD_CONFIG_VAYU)
++	if (__improbable(vayu_irq_diag_min_ticks != 0)) {
++		uint64_t start = kern_timeout_start_time(&thread->machine.int_timeout);
++		uint64_t end = thread->machine.int_timeout.end_mt;
++		if (vayu_irq_diag_long(start, end)) {
++			const struct vayu_irq_diag_cpu *data = &vayu_irq_diag_cpus[cpu_number()];
++			bool handler = (int_flags & INT_MASK_FROM_HANDLER) != 0;
++			uintptr_t caller_pc = data->mask_start == start ? data->mask_pc : 0;
++			vayu_irq_diag_record(handler ? VAYU_IRQ_DIAG_HANDLER : VAYU_IRQ_DIAG_MASK,
++			    (struct vayu_irq_diag_event){
++				.start = start, .end = end, .end_lr = end_lr,
++				.caller_pc = handler ? thread->machine.int_handler_addr : caller_pc,
++				.orig_ctid = thread->ctid, .orig_cpu = -1,
++				.detail = handler ? thread->machine.int_type : int_flags,
++			});
++		}
++	}
++#endif
++
+ 	if (__improbable(interrupt_masked_debug_mode &&
+ 	    kern_timeout_gross_duration(&thread->machine.int_timeout)
+ 	    >= timeout * debug_cpu_performance_degradation_factor)) {
+@@ -1028,23 +1305,34 @@ __ml_handle_interrupts_disabled_duration(thread_t thread, uint64_t timeout, int_
+ void
+ ml_handle_interrupts_disabled_duration(thread_t thread)
+ {
+-	__ml_handle_interrupts_disabled_duration(thread, os_atomic_load(&interrupt_masked_timeout, relaxed), INT_MASK_BASE);
++	uintptr_t lr = VAYU_IRQ_DIAG_CALLER();
++	__ml_handle_interrupts_disabled_duration(thread, os_atomic_load(&interrupt_masked_timeout, relaxed), INT_MASK_BASE,
++	    lr);
+ }
+ 
+-void
+-ml_handle_stackshot_interrupt_disabled_duration(thread_t thread)
++static inline void
++__ml_handle_stackshot_interrupt_disabled_duration(thread_t thread, uintptr_t end_lr)
+ {
+ 	/* Use MAX() to let the user bump the timeout further if needed */
+ 	uint64_t stackshot_timeout = os_atomic_load(&stackshot_interrupt_masked_timeout, relaxed);
+ 	uint64_t normal_timeout = os_atomic_load(&interrupt_masked_timeout, relaxed);
+ 	uint64_t timeout = MAX(stackshot_timeout, normal_timeout);
+-	__ml_handle_interrupts_disabled_duration(thread, timeout, INT_MASK_IS_STACKSHOT);
++	__ml_handle_interrupts_disabled_duration(thread, timeout, INT_MASK_IS_STACKSHOT, end_lr);
++}
++
++void
++ml_handle_stackshot_interrupt_disabled_duration(thread_t thread)
++{
++	uintptr_t lr = VAYU_IRQ_DIAG_CALLER();
++	__ml_handle_stackshot_interrupt_disabled_duration(thread, lr);
+ }
+ 
+ void
+ ml_handle_interrupt_handler_duration(thread_t thread)
+ {
+-	__ml_handle_interrupts_disabled_duration(thread, os_atomic_load(&interrupt_masked_timeout, relaxed), INT_MASK_FROM_HANDLER);
++	uintptr_t lr = VAYU_IRQ_DIAG_CALLER();
++	__ml_handle_interrupts_disabled_duration(thread, os_atomic_load(&interrupt_masked_timeout, relaxed), INT_MASK_FROM_HANDLER,
++	    lr);
+ }
+ 
+ void
+@@ -1091,6 +1379,9 @@ ml_set_interrupts_enabled_with_debug(boolean_t enable, boolean_t __unused debug)
+ {
+ 	thread_t        thread;
+ 	uint64_t        state;
++#if SCHED_HYGIENE_DEBUG
++	uintptr_t lr = VAYU_IRQ_DIAG_CALLER();
++#endif
+ 
+ 	thread = current_thread();
+ 
+@@ -1106,9 +1397,10 @@ ml_set_interrupts_enabled_with_debug(boolean_t enable, boolean_t __unused debug)
+ 		if (__probable(debug && static_if(sched_debug_interrupt_disable))) {
+ 			// Interrupts are currently masked, we will enable them (after finishing this check)
+ 			if (stackshot_active()) {
+-				ml_handle_stackshot_interrupt_disabled_duration(thread);
++				__ml_handle_stackshot_interrupt_disabled_duration(thread, lr);
+ 			} else {
+-				ml_handle_interrupts_disabled_duration(thread);
++				__ml_handle_interrupts_disabled_duration(thread, os_atomic_load(&interrupt_masked_timeout, relaxed),
++				    INT_MASK_BASE, lr);
+ 			}
+ 		}
+ #endif  // SCHED_HYGIENE_DEBUG
+@@ -1132,6 +1424,13 @@ ml_set_interrupts_enabled_with_debug(boolean_t enable, boolean_t __unused debug)
+ 		if (__probable(debug && static_if(sched_debug_interrupt_disable))) {
+ 			// Interrupts were enabled, we just masked them
+ 			ml_interrupt_masked_debug_timestamp(thread);
++#if defined(ARM64_BOARD_CONFIG_VAYU)
++			if (__improbable(vayu_irq_diag_min_ticks != 0)) {
++				struct vayu_irq_diag_cpu *data = &vayu_irq_diag_cpus[cpu_number()];
++				data->mask_start = kern_timeout_start_time(&thread->machine.int_timeout);
++				data->mask_pc = lr;
++			}
++#endif
+ 		}
+ #endif
+ 	}
 diff --git a/osfmk/arm/model_dep.c b/osfmk/arm/model_dep.c
 index be2252cd21c7..5bdf7074b243 100644
 --- a/osfmk/arm/model_dep.c
@@ -6502,6 +6936,62 @@ index 633aac8b8565..9c36c80c2389 100644
  } __attribute__((packed)) thread_waitinfo_v2_t;
  
  
+diff --git a/osfmk/kern/lock_ticket.c b/osfmk/kern/lock_ticket.c
+index 067f5e359436..25971895037f 100644
+--- a/osfmk/kern/lock_ticket.c
++++ b/osfmk/kern/lock_ticket.c
+@@ -35,6 +35,9 @@
+ #include <machine/machine_cpu.h>
+ #include <vm/pmap.h>
+ #include <san/kasan.h>
++#if defined(__arm64__)
++#include <arm64/vayu_irq_diag.h>
++#endif
+ 
+ /*
+  * "Ticket": A FIFO spinlock with constant backoff
+@@ -495,6 +498,21 @@ hw_lck_ticket_contended(
+ 	uint32_t          pv_spin_count = 0;
+ 	hw_lck_ticket_t   value;
+ 
++#if defined(ARM64_BOARD_CONFIG_VAYU) && SCHED_HYGIENE_DEBUG
++	uintptr_t diag_lr = VAYU_IRQ_DIAG_CALLER();
++	uint64_t diag_start = 0;
++	uint32_t diag_owner = 0;
++	int diag_owner_cpu = -1;
++	if (__improbable(vayu_irq_diag_min_ticks != 0 && !to.hwst_interruptible && !hw_spin_in_ppl(to))) {
++		diag_start = ml_get_speculative_timebase();
++		if (pol == &lck_ticket_spin_policy) {
++			lck_ticket_t *tlock = __container_of(lck, lck_ticket_t, tu);
++			diag_owner = os_atomic_load(&tlock->lck_ticket_owner, relaxed);
++			diag_owner_cpu = vayu_irq_diag_owner_cpu(diag_owner);
++		}
++	}
++#endif
++
+ #if CONFIG_DTRACE || LOCK_STATS
+ 	uint64_t begin = 0;
+ 	boolean_t stat_enabled = lck_grp_ticket_spin_enabled(lck LCK_GRP_ARG(grp));
+@@ -534,6 +552,19 @@ hw_lck_ticket_contended(
+ #endif /* CONFIG_PV_TICKET */
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_VAYU) && SCHED_HYGIENE_DEBUG
++	if (__improbable(diag_start != 0)) {
++		uint64_t end = ml_get_speculative_timebase();
++		if (vayu_irq_diag_long(diag_start, end)) {
++			vayu_irq_diag_record(VAYU_IRQ_DIAG_TICKET, (struct vayu_irq_diag_event){
++				.start = diag_start, .end = end, .caller_pc = diag_lr, .end_lr = diag_lr,
++				.lock = (uintptr_t)lck - pol->hwsp_lock_offset,
++				.orig_ctid = diag_owner, .orig_cpu = diag_owner_cpu, .detail = arg.mt,
++			});
++		}
++	}
++#endif
++
+ 	/*
+ 	 * We now have successfully acquired the lock
+ 	 */
 diff --git a/osfmk/kern/mk_timer.c b/osfmk/kern/mk_timer.c
 index fc9d9a72b4fa..0c6734ff3d4d 100644
 --- a/osfmk/kern/mk_timer.c
@@ -6814,6 +7304,384 @@ index fc9d9a72b4fa..0c6734ff3d4d 100644
  		}
  
  		simple_unlock(&timer->lock);
+diff --git a/osfmk/kern/processor.h b/osfmk/kern/processor.h
+index 1c2b26fc756a..93a4350cb6b9 100644
+--- a/osfmk/kern/processor.h
++++ b/osfmk/kern/processor.h
+@@ -655,8 +655,18 @@ extern lck_grp_t pset_lck_grp;
+ 
+ #if defined(SCHED_PSET_TLOCK)
+ #define pset_lock_init(p)               lck_ticket_init(&(p)->sched_lock, &pset_lck_grp)
++#if defined(ARM64_BOARD_CONFIG_VAYU) && SCHED_HYGIENE_DEBUG
++extern uint64_t vayu_irq_diag_min_ticks;
++extern void vayu_irq_diag_pset_lock(processor_set_t) __attribute__((not_tail_called));
++extern void vayu_irq_diag_pset_unlock(processor_set_t) __attribute__((not_tail_called));
++#define pset_lock(p)                    (__improbable(vayu_irq_diag_min_ticks != 0) ? \
++	vayu_irq_diag_pset_lock(p) : lck_ticket_lock(&(p)->sched_lock, &pset_lck_grp))
++#define pset_unlock(p)                  (__improbable(vayu_irq_diag_min_ticks != 0) ? \
++	vayu_irq_diag_pset_unlock(p) : lck_ticket_unlock(&(p)->sched_lock))
++#else
+ #define pset_lock(p)                    lck_ticket_lock(&(p)->sched_lock, &pset_lck_grp)
+ #define pset_unlock(p)                  lck_ticket_unlock(&(p)->sched_lock)
++#endif
+ #define pset_assert_locked(p)           lck_ticket_assert_owned(&(p)->sched_lock)
+ #else /* SCHED_PSET_TLOCK*/
+ #define pset_lock_init(p)               lck_spin_init(&(p)->sched_lock, &pset_lck_grp, NULL)
+diff --git a/osfmk/kern/sched.h b/osfmk/kern/sched.h
+index ac4b4d3576e7..7e1d9302a8e5 100644
+--- a/osfmk/kern/sched.h
++++ b/osfmk/kern/sched.h
+@@ -255,6 +255,37 @@ struct runq_stats {
+ 
+ #if defined(CONFIG_SCHED_TIMESHARE_CORE)
+ 
++#if defined(ARM64_BOARD_CONFIG_VAYU) && CONFIG_SCHED_CLUTCH && !SCHED_TEST_HARNESS
++/*
++ * A maintenance scan walks a snapshot range. Insertions at either end are
++ * outside the range, and the queue owner adjusts it before unlinking entries.
++ */
++struct sched_scan_cursor {
++	queue_entry_t next;
++	queue_entry_t last;
++};
++
++static inline void
++sched_scan_cursor_advance(struct sched_scan_cursor *cursor)
++{
++	if (cursor->next == cursor->last) {
++		cursor->next = cursor->last = NULL;
++	} else {
++		cursor->next = cursor->next->next;
++	}
++}
++
++static inline void
++sched_scan_cursor_remove(struct sched_scan_cursor *cursor, queue_entry_t entry)
++{
++	if (entry == cursor->next) {
++		sched_scan_cursor_advance(cursor);
++	} else if (entry == cursor->last) {
++		cursor->last = entry->prev;
++	}
++}
++#endif
++
+ struct run_queue {
+ 	int                     highq;                          /* highest runnable queue */
+ 	bitmap_t                bitmap[BITMAP_LEN(NRQS)];       /* run queue bitmap array */
+@@ -263,6 +294,9 @@ struct run_queue {
+ 	circle_queue_head_t     queues[NRQS];           /* one for each priority */
+ 
+ 	struct runq_stats       runq_stats;
++#if defined(ARM64_BOARD_CONFIG_VAYU) && CONFIG_SCHED_CLUTCH && !SCHED_TEST_HARNESS
++	struct sched_scan_cursor *scan_cursor;                  /* protected by the run queue lock */
++#endif
+ };
+ 
+ inline static void
+diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
+index 768efa7f2733..d654ea06eb39 100644
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -85,6 +85,19 @@ typedef union {
+ static_assert(TH_BUCKET_SCHED_MAX == 6, "Ensure layout of sched_clutch_dbg_thread_select_packed can fit root bucket bitmasks");
+ static_assert(sizeof(sched_clutch_dbg_thread_select_packed_t) <= sizeof(uint64_t), "Ensure sched_clutch_dbg_thread_select_packed_t can fit in one tracepoint argument");
+ 
++#if defined(ARM64_BOARD_CONFIG_VAYU) && !SCHED_TEST_HARNESS
++#define VAYU_SCHED_SCAN_BATCH_SIZE 8
++#define VAYU_SCHED_SCAN_BUDGET_US  64
++
++static uint64_t vayu_sched_scan_budget;
++
++struct sched_clutch_scan {
++	struct sched_scan_cursor buckets;
++	struct sched_scan_cursor threads;
++	bool bucket_started;
++};
++#endif
++
+ /* Forward declarations of static routines */
+ 
+ /* Root level hierarchy management */
+@@ -430,6 +443,9 @@ sched_clutch_root_init(
+ 
+ 	/* Initialize the queue which maintains all runnable clutch_buckets for timesharing purposes */
+ 	queue_init(&root_clutch->scr_clutch_buckets);
++#if defined(ARM64_BOARD_CONFIG_VAYU) && !SCHED_TEST_HARNESS
++	root_clutch->scr_scan = NULL;
++#endif
+ 
+ 	bzero(&root_clutch->scr_cumulative_run_count, sizeof(root_clutch->scr_cumulative_run_count));
+ 	bitmap_zero(root_clutch->scr_bound_runnable_bitmap, TH_BUCKET_SCHED_MAX);
+@@ -1686,6 +1702,16 @@ sched_clutch_bucket_hierarchy_remove(
+ 	sched_clutch_hierarchy_locked_assert(root_clutch);
+ 	if (sched_clutch_bucket_is_above_timeshare(bucket) == false) {
+ 		/* Remove the timeshare clutch bucket from the globally runnable clutch_bucket list */
++#if defined(ARM64_BOARD_CONFIG_VAYU) && !SCHED_TEST_HARNESS
++		struct sched_clutch_scan *scan = root_clutch->scr_scan;
++		if (__improbable(scan != NULL)) {
++			if (scan->buckets.next == &clutch_bucket->scb_listlink) {
++				assert(scan->threads.next == NULL);
++				scan->bucket_started = false;
++			}
++			sched_scan_cursor_remove(&scan->buckets, &clutch_bucket->scb_listlink);
++		}
++#endif
+ 		remqueue(&clutch_bucket->scb_listlink);
+ 	}
+ #if CONFIG_SCHED_EDGE
+@@ -2885,6 +2911,12 @@ sched_clutch_thread_remove(
+ 	sched_clutch_root_urgency_dec(root_clutch, thread);
+ 	/* Remove thread from the clutch_bucket */
+ 	priority_queue_remove(&clutch_bucket->scb_thread_runq, &thread->th_clutch_runq_link);
++#if defined(ARM64_BOARD_CONFIG_VAYU) && !SCHED_TEST_HARNESS
++	struct sched_clutch_scan *scan = root_clutch->scr_scan;
++	if (__improbable(scan != NULL) && scan->buckets.next == &clutch_bucket->scb_listlink) {
++		sched_scan_cursor_remove(&scan->threads, &thread->th_clutch_timeshare_link);
++	}
++#endif
+ 	remqueue(&thread->th_clutch_timeshare_link);
+ 
+ 	priority_queue_remove(&clutch_bucket->scb_clutchpri_prioq, &thread->th_clutch_pri_link);
+@@ -3334,6 +3366,14 @@ sched_clutch_init(void)
+ 	}
+ 	sched_timeshare_init();
+ 	sched_clutch_tunables_init();
++#if defined(ARM64_BOARD_CONFIG_VAYU) && !SCHED_TEST_HARNESS
++	uint64_t scan_fix = 0;
++	if (PE_parse_boot_argn("vayu_sched_scan_fix", &scan_fix, sizeof(scan_fix)) && scan_fix == 1) {
++		clock_interval_to_absolutetime_interval(VAYU_SCHED_SCAN_BUDGET_US, NSEC_PER_USEC, &vayu_sched_scan_budget);
++		printf("VAYU: vayu_sched_scan_fix=1 (batch=%u budget_us=%u)\n",
++		    VAYU_SCHED_SCAN_BATCH_SIZE, VAYU_SCHED_SCAN_BUDGET_US);
++	}
++#endif
+ }
+ 
+ static inline bool
+@@ -3571,9 +3611,143 @@ sched_clutch_steal_thread(__unused processor_set_t pset)
+ 
+ #if !SCHED_TEST_HARNESS
+ 
++#if defined(ARM64_BOARD_CONFIG_VAYU)
++static bool
++sched_clutch_scan_batch_continue(unsigned int work, uint64_t start)
++{
++	/* Allow one item even if lock contention has used up the budget. */
++	return work < VAYU_SCHED_SCAN_BATCH_SIZE &&
++	       (work == 0 || mach_absolute_time() - start < vayu_sched_scan_budget);
++}
++
++static void
++sched_clutch_scan_runq(processor_set_t pset, run_queue_t runq, sched_update_scan_context_t scan_context)
++{
++	struct sched_scan_cursor cursor = { 0 };
++	int priority = NRQS;
++
++	do {
++		uint64_t start = mach_absolute_time();
++		spl_t s = splsched();
++		pset_lock(pset);
++		runq->scan_cursor = &cursor;
++
++		for (unsigned int work = 0; sched_clutch_scan_batch_continue(work, start); work++) {
++			if (cursor.next == NULL) {
++				priority = bitmap_next(runq->bitmap, priority);
++				if (priority < 0) {
++					break;
++				}
++				circle_queue_t queue = &runq->queues[priority];
++				cursor.next = circle_queue_first(queue);
++				cursor.last = circle_queue_last(queue);
++			}
++			thread_t thread = qe_element(cursor.next, struct thread, runq_links);
++			if (runq_scan_thread(thread, scan_context)) {
++				break;
++			}
++			sched_scan_cursor_advance(&cursor);
++		}
++
++		if (priority < 0) {
++			runq->scan_cursor = NULL;
++		}
++		pset_unlock(pset);
++		splx(s);
++		thread_update_process_threads();
++	} while (priority >= 0);
++}
++
++static struct sched_scan_cursor
++sched_clutch_scan_cursor_init(queue_t queue)
++{
++	if (queue_empty(queue)) {
++		return (struct sched_scan_cursor){ 0 };
++	}
++	return (struct sched_scan_cursor){ .next = queue_first(queue), .last = queue_last(queue) };
++}
++
++static void
++sched_clutch_scan_buckets(processor_set_t pset, sched_update_scan_context_t scan_context)
++{
++	sched_clutch_root_t root = &pset->pset_clutch_root;
++	struct sched_clutch_scan scan = { 0 };
++	bool first = true;
++	bool done;
++
++	do {
++		uint64_t start = mach_absolute_time();
++		spl_t s = splsched();
++		pset_lock(pset);
++		if (first) {
++			scan.buckets = sched_clutch_scan_cursor_init(&root->scr_clutch_buckets);
++			root->scr_scan = &scan;
++			first = false;
++		}
++
++		for (unsigned int work = 0; scan.buckets.next != NULL &&
++		    sched_clutch_scan_batch_continue(work, start); work++) {
++			sched_clutch_bucket_t bucket = qe_element(scan.buckets.next, struct sched_clutch_bucket, scb_listlink);
++			if (!scan.bucket_started) {
++				sched_clutch_bucket_group_timeshare_update(bucket->scb_group, bucket, scan_context->sched_tick_last_abstime);
++				scan.threads = sched_clutch_scan_cursor_init(&bucket->scb_thread_timeshare_queue);
++				scan.bucket_started = true;
++			} else if (scan.threads.next != NULL) {
++				thread_t thread = qe_element(scan.threads.next, struct thread, th_clutch_timeshare_link);
++				if (runq_scan_thread(thread, scan_context)) {
++					break;
++				}
++				sched_scan_cursor_advance(&scan.threads);
++			}
++			if (scan.threads.next == NULL) {
++				sched_scan_cursor_advance(&scan.buckets);
++				scan.bucket_started = false;
++			}
++		}
++
++		done = scan.buckets.next == NULL;
++		if (done) {
++			root->scr_scan = NULL;
++		}
++		pset_unlock(pset);
++		splx(s);
++		thread_update_process_threads();
++	} while (!done);
++}
++
++static void
++sched_clutch_thread_update_scan_batched(sched_update_scan_context_t scan_context)
++{
++	for (processor_t processor = processor_list; processor != NULL; processor = processor->processor_list) {
++		sched_clutch_scan_runq(processor->processor_set, sched_clutch_bound_runq(processor), scan_context);
++		thread_t idle = processor->idle_thread;
++		if (idle != THREAD_NULL && idle->sched_stamp != os_atomic_load(&sched_tick, relaxed)) {
++			thread_update_add_thread(idle);
++			thread_update_process_threads();
++		}
++	}
++
++	for (pset_node_t node = sched_boot_pset_node; node != NULL; node = node->node_list) {
++		for (processor_set_t pset = node->psets; pset != NULL; pset = pset->pset_list) {
++			for (sched_bucket_t bucket = TH_BUCKET_SHARE_FG; bucket < TH_BUCKET_SCHED_MAX; bucket++) {
++				run_queue_t runq = &pset->pset_clutch_root.scr_bound_buckets[bucket].scrb_bound_thread_runq;
++				sched_clutch_scan_runq(pset, runq, scan_context);
++			}
++			sched_clutch_scan_buckets(pset, scan_context);
++		}
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_VAYU */
++
+ static void
+ sched_clutch_thread_update_scan(sched_update_scan_context_t scan_context)
+ {
++#if defined(ARM64_BOARD_CONFIG_VAYU)
++	if (vayu_sched_scan_budget != 0) {
++		sched_clutch_thread_update_scan_batched(scan_context);
++		return;
++	}
++#endif
+ 	boolean_t               restart_needed = FALSE;
+ 	processor_t             processor = processor_list;
+ 	processor_set_t         pset;
+diff --git a/osfmk/kern/sched_clutch.h b/osfmk/kern/sched_clutch.h
+index 3121c8b2f129..24091e719c66 100644
+--- a/osfmk/kern/sched_clutch.h
++++ b/osfmk/kern/sched_clutch.h
+@@ -208,6 +208,9 @@ struct sched_clutch_root {
+ 	struct sched_clutch_root_bucket scr_unbound_buckets[TH_BUCKET_SCHED_MAX];
+ 	/* (P) storage for all bound clutch_root_buckets */
+ 	struct sched_clutch_root_bucket scr_bound_buckets[TH_BUCKET_SCHED_MAX];
++#if defined(ARM64_BOARD_CONFIG_VAYU) && !SCHED_TEST_HARNESS
++	struct sched_clutch_scan       *scr_scan;              /* protected by the pset lock */
++#endif
+ };
+ typedef struct sched_clutch_root *sched_clutch_root_t;
+ 
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+index 98f984370e7a..e8b23bb3a90e 100644
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -4150,6 +4150,9 @@ run_queue_init(
+ 		rq->bitmap[i] = 0;
+ 	}
+ 	rq->urgency = rq->count = 0;
++#if defined(ARM64_BOARD_CONFIG_VAYU) && CONFIG_SCHED_CLUTCH && !SCHED_TEST_HARNESS
++	rq->scan_cursor = NULL;
++#endif
+ 	for (int i = 0; i < NRQS; i++) {
+ 		circle_queue_init(&rq->queues[i]);
+ 	}
+@@ -4172,6 +4175,13 @@ run_queue_dequeue(
+ 	thread_t        thread;
+ 	circle_queue_t  queue = &rq->queues[rq->highq];
+ 
++#if defined(ARM64_BOARD_CONFIG_VAYU) && CONFIG_SCHED_CLUTCH && !SCHED_TEST_HARNESS
++	if (__improbable(rq->scan_cursor != NULL)) {
++		queue_entry_t entry = (options & SCHED_HEADQ) ?
++		    circle_queue_first(queue) : circle_queue_last(queue);
++		sched_scan_cursor_remove(rq->scan_cursor, entry);
++	}
++#endif
+ 	if (options & SCHED_HEADQ) {
+ 		thread = cqe_dequeue_head(queue, struct thread, runq_links);
+ 	} else {
+@@ -4255,6 +4265,11 @@ run_queue_remove(
+ 	thread_assert_runq_nonnull(thread);
+ 	assert_thread_magic(thread);
+ 
++#if defined(ARM64_BOARD_CONFIG_VAYU) && CONFIG_SCHED_CLUTCH && !SCHED_TEST_HARNESS
++	if (__improbable(rq->scan_cursor != NULL)) {
++		sched_scan_cursor_remove(rq->scan_cursor, &thread->runq_links);
++	}
++#endif
+ 	circle_dequeue(queue, &thread->runq_links);
+ 	SCHED_STATS_RUNQ_CHANGE(&rq->runq_stats, rq->count);
+ 	rq->count--;
+@@ -7096,7 +7111,10 @@ thread_update_process_threads(void)
+ 	thread_update_count = 0;
+ }
+ 
+-static boolean_t
++#if !(defined(ARM64_BOARD_CONFIG_VAYU) && CONFIG_SCHED_CLUTCH && !SCHED_TEST_HARNESS)
++static
++#endif
++boolean_t
+ runq_scan_thread(
+ 	thread_t thread,
+ 	sched_update_scan_context_t scan_context)
+diff --git a/osfmk/kern/sched_prim.h b/osfmk/kern/sched_prim.h
+index 9bab2da39636..d52a1d56bf50 100644
+--- a/osfmk/kern/sched_prim.h
++++ b/osfmk/kern/sched_prim.h
+@@ -451,6 +451,9 @@ extern boolean_t        runq_scan(run_queue_t runq, sched_update_scan_context_t
+ 
+ #if CONFIG_SCHED_CLUTCH
+ extern boolean_t        sched_clutch_timeshare_scan(queue_t thread_queue, uint16_t count, sched_update_scan_context_t scan_context);
++#if defined(ARM64_BOARD_CONFIG_VAYU) && !SCHED_TEST_HARNESS
++extern boolean_t        runq_scan_thread(thread_t thread, sched_update_scan_context_t scan_context);
++#endif
+ #endif /* CONFIG_SCHED_CLUTCH */
+ 
+ extern void sched_timeshare_init(void);
 diff --git a/osfmk/kern/task.c b/osfmk/kern/task.c
 index a80e96fcf5cf..35d3549c32a5 100644
 --- a/osfmk/kern/task.c
