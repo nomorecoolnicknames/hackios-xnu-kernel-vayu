@@ -1,0 +1,21 @@
+--- a/iokit/Kernel/MiniAppleStockholm.cpp
++++ b/iokit/Kernel/MiniAppleStockholm.cpp
+@@ -1509,7 +1509,17 @@
+ 		}
+ 	}
+ 	if (gid == 1) {                         /* RF management */
+-		if (gNfcCoreNfc != 0 && oid == 0x02 && length == 3 && packet[2] == 0x00) {
++		if (gNfcCoreNfc >= 2 && oid == 0x02 && length == 3 && packet[2] == 0x00) {
++			/* NCI 1.0 sec 6.3.3: RF_GET_LISTEN_MODE_ROUTING_RSP (41 02 01 00) + NTF (61 02 02 00 00) */
++			static const uint8_t routing_rsp[4] = { 0x41, 0x02, 0x01, 0x00 };
++			static const uint8_t routing_ntf[5] = { 0x61, 0x02, 0x02, 0x00, 0x00 };
++			filterLog(packet, length, "answer RSP 41 02 01 00 + NTF 61 02 02 00 00 (vayu_nfc_corenfc=2)");
++			stockholmLog("MiniAppleStockholm: corenfc: RF_GET_LISTEN_MODE_ROUTING -> RSP 41 02 01 00 + NTF 61 02 02 00 00 (vayu_nfc_corenfc=2)\n");
++			answerNfcd(routing_rsp, sizeof(routing_rsp));
++			answerNfcd(routing_ntf, sizeof(routing_ntf));
++			return;
++		}
++		if (gNfcCoreNfc == 1 && oid == 0x02 && length == 3 && packet[2] == 0x00) {
+ 			static const uint8_t routing_rsp[5] = { 0x41, 0x02, 0x02, 0x00, 0x00 };
+ 			filterLog(packet, length, "answer 41 02 02 00 00 (vayu_nfc_corenfc=1)");
+ 			stockholmLog("MiniAppleStockholm: corenfc: RF_GET_LISTEN_MODE_ROUTING -> 41 02 02 00 00 (vayu_nfc_corenfc=1)\n");
