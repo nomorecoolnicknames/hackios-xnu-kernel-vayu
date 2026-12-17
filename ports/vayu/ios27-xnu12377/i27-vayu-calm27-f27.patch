@@ -1,0 +1,300 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -4508,6 +4508,16 @@
+ 
+ 	/* Initialize the common data in the image_params structure */
+ 	imgp->ip_user_fname = uap->path;
++#if defined(ARM64_BOARD_CONFIG_VAYU)
++	{
++		extern int vayu_calm27_check_spawn(proc_t, user_addr_t);
++		int calm_err = vayu_calm27_check_spawn(p, uap->path);
++		if (calm_err != 0) {
++			error = calm_err;
++			goto bad;
++		}
++	}
++#endif
+ 	imgp->ip_user_argv = uap->argv;
+ 	imgp->ip_user_envv = uap->envp;
+ 	imgp->ip_vattr = vap;
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -3253,6 +3253,13 @@
+ 	"SpringBoard",
+ };
+ 
++static const char *const vayu_jetsam_calm27_daemons[] = {
++	"watchlistd",
++	"softposreaderd",
++	"liveactivitiesd",
++	"WidgetRenderer_D",
++};
++
+ static bool
+ vayu_jetsam_name_in_list(const char *name, const char *const *list, size_t count)
+ {
+@@ -3290,17 +3297,18 @@
+ static void
+ vayu_jetsam_raise_limits(proc_t p, int32_t *active_limit, int32_t *inactive_limit)
+ {
+-	static int32_t sensors27 = -1, apps27 = -1, floor_mb = -1;
++	static int32_t sensors27 = -1, apps27 = -1, calm27 = -1, floor_mb = -1;
+ 	int32_t was_active, was_inactive;
+ 	const char *name;
+ 	const char *gate = NULL;
+ 
+ 	if (sensors27 < 0) {
+-		int32_t vayu27 = 0, sensors = 0, apps = 0, mb = 0;
++		int32_t vayu27 = 0, sensors = 0, apps = 0, calm = 0, mb = 0;
+ 
+ 		PE_parse_boot_argn("vayu27", &vayu27, sizeof(vayu27));
+ 		PE_parse_boot_argn("vayu_sensors27", &sensors, sizeof(sensors));
+ 		PE_parse_boot_argn("vayu_apps27_fix", &apps, sizeof(apps));
++		PE_parse_boot_argn("vayu_calm27", &calm, sizeof(calm));
+ 		PE_parse_boot_argn("vayu_jetsam_mb", &mb, sizeof(mb));
+ 		mb = (mb > 2048) ? 2048 : (mb < 0 ? 0 : mb);
+ 		if (mb == 0) {
+@@ -3308,15 +3316,19 @@
+ 		}
+ 		floor_mb = mb;
+ 		apps27 = (apps != 0) ? 1 : 0;
++		calm27 = (vayu27 != 0 && calm != 0) ? 1 : 0;
+ 		sensors27 = (vayu27 != 0 && sensors != 0) ? 1 : 0;
+ 	}
+-	if (sensors27 == 0 && apps27 == 0) {
++	if (sensors27 == 0 && apps27 == 0 && calm27 == 0) {
+ 		return;
+ 	}
+ 	name = proc_best_name(p);
+ 	if (apps27 != 0 && vayu_jetsam_name_in_list(name, vayu_jetsam_apps27_daemons,
+ 	    sizeof(vayu_jetsam_apps27_daemons) / sizeof(vayu_jetsam_apps27_daemons[0]))) {
+ 		gate = "vayu_apps27_fix=1";
++	} else if (calm27 != 0 && vayu_jetsam_name_in_list(name, vayu_jetsam_calm27_daemons,
++	    sizeof(vayu_jetsam_calm27_daemons) / sizeof(vayu_jetsam_calm27_daemons[0]))) {
++		gate = "vayu_calm27=1";
+ 	} else if (sensors27 != 0 && vayu_jetsam_name_in_list(name, vayu_jetsam_sensors_daemons,
+ 	    sizeof(vayu_jetsam_sensors_daemons) / sizeof(vayu_jetsam_sensors_daemons[0]))) {
+ 		gate = "vayu_sensors27=1";
+--- a/bsd/dev/vayu_proclog.c
++++ b/bsd/dev/vayu_proclog.c
+@@ -22,7 +22,11 @@
+  * At most 400 lines of each kind. Nothing is changed, only said.
+  */
+ #include <kern/backtrace.h>
++#include <kern/clock.h>
++#include <kern/locks.h>
+ #include <machine/machine_routines.h>
++#include <os/atomic_private.h>
++#include <sys/errno.h>
+ #include <kern/kcdata.h>
+ #include <kern/task.h>
+ #include <kern/thread.h>
+@@ -49,6 +53,7 @@
+ void vayu_sig_note(proc_t from, proc_t to, int sig, const char *how, uint64_t ns, uint64_t code);
+ void vayu_exit_note(proc_t p, int rv);
+ void vayu_memstat_note(proc_t p, const char *why, uint32_t pcontrol, uint32_t old_dirty);
++int  vayu_calm27_check_spawn(proc_t parent, user_addr_t user_path);
+ 
+ extern uint32_t memorystatus_get_available_page_count(void);
+ extern uint32_t memorystatus_get_critical_page_shortage_threshold(void);
+@@ -260,8 +265,191 @@
+ 		}
+ 	}
+ 	return found;
++}
++
++
++/*
++ * vayu_calm27=1 (default 0): crash-loop damper for non-critical iOS 27 background daemons
++ * (e.g. linkd, fileindexerd, icloudmailagent, PodcastsWidget, BooksWidgetExten) that otherwise
++ * respawn hundreds of times per minute and heat the SoC to 73-74 C.
++ * Critical interactive/system daemons are strictly whitelisted and NEVER throttled.
++ */
++#define VAYU_CALM_SLOTS         32
++#define VAYU_CALM_WINDOW_NS     (30ULL * NSEC_PER_SEC)
++#define VAYU_CALM_THRESHOLD     4u
++
++static LCK_GRP_DECLARE(vayu_calm_grp, "vayu-calm27");
++static LCK_MTX_DECLARE(vayu_calm_mtx, &vayu_calm_grp);
++static uint32_t vayu_calm_active_slots;
++
++static struct {
++	char     name[MAXCOMLEN + 1];
++	uint64_t window_start_ns;
++	uint64_t cooldown_until_ns;
++	uint32_t crashes;
++	uint32_t bursts;
++	uint32_t throttled;
++} vayu_calm_tbl[VAYU_CALM_SLOTS];
++
++static const char *const vayu_calm_whitelist[] = {
++	"launchd", "SpringBoard", "backboardd", "Preferences", "sweetd",
++	"mediaserverd", "audiomxd", "bluetoothd", "wifid", "securityd",
++	"lsd", "installd", "MobileSafari", "AppStore", "Camera", "Photos",
++	"MiRemote", "vayu_irsend", "sh", "bash", "zsh", "cfprefsd",
++	"runningboardd", "assertiond", "usernoted", "chronod", "WindowServer",
++	"iconservicesagen", "WidgetRenderer_D", "mDNSResponder", "configd",
++	"nfcd", "sharingd", "CommCenter", "coreaudiod", "biometrickitd",
++};
++
++static int
++vayu_calm27_on(void)
++{
++	static int on = -1;
++	if (on < 0) {
++		uint32_t v = 0;
++		(void)PE_parse_boot_argn("vayu_calm27", &v, sizeof(v));
++		on = (vayu27_enabled() && v != 0) ? 1 : 0;
++	}
++	return on;
++}
++
++static bool
++vayu_calm27_protected(const char *name)
++{
++	if (name == NULL || name[0] == '\0') {
++		return true;
++	}
++	for (size_t i = 0; i < sizeof(vayu_calm_whitelist) / sizeof(vayu_calm_whitelist[0]); i++) {
++		if (strncmp(name, vayu_calm_whitelist[i], MAXCOMLEN) == 0) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static void
++vayu_calm27_on_exit(proc_t p, int rv)
++{
++	uint64_t now_ns = 0;
++	int sig, idx = -1, oldest = 0;
++	uint64_t oldest_ts = ~0ULL;
++
++	if (!vayu_calm27_on() || p == NULL || !WIFSIGNALED(rv)) {
++		return;
++	}
++	sig = WTERMSIG(rv);
++	if (sig != SIGTRAP && sig != SIGABRT && sig != SIGSEGV &&
++	    sig != SIGBUS && sig != SIGILL && sig != SIGFPE) {
++		return;
++	}
++	if (vayu_calm27_protected(p->p_comm)) {
++		return;
++	}
++
++	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
++	lck_mtx_lock(&vayu_calm_mtx);
++	for (int i = 0; i < VAYU_CALM_SLOTS; i++) {
++		if (vayu_calm_tbl[i].name[0] != '\0' &&
++		    strncmp(vayu_calm_tbl[i].name, p->p_comm, MAXCOMLEN) == 0) {
++			idx = i;
++			break;
++		}
++		if (vayu_calm_tbl[i].name[0] == '\0' && idx < 0) {
++			idx = i;
++		}
++		if (vayu_calm_tbl[i].window_start_ns < oldest_ts) {
++			oldest_ts = vayu_calm_tbl[i].window_start_ns;
++			oldest = i;
++		}
++	}
++	if (idx < 0) {
++		idx = oldest;
++		if (vayu_calm_tbl[idx].cooldown_until_ns != 0) {
++			os_atomic_dec(&vayu_calm_active_slots, relaxed);
++		}
++		bzero(&vayu_calm_tbl[idx], sizeof(vayu_calm_tbl[idx]));
++	}
++	if (vayu_calm_tbl[idx].name[0] == '\0') {
++		strlcpy(vayu_calm_tbl[idx].name, p->p_comm, sizeof(vayu_calm_tbl[idx].name));
++		vayu_calm_tbl[idx].window_start_ns = now_ns;
++	} else if (now_ns > vayu_calm_tbl[idx].window_start_ns + VAYU_CALM_WINDOW_NS) {
++		vayu_calm_tbl[idx].window_start_ns = now_ns;
++		vayu_calm_tbl[idx].crashes = 0;
++	}
++	vayu_calm_tbl[idx].crashes++;
++	if (vayu_calm_tbl[idx].crashes >= VAYU_CALM_THRESHOLD) {
++		uint32_t cool_s;
++		vayu_calm_tbl[idx].bursts++;
++		cool_s = (vayu_calm_tbl[idx].bursts == 1) ? 45u :
++		         (vayu_calm_tbl[idx].bursts == 2) ? 90u : 120u;
++		if (vayu_calm_tbl[idx].cooldown_until_ns == 0) {
++			os_atomic_inc(&vayu_calm_active_slots, relaxed);
++		}
++		vayu_calm_tbl[idx].cooldown_until_ns = now_ns + (uint64_t)cool_s * NSEC_PER_SEC;
++		vayu_calm_tbl[idx].crashes = 0;
++		printf("vayu-calm27: %s crashed %u times in 30s (sig=%d) -> throttling respawn for %us (burst %u)\n",
++		    vayu_calm_tbl[idx].name, VAYU_CALM_THRESHOLD, sig, cool_s, vayu_calm_tbl[idx].bursts);
++	}
++	lck_mtx_unlock(&vayu_calm_mtx);
+ }
+ 
++int
++vayu_calm27_check_spawn(proc_t parent, user_addr_t user_path)
++{
++	char path[256];
++	char comm[MAXCOMLEN + 1];
++	size_t copied = 0;
++	const char *base, *slash;
++	uint64_t now_ns = 0;
++	int ret = 0;
++
++	(void)parent;
++	if (!vayu_calm27_on() || os_atomic_load(&vayu_calm_active_slots, relaxed) == 0 ||
++	    user_path == USER_ADDR_NULL) {
++		return 0;
++	}
++	if (copyinstr(user_path, path, sizeof(path), &copied) != 0 || path[0] == '\0') {
++		return 0;
++	}
++	path[sizeof(path) - 1] = '\0';
++	base = path;
++	for (slash = path; *slash != '\0'; slash++) {
++		if (*slash == '/' && slash[1] != '\0') {
++			base = slash + 1;
++		}
++	}
++	strlcpy(comm, base, sizeof(comm));
++	if (vayu_calm27_protected(comm)) {
++		return 0;
++	}
++
++	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
++	lck_mtx_lock(&vayu_calm_mtx);
++	for (int i = 0; i < VAYU_CALM_SLOTS; i++) {
++		if (vayu_calm_tbl[i].cooldown_until_ns == 0 || vayu_calm_tbl[i].name[0] == '\0') {
++			continue;
++		}
++		if (strncmp(vayu_calm_tbl[i].name, comm, MAXCOMLEN) == 0) {
++			if (now_ns < vayu_calm_tbl[i].cooldown_until_ns) {
++				vayu_calm_tbl[i].throttled++;
++				if (vayu_calm_tbl[i].throttled == 1 || (vayu_calm_tbl[i].throttled % 50u) == 0) {
++					uint64_t rem = (vayu_calm_tbl[i].cooldown_until_ns - now_ns) / NSEC_PER_SEC;
++					printf("vayu-calm27: suppressed respawn #%u of %s (%llu s left)\n",
++					    vayu_calm_tbl[i].throttled, comm, (unsigned long long)rem);
++				}
++				ret = ENOEXEC;
++			} else {
++				vayu_calm_tbl[i].cooldown_until_ns = 0;
++				vayu_calm_tbl[i].crashes = 0;
++				os_atomic_dec(&vayu_calm_active_slots, relaxed);
++			}
++			break;
++		}
++	}
++	lck_mtx_unlock(&vayu_calm_mtx);
++	return ret;
++}
++
+ void
+ vayu_exit_note(proc_t p, int rv)
+ {
+@@ -272,6 +460,8 @@
+ 	int spid = -1;
+ 	int on = vayu_exitlog();
+ 
++	vayu_calm27_on_exit(p, rv);
++
+ 	if (on == 0 || left <= 0) {
+ 		return;
+ 	}
