@@ -515,7 +515,9 @@ static uint32_t gNfcConnId;             /* vayu_nfc_connid=1: NCI 1.0 data ConnI
 static uint32_t gNfcVerbose = 1;        /* vayu_nfc_verbose=0: suppress per-frame hex logs */
 static uint32_t gNfcOwnerFix;           /* vayu_nfc_owner_fix=1: propagate EBUSY & use owner API */
 static uint32_t gNfcVse;                /* vayu_nfc_vse=1: Virtual NFCEE (com.vayu.vse) */
-static uint32_t gNfcCoreNfc;            /* vayu_nfc_corenfc=1: answer 21 02 00 listen-mode routing with 41 02 02 00 00 */
+static uint32_t gNfcCoreNfc;            /* vayu_nfc_corenfc=1: 41 02 02 00 00; =2: RSP+empty NTF; =3: cache 21 01 and echo in 61 02 */
+static uint8_t  gCoreNfcRtBuf[252];
+static uint8_t  gCoreNfcRtLen;
 static uint32_t gNfcFwVer;              /* vayu_nfc_fwver=1: answer 20 03 A01A/A01B/A01C locally (never allow SetDownloadRequest) */
 static uint8_t  gNfcVseId = 0x01;       /* Virtual NFCEE ID (0x01 or 0xc0) */
 static uint8_t  gNfcVseConn = 0x03;
@@ -1468,6 +1470,7 @@ filter(const uint8_t * packet, unsigned length)
 	if (gid == 0) {                         /* CORE */
 		switch (oid) {
 		case 0x00:                      /* CORE_RESET */
+			gCoreNfcRtLen = 0;
 			/*
 			 * N8: only NCI's two defined payloads go through: 0x00 keep configuration,
 			 * 0x01 reset configuration. Anything else (download/PN553 test modes) is
@@ -1509,7 +1512,42 @@ filter(const uint8_t * packet, unsigned length)
 		}
 	}
 	if (gid == 1) {                         /* RF management */
-		if (gNfcCoreNfc >= 2 && oid == 0x02 && length == 3 && packet[2] == 0x00) {
+		if (gNfcCoreNfc >= 3 && oid == 0x01 && length >= 5 &&
+		    packet[2] == (uint8_t)(length - 3) && packet[2] <= sizeof(gCoreNfcRtBuf)) {
+			/* NCI 1.0 sec 6.3.2: cache RF_SET_LISTEN_MODE_ROUTING_CMD payload for readback via 21 02 */
+			gCoreNfcRtLen = packet[2];
+			memcpy(gCoreNfcRtBuf, packet + 3, gCoreNfcRtLen);
+			stockholmLog("MiniAppleStockholm: corenfc=3: cached RF_SET_LISTEN_MODE_ROUTING (%u B, more=%u entries=%u)\n",
+			    gCoreNfcRtLen, gCoreNfcRtBuf[0], gCoreNfcRtBuf[1]);
+			/* Still forward 21 01 to PN553 so real hardware applies & answers 41 01 01 00 */
+		}
+		if (gNfcCoreNfc >= 3 && oid == 0x02 && length == 3 && packet[2] == 0x00) {
+			/* NCI 1.0 sec 6.3.3: RF_GET_LISTEN_MODE_ROUTING_RSP (41 02 01 00) + NTF (61 02 <cached>) */
+			static const uint8_t routing_rsp[4] = { 0x41, 0x02, 0x01, 0x00 };
+			uint8_t routing_ntf[3 + sizeof(gCoreNfcRtBuf)];
+			uint32_t ntf_len;
+			if (gCoreNfcRtLen >= 2) {
+				routing_ntf[0] = 0x61;
+				routing_ntf[1] = 0x02;
+				routing_ntf[2] = gCoreNfcRtLen;
+				memcpy(routing_ntf + 3, gCoreNfcRtBuf, gCoreNfcRtLen);
+				ntf_len = 3u + gCoreNfcRtLen;
+			} else {
+				routing_ntf[0] = 0x61;
+				routing_ntf[1] = 0x02;
+				routing_ntf[2] = 0x02;
+				routing_ntf[3] = 0x00;
+				routing_ntf[4] = 0x00;
+				ntf_len = 5u;
+			}
+			filterLog(packet, length, "answer RSP 41 02 01 00 + cached NTF 61 02 (vayu_nfc_corenfc=3)");
+			stockholmLog("MiniAppleStockholm: corenfc=3: RF_GET_LISTEN_MODE_ROUTING -> RSP 41 02 01 00 + NTF 61 02 (%u B, cached=%u)\n",
+			    ntf_len, gCoreNfcRtLen);
+			answerNfcd(routing_rsp, sizeof(routing_rsp));
+			answerNfcd(routing_ntf, ntf_len);
+			return;
+		}
+		if (gNfcCoreNfc == 2 && oid == 0x02 && length == 3 && packet[2] == 0x00) {
 			/* NCI 1.0 sec 6.3.3: RF_GET_LISTEN_MODE_ROUTING_RSP (41 02 01 00) + NTF (61 02 02 00 00) */
 			static const uint8_t routing_rsp[4] = { 0x41, 0x02, 0x01, 0x00 };
 			static const uint8_t routing_ntf[5] = { 0x61, 0x02, 0x02, 0x00, 0x00 };
