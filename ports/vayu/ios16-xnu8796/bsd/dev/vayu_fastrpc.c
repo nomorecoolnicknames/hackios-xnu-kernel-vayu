@@ -148,6 +148,44 @@ extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint6
 extern int vayu_smmu_claim(uint16_t sid, uint16_t mask, bool bypass);
 extern void vayu_smmu_release(int handle);
 
+/* f30 (opt-in vayu_frpc_smmu=1, default 0): Apps SMMU Stage-1 Context Bank (modeled on vayu_audio.c).
+ * SM8150 EL2 rejects S2CR = BYPASS (0x10000); S2CR = context (TRANSLATE) maps ONLY frpc_slot[0..1]. */
+extern lck_mtx_t hakios_smmu_lock;
+extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+
+#define FRPC_SMMU_PHYS          0x15000000UL
+#define FRPC_SMMU_SCR0          0x000u
+#define FRPC_SMMU_IDR0          0x020u
+#define FRPC_SMMU_IDR1          0x024u
+#define FRPC_SMMU_SGFSR         0x048u
+#define FRPC_SMMU_SGFSYNR1      0x054u
+#define FRPC_SMMU_SMR(n)        (0x800u + 4u * (n))
+#define FRPC_SMMU_S2CR(n)       (0xc00u + 4u * (n))
+#define FRPC_SMMU_CBAR(n)       (4u * (n))
+#define FRPC_SMMU_CBAR_STAGE_1  ((1u << 16) | (3u << 8) | (0xfu << 12))
+#define FRPC_SMMU_CBA2R(n)      (0x800u + 4u * (n))
+#define FRPC_SMMU_CBA2R_64_BIT  1u
+#define FRPC_SMMU_CB_SCTLR      0x00u
+#define FRPC_SMMU_CB_TCR2       0x10u
+#define FRPC_SMMU_CB_TTBR0      0x20u
+#define FRPC_SMMU_CB_TTBR1      0x28u
+#define FRPC_SMMU_CB_TCR        0x30u
+#define FRPC_SMMU_CB_MAIR0      0x38u
+#define FRPC_SMMU_CB_MAIR1      0x3cu
+#define FRPC_SMMU_CB_FSR        0x58u
+#define FRPC_SMMU_CB_FAR        0x60u
+#define FRPC_SMMU_CB_FSYNR0     0x68u
+#define FRPC_SMMU_CB_TLBIASID   0x610u
+#define FRPC_SMMU_CB_TLBSYNC    0x7f0u
+#define FRPC_SMMU_CB_TLBSTATUS  0x7f4u
+#define FRPC_SMMU_SCTLR_ON      ((1u << 0) | (1u << 1) | (1u << 2) | (1u << 5) | (1u << 8) | (1u << 12))
+#define FRPC_SMMU_TCR_39_BITS   (25u | (1u << 8) | (1u << 10) | (3u << 12) | (1u << 23))
+#define FRPC_SMMU_TCR2          (1u | (1u << 4) | (7u << 15))
+#define FRPC_SMMU_MAIR0         0xf404ff44u
+#define FRPC_SMMU_FSR_ALL       0xc00001feu
+#define FRPC_SMMU_PTE           (3ull | (1ull << 6) | (2ull << 8) | (1ull << 10) | (1ull << 11))
+#define FRPC_IOVA_BASE          0x10000000ull   /* 128 KB: slot 0 @ 0x10000000, slot 1 @ 0x10010000 */
+
 /* --------------------------------------------------------------------------------------- */
 /* Numbers from the wire format (all cited in the comment above)                           */
 /* --------------------------------------------------------------------------------------- */
@@ -399,6 +437,14 @@ static uint32_t frpc_mode;		/* vayu_frpc: 1 = serve, 2 = also hex-dump */
 static uint32_t frpc_cb = 1;		/* vayu_frpc_cb; 0: plain physical addresses */
 static bool frpc_claimed;
 static int frpc_smmu = -1;		/* vayu_smmu_claim()'s handle */
+static uint32_t frpc_smmu_mode;		/* vayu_frpc_smmu: 0 = legacy bypass, 1 = Stage-1 CB */
+static struct {
+	bool on;
+	uint32_t page, pages, match, context;
+	uint32_t old_smr, old_s2cr, old_sctlr;
+	uint32_t active_smr;
+	vm_offset_t base, second, cb, tables;
+} frpc_cb_smmu;
 static volatile bool frpc_leaving;	/* vayu_fastrpc_quiesce() */
 static bool frpc_running;		/* the run thread is alive (atomic: set before it starts, cleared after its last access) */
 
@@ -561,6 +607,278 @@ frpc_buffers_alloc(void)
 	}
 	frpc_buffers_ok = true;
 	return true;
+}
+
+static inline uint32_t
+frpc_mmio_rd(vm_offset_t addr)
+{
+	uint32_t v = *(volatile uint32_t *)addr;
+
+	frpc_barrier();
+	return v;
+}
+
+static inline void
+frpc_mmio_wr(vm_offset_t addr, uint32_t v)
+{
+	frpc_barrier();
+	*(volatile uint32_t *)addr = v;
+	frpc_barrier();
+}
+
+static void
+frpc_cache_clean_inv(vm_offset_t va, vm_size_t len)
+{
+#if defined(__arm64__) || defined(__aarch64__)
+	vm_offset_t start = va & ~(vm_offset_t)63;
+	vm_offset_t end = (va + len + 63) & ~(vm_offset_t)63;
+
+	for (vm_offset_t line = start; line < end; line += 64) {
+		__asm__ volatile ("dc civac, %0" : : "r" (line) : "memory");
+	}
+	__asm__ volatile ("dsb sy" : : : "memory");
+#else
+	(void)va;
+	(void)len;
+	frpc_barrier();
+#endif
+}
+
+static void
+frpc_smmu_cb_faults(const char *when)
+{
+	uint32_t fsr, sgfsr;
+	uint64_t far;
+
+	if (!frpc_cb_smmu.on || frpc_cb_smmu.cb == 0 || frpc_cb_smmu.base == 0) {
+		return;
+	}
+	fsr = frpc_mmio_rd(frpc_cb_smmu.cb + FRPC_SMMU_CB_FSR);
+	sgfsr = frpc_mmio_rd(frpc_cb_smmu.base + FRPC_SMMU_SGFSR);
+	if ((fsr & FRPC_SMMU_FSR_ALL) == 0 && sgfsr == 0) {
+		say("vayu-frpc: smmu-cb (%s): clean (ctx %u fsr %#x sgfsr 0)\n", when, frpc_cb_smmu.context, fsr);
+		return;
+	}
+	far = ((uint64_t)frpc_mmio_rd(frpc_cb_smmu.cb + FRPC_SMMU_CB_FAR + 4) << 32) |
+	    frpc_mmio_rd(frpc_cb_smmu.cb + FRPC_SMMU_CB_FAR);
+	say("vayu-frpc: smmu-cb (%s): FAULT ctx %u fsr %#x far %#llx fsynr0 %#x sgfsr %#x sgfsynr1 %#x\n",
+	    when, frpc_cb_smmu.context, fsr, (unsigned long long)far,
+	    frpc_mmio_rd(frpc_cb_smmu.cb + FRPC_SMMU_CB_FSYNR0), sgfsr,
+	    frpc_mmio_rd(frpc_cb_smmu.base + FRPC_SMMU_SGFSYNR1));
+}
+
+static bool
+frpc_smmu_cb_up(void)
+{
+	bool used[256] = { false };
+	uint32_t scr0, idr0, idr1, matches, contexts;
+	uint32_t match = ~0u, ctx = ~0u, old_smr = 0, old_s2cr = 0, old_sctlr = 0;
+	vm_offset_t second_va = 0, cb_va = 0, tables = 0;
+	uint64_t *root, *second, *third, table_root;
+	uint32_t sees_masked, sees_exact, sees_used = 0;
+	bool smr_ok = false;
+
+	lck_mtx_lock(&hakios_smmu_lock);
+	if (frpc_cb_smmu.base == 0) {
+		frpc_cb_smmu.base = ml_io_map(FRPC_SMMU_PHYS, 0x2000);
+	}
+	if (frpc_cb_smmu.base == 0) {
+		lck_mtx_unlock(&hakios_smmu_lock);
+		say("vayu-frpc: smmu-cb: failed to map apps SMMU at %#lx\n", (unsigned long)FRPC_SMMU_PHYS);
+		return false;
+	}
+	scr0 = frpc_mmio_rd(frpc_cb_smmu.base + FRPC_SMMU_SCR0);
+	idr0 = frpc_mmio_rd(frpc_cb_smmu.base + FRPC_SMMU_IDR0);
+	idr1 = frpc_mmio_rd(frpc_cb_smmu.base + FRPC_SMMU_IDR1);
+	matches = idr0 & 0xffu;
+	contexts = idr1 & 0xffu;
+	say("vayu-frpc: smmu-cb: scr0 %#x idr0 %#x idr1 %#x (%u SMRs, %u contexts)\n",
+	    scr0, idr0, idr1, matches, contexts);
+	if (scr0 & (1u << 3)) {
+		lck_mtx_unlock(&hakios_smmu_lock);
+		say("vayu-frpc: smmu-cb: EXIDS=1 unsupported\n");
+		return false;
+	}
+	frpc_cb_smmu.page = (idr1 >> 31) ? 0x10000u : 0x1000u;
+	frpc_cb_smmu.pages = 2u << ((idr1 >> 28) & 7u);
+
+	for (uint32_t n = 0; n < matches && FRPC_SMMU_SMR(n) < 0xc00u; n++) {
+		uint32_t smr = frpc_mmio_rd(frpc_cb_smmu.base + FRPC_SMMU_SMR(n));
+		uint32_t s2cr = frpc_mmio_rd(frpc_cb_smmu.base + FRPC_SMMU_S2CR(n));
+		if (smr >> 31) {
+			uint32_t st = smr & 0x7fffu, mk = (smr >> 16) & 0x7fffu;
+			used[s2cr & 0xffu] = true;
+			if (((st ^ FRPC_SID) & ~(mk | FRPC_SID_MASK)) == 0) {
+				lck_mtx_unlock(&hakios_smmu_lock);
+				say("vayu-frpc: smmu-cb: SMR %u already covers %#x/%#x (smr %#x s2cr %#x); leaving alone\n",
+				    n, FRPC_SID, FRPC_SID_MASK, smr, s2cr);
+				return false;
+			}
+		} else if (match == ~0u) {
+			match = n;
+			old_smr = smr;
+			old_s2cr = s2cr;
+		}
+	}
+	if (match == ~0u) {
+		lck_mtx_unlock(&hakios_smmu_lock);
+		say("vayu-frpc: smmu-cb: no free SMR\n");
+		return false;
+	}
+	for (uint32_t c = 0; c < contexts && c < 256u; c++) {
+		vm_offset_t cand;
+		uint32_t sctlr;
+		if (used[c]) {
+			continue;
+		}
+		cand = ml_io_map(FRPC_SMMU_PHYS + (uint64_t)(frpc_cb_smmu.pages + c) * frpc_cb_smmu.page, 0x1000);
+		if (cand == 0) {
+			continue;
+		}
+		sctlr = frpc_mmio_rd(cand + FRPC_SMMU_CB_SCTLR);
+		if ((sctlr & 1u) == 0) {
+			ctx = c;
+			cb_va = cand;
+			old_sctlr = sctlr;
+			break;
+		}
+	}
+	if (ctx == ~0u || cb_va == 0) {
+		lck_mtx_unlock(&hakios_smmu_lock);
+		say("vayu-frpc: smmu-cb: no free inactive context bank\n");
+		return false;
+	}
+	second_va = ml_io_map(FRPC_SMMU_PHYS + frpc_cb_smmu.page, 0x1000);
+	if (second_va == 0) {
+		lck_mtx_unlock(&hakios_smmu_lock);
+		say("vayu-frpc: smmu-cb: failed to map GR1\n");
+		return false;
+	}
+	if (kmem_alloc(kernel_map, &tables, 3 * FRPC_PAGE, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		lck_mtx_unlock(&hakios_smmu_lock);
+		say("vayu-frpc: smmu-cb: failed to allocate 3-page Stage-1 table\n");
+		return false;
+	}
+	root = (uint64_t *)tables;
+	second = (uint64_t *)(tables + FRPC_PAGE);
+	third = (uint64_t *)(tables + 2 * FRPC_PAGE);
+	root[(FRPC_IOVA_BASE >> 30) & 0x1ffu] = kvtophys((vm_offset_t)second) | 3ull;
+	second[(FRPC_IOVA_BASE >> 21) & 0x1ffu] = kvtophys((vm_offset_t)third) | 3ull;
+	for (unsigned s = 0; s < FRPC_SLOTS; s++) {
+		unsigned base_idx = (unsigned)((FRPC_IOVA_BASE >> 12) & 0x1ffu) + s * (FRPC_BUF_SIZE / FRPC_PAGE);
+		for (unsigned pg = 0; pg < FRPC_BUF_SIZE / FRPC_PAGE; pg++) {
+			third[base_idx + pg] = kvtophys(frpc_slot[s].va + (vm_offset_t)pg * FRPC_PAGE) | FRPC_SMMU_PTE;
+		}
+	}
+	frpc_cache_clean_inv(tables, 3 * FRPC_PAGE);
+	table_root = kvtophys(tables) | ((uint64_t)ctx << 48);
+
+	frpc_mmio_wr(cb_va + FRPC_SMMU_CB_SCTLR, 0);
+	frpc_mmio_wr(second_va + FRPC_SMMU_CBA2R(ctx), FRPC_SMMU_CBA2R_64_BIT);
+	frpc_mmio_wr(second_va + FRPC_SMMU_CBAR(ctx), FRPC_SMMU_CBAR_STAGE_1);
+	frpc_mmio_wr(cb_va + FRPC_SMMU_CB_TCR2, FRPC_SMMU_TCR2);
+	frpc_mmio_wr(cb_va + FRPC_SMMU_CB_TCR, FRPC_SMMU_TCR_39_BITS);
+	frpc_mmio_wr(cb_va + FRPC_SMMU_CB_TTBR0, (uint32_t)table_root);
+	frpc_mmio_wr(cb_va + FRPC_SMMU_CB_TTBR0 + 4, (uint32_t)(table_root >> 32));
+	frpc_mmio_wr(cb_va + FRPC_SMMU_CB_TTBR1, 0);
+	frpc_mmio_wr(cb_va + FRPC_SMMU_CB_TTBR1 + 4, 0);
+	frpc_mmio_wr(cb_va + FRPC_SMMU_CB_MAIR0, FRPC_SMMU_MAIR0);
+	frpc_mmio_wr(cb_va + FRPC_SMMU_CB_MAIR1, 0);
+	frpc_mmio_wr(cb_va + FRPC_SMMU_CB_FSR, FRPC_SMMU_FSR_ALL);
+	frpc_mmio_wr(cb_va + FRPC_SMMU_CB_TLBIASID, ctx);
+	frpc_mmio_wr(cb_va + FRPC_SMMU_CB_TLBSYNC, 1);
+	for (unsigned ms = 0; frpc_mmio_rd(cb_va + FRPC_SMMU_CB_TLBSTATUS) & 1u; ms++) {
+		if (ms >= 100u) {
+			say("vayu-frpc: smmu-cb: TLBSYNC timed out\n");
+			frpc_mmio_wr(cb_va + FRPC_SMMU_CB_SCTLR, old_sctlr);
+			kmem_free(kernel_map, tables, 3 * FRPC_PAGE);
+			lck_mtx_unlock(&hakios_smmu_lock);
+			return false;
+		}
+		IOSleep(1);
+	}
+	frpc_mmio_wr(cb_va + FRPC_SMMU_CB_SCTLR, FRPC_SMMU_SCTLR_ON);
+
+	sees_masked = (1u << 31) | ((uint32_t)(FRPC_SID_MASK & 0x7fffu) << 16) | (FRPC_SID & 0x7fffu);
+	sees_exact = (1u << 31) | ((FRPC_SID | (frpc_cb & 0xfu)) & 0x7fffu);
+	frpc_mmio_wr(frpc_cb_smmu.base + FRPC_SMMU_S2CR(match), ctx);
+	frpc_mmio_wr(frpc_cb_smmu.base + FRPC_SMMU_SMR(match), sees_masked);
+	if (frpc_mmio_rd(frpc_cb_smmu.base + FRPC_SMMU_SMR(match)) == sees_masked &&
+	    (frpc_mmio_rd(frpc_cb_smmu.base + FRPC_SMMU_S2CR(match)) & 0x300ffu) == ctx &&
+	    (frpc_mmio_rd(cb_va + FRPC_SMMU_CB_SCTLR) & 1u) != 0 &&
+	    frpc_mmio_rd(cb_va + FRPC_SMMU_CB_TTBR0) == (uint32_t)table_root) {
+		smr_ok = true;
+		sees_used = sees_masked;
+	} else {
+		say("vayu-frpc: smmu-cb: masked SMR %#x readback smr=%#x s2cr=%#x; retrying exact SID %#x\n",
+		    sees_masked, frpc_mmio_rd(frpc_cb_smmu.base + FRPC_SMMU_SMR(match)),
+		    frpc_mmio_rd(frpc_cb_smmu.base + FRPC_SMMU_S2CR(match)), sees_exact);
+		frpc_mmio_wr(frpc_cb_smmu.base + FRPC_SMMU_S2CR(match), ctx);
+		frpc_mmio_wr(frpc_cb_smmu.base + FRPC_SMMU_SMR(match), sees_exact);
+		if (frpc_mmio_rd(frpc_cb_smmu.base + FRPC_SMMU_SMR(match)) == sees_exact &&
+		    (frpc_mmio_rd(frpc_cb_smmu.base + FRPC_SMMU_S2CR(match)) & 0x300ffu) == ctx &&
+		    (frpc_mmio_rd(cb_va + FRPC_SMMU_CB_SCTLR) & 1u) != 0 &&
+		    frpc_mmio_rd(cb_va + FRPC_SMMU_CB_TTBR0) == (uint32_t)table_root) {
+			smr_ok = true;
+			sees_used = sees_exact;
+		}
+	}
+	if (!smr_ok) {
+		say("vayu-frpc: smmu-cb: FAILED readback smr=%#x s2cr=%#x sctlr=%#x ttbr0=%#x; restoring\n",
+		    frpc_mmio_rd(frpc_cb_smmu.base + FRPC_SMMU_SMR(match)),
+		    frpc_mmio_rd(frpc_cb_smmu.base + FRPC_SMMU_S2CR(match)),
+		    frpc_mmio_rd(cb_va + FRPC_SMMU_CB_SCTLR),
+		    frpc_mmio_rd(cb_va + FRPC_SMMU_CB_TTBR0));
+		frpc_mmio_wr(frpc_cb_smmu.base + FRPC_SMMU_SMR(match), old_smr);
+		frpc_mmio_wr(frpc_cb_smmu.base + FRPC_SMMU_S2CR(match), old_s2cr);
+		frpc_mmio_wr(cb_va + FRPC_SMMU_CB_SCTLR, old_sctlr);
+		kmem_free(kernel_map, tables, 3 * FRPC_PAGE);
+		lck_mtx_unlock(&hakios_smmu_lock);
+		return false;
+	}
+	frpc_cb_smmu.match = match;
+	frpc_cb_smmu.context = ctx;
+	frpc_cb_smmu.old_smr = old_smr;
+	frpc_cb_smmu.old_s2cr = old_s2cr;
+	frpc_cb_smmu.old_sctlr = old_sctlr;
+	frpc_cb_smmu.active_smr = sees_used;
+	frpc_cb_smmu.second = second_va;
+	frpc_cb_smmu.cb = cb_va;
+	frpc_cb_smmu.tables = tables;
+	frpc_cb_smmu.on = true;
+	lck_mtx_unlock(&hakios_smmu_lock);
+
+	for (unsigned s = 0; s < FRPC_SLOTS; s++) {
+		uint64_t iova = FRPC_IOVA_BASE + (uint64_t)s * FRPC_BUF_SIZE;
+		frpc_slot[s].dsp = iova | ((uint64_t)frpc_cb << 32);
+		say("vayu-frpc: smmu-cb: packet %u pa %#llx -> IOVA %#llx (DSP %#llx)\n", s,
+		    (unsigned long long)frpc_slot[s].pa, (unsigned long long)iova,
+		    (unsigned long long)frpc_slot[s].dsp);
+	}
+	say("vayu-frpc: smmu-cb: ACTIVE SMR %u (%#x) -> Stage-1 context %u (ttbr0 %#llx, 128 KB mapped)\n",
+	    match, sees_used, ctx, (unsigned long long)(table_root & 0x0000fffffffff000ull));
+	return true;
+}
+
+static void
+frpc_smmu_cb_down(void)
+{
+	if (!frpc_cb_smmu.on) {
+		return;
+	}
+	lck_mtx_lock(&hakios_smmu_lock);
+	frpc_smmu_cb_faults("release");
+	frpc_mmio_wr(frpc_cb_smmu.base + FRPC_SMMU_SMR(frpc_cb_smmu.match), frpc_cb_smmu.old_smr);
+	frpc_mmio_wr(frpc_cb_smmu.base + FRPC_SMMU_S2CR(frpc_cb_smmu.match), frpc_cb_smmu.old_s2cr);
+	frpc_mmio_wr(frpc_cb_smmu.cb + FRPC_SMMU_CB_SCTLR, frpc_cb_smmu.old_sctlr);
+	if (frpc_cb_smmu.tables != 0) {
+		kmem_free(kernel_map, frpc_cb_smmu.tables, 3 * FRPC_PAGE);
+		frpc_cb_smmu.tables = 0;
+	}
+	frpc_cb_smmu.on = false;
+	lck_mtx_unlock(&hakios_smmu_lock);
+	say("vayu-frpc: smmu-cb: SMR %u and context %u restored\n", frpc_cb_smmu.match, frpc_cb_smmu.context);
 }
 
 /* --------------------------------------------------------------------------------------- */
@@ -765,7 +1083,11 @@ frpc_invoke(uint32_t handle, uint32_t sc, const struct frpc_arg *args, uint32_t 
 	msg.addr = slot->dsp;
 	msg.size = (pkt_size + FRPC_PAGE - 1) & ~(uint64_t)(FRPC_PAGE - 1);
 
-	frpc_barrier();			/* the DSP must see every byte first */
+	if (frpc_cb_smmu.on) {
+		frpc_cache_clean_inv(slot->va, (vm_size_t)msg.size);
+	} else {
+		frpc_barrier();			/* the DSP must see every byte first */
+	}
 	if (frpc_mode >= 2 && frpc_dumped_tx < 16) {
 		frpc_dumped_tx++;
 		frpc_hexdump("tx", (const uint8_t *)&msg, sizeof(msg));
@@ -784,11 +1106,16 @@ frpc_invoke(uint32_t handle, uint32_t sc, const struct frpc_arg *args, uint32_t 
 			say("vayu-frpc: quiesced while waiting for handle %u sc %#x\n", handle, sc);
 		} else {
 			say("vayu-frpc: no answer for handle %u sc %#x after %u ms\n", handle, sc, timeout_ms);
+			frpc_smmu_cb_faults("timeout");
 		}
 		frpc_slot_put(index);
 		return -1;
 	}
-	frpc_barrier();			/* and we must see every byte it wrote */
+	if (frpc_cb_smmu.on) {
+		frpc_cache_clean_inv(slot->va, (vm_size_t)msg.size);
+	} else {
+		frpc_barrier();			/* and we must see every byte it wrote */
+	}
 
 	{
 		uint8_t *base = (uint8_t *)slot->va;
@@ -1929,14 +2256,26 @@ frpc_thread(void *arg __unused, wait_result_t wr __unused)
 	if (frpc_leaving) {			/* (the SLPI is already on its way down) */
 		goto out;
 	}
-	/* 1. The sensors SIDs' S1 bypass: without it the DSP's addresses are not physical. */
-	frpc_smmu = vayu_smmu_claim(FRPC_SID, FRPC_SID_MASK, true);
-	if (frpc_smmu < 0) {
-		say("vayu-frpc: the SMMU refused SMR %#x mask %#x: no FastRPC\n", FRPC_SID, FRPC_SID_MASK);
-		goto out;
+	/* 1. Apps SMMU setup: vayu_frpc_smmu=1 installs a Stage-1 Context Bank for frpc_slot[0..1];
+	 *    default (0) preserves legacy S1-bypass claim via vayu_smmu_claim(). */
+	if (frpc_smmu_mode != 0) {
+		if (!frpc_buffers_alloc()) {
+			goto out;
+		}
+		if (!frpc_smmu_cb_up()) {
+			say("vayu-frpc: Stage-1 SMMU CB failed for %#x/%#x: no FastRPC\n", FRPC_SID, FRPC_SID_MASK);
+			goto out;
+		}
+		frpc_claimed = true;
+	} else {
+		frpc_smmu = vayu_smmu_claim(FRPC_SID, FRPC_SID_MASK, true);
+		if (frpc_smmu < 0) {
+			say("vayu-frpc: the SMMU refused SMR %#x mask %#x: no FastRPC\n", FRPC_SID, FRPC_SID_MASK);
+			goto out;
+		}
+		frpc_claimed = true;
+		say("vayu-frpc: SMMU SMR %#x mask %#x is bypassed for the sensors SIDs\n", FRPC_SID, FRPC_SID_MASK);
 	}
-	frpc_claimed = true;
-	say("vayu-frpc: SMMU SMR %#x mask %#x is bypassed for the sensors SIDs\n", FRPC_SID, FRPC_SID_MASK);
 
 	/* The SLPI opens the channel by name when its FastRPC service comes up; wait for it. */
 	for (waited = 0; waited < 100 && !frpc_leaving; waited++) {
@@ -1952,7 +2291,7 @@ frpc_thread(void *arg __unused, wait_result_t wr __unused)
 	say("vayu-frpc: \"%s\" is open\n", frpc_channel->name);
 
 	frpc_pak_load();
-	if (!frpc_buffers_alloc()) {
+	if (!frpc_buffers_ok && !frpc_buffers_alloc()) {
 		goto out;
 	}
 	if (!frpc_bringup()) {
@@ -1991,6 +2330,8 @@ vayu_fastrpc_start(struct vayu_glink *g, struct vayu_glink_channel *channel, uin
 		return;
 	}
 	PE_parse_boot_argn("vayu_frpc_cb", &frpc_cb, sizeof(frpc_cb));
+	frpc_smmu_mode = 0;
+	(void)PE_parse_boot_argn("vayu_frpc_smmu", &frpc_smmu_mode, sizeof(frpc_smmu_mode));
 	frpc_glink = g;
 	frpc_channel = channel;
 	frpc_level = level;
@@ -2009,7 +2350,7 @@ vayu_fastrpc_start(struct vayu_glink *g, struct vayu_glink_channel *channel, uin
 	lck_spin_lock(&frpc_lock);
 	frpc_ring_head = frpc_ring_tail = 0;
 	lck_spin_unlock(&frpc_lock);
-	say("vayu-frpc: vayu_frpc=%u vayu_frpc_cb=%u\n", frpc, frpc_cb);
+	say("vayu-frpc: vayu_frpc=%u vayu_frpc_cb=%u vayu_frpc_smmu=%u\n", frpc, frpc_cb, frpc_smmu_mode);
 	/* Reserve completion before the new thread can be delayed at its first instruction. */
 	os_atomic_store(&frpc_running, true, release);
 	if (kernel_thread_start(frpc_thread, NULL, &thread) == KERN_SUCCESS) {
@@ -2041,6 +2382,12 @@ vayu_fastrpc_release(bool dsp_stopped)
 	if (os_atomic_load(&frpc_running, acquire)) {
 		say("vayu-frpc: thread exit was not confirmed; packets and SMMU entry retained\n");
 		return false;
+	}
+	if (frpc_cb_smmu.on) {
+		frpc_smmu_cb_down();
+		frpc_claimed = false;
+		frpc_buffers_free();
+		return true;
 	}
 	frpc_buffers_free();
 	if (!frpc_claimed) {

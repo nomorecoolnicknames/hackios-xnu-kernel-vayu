@@ -1,0 +1,15 @@
+--- a/osfmk/arm64/vayu_mem.c
++++ b/osfmk/arm64/vayu_mem.c
+@@ -474,10 +474,10 @@
+ 		vayu_surfaces.slots++;
+ 		printf("VAYU SURFPOOL: reserve slot %u pa %#llx bytes %u below4g\n", i, pa, VAYU_SURFACE_POOL_BYTES);
+ 	}
+-	printf("VAYU SURFPOOL: ready requested=%u slots=%u bytes=%u (before IOKit/root/COW/GEM)\n",
++	printf("VAYU SURFPOOL: ready requested=%u slots=%u bytes=%u (f30 EARLY_BOOT, before IOKit/root/COW/GEM)\n",
+ 	    count, vayu_surfaces.slots, vayu_surfaces.slots * VAYU_SURFACE_POOL_BYTES);
+ }
+-STARTUP(KTRACE, STARTUP_RANK_FIRST, vayu_surface_pool_start);
++STARTUP(EARLY_BOOT, STARTUP_RANK_FIRST, vayu_surface_pool_start);
+ 
+ bool
+ vayu_surface_pool_enabled(void)

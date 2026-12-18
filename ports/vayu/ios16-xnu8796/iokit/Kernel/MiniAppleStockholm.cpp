@@ -1098,14 +1098,18 @@ filterGetConfig(const uint8_t * packet, unsigned length)
 	    packet[4] == 0xa0 && packet[5] == 0x1a &&
 	    packet[6] == 0xa0 && packet[7] == 0x1b &&
 	    packet[8] == 0xa0 && packet[9] == 0x1c) {
-		static const uint8_t fwver_rsp[17] = {
-			0x40, 0x03, 0x0b, 0x00, 0x03,
+		/* f30 (vayu_nfc_fwver=2): payload is 2 + 3*4 = 14 (0x0e) bytes, not 0x0b (which truncated A01C!). */
+		uint8_t fwver_rsp[17] = {
+			0x40, 0x03, (uint8_t)(gNfcFwVer >= 2 ? 0x0e : 0x0b), 0x00, 0x03,
 			0xa0, 0x1a, 0x01, 0x00,
 			0xa0, 0x1b, 0x01, 0x00,
 			0xa0, 0x1c, 0x01, 0x00,
 		};
-		filterLog(packet, length, "answer 40 03 0b .. a01a/1b/1c (vayu_nfc_fwver=1)");
-		stockholmLog("MiniAppleStockholm: fwver: A01A/A01B/A01C answered locally (vayu_nfc_fwver=1)\n");
+		filterLog(packet, length, gNfcFwVer >= 2
+		    ? "answer 40 03 0e .. a01a/1b/1c (vayu_nfc_fwver=2)"
+		    : "answer 40 03 0b .. a01a/1b/1c (vayu_nfc_fwver=1)");
+		stockholmLog("MiniAppleStockholm: fwver: A01A/A01B/A01C answered locally (vayu_nfc_fwver=%u, len=0x%02x)\n",
+		    gNfcFwVer, fwver_rsp[2]);
 		answerNfcd(fwver_rsp, sizeof(fwver_rsp));
 		return;
 	}

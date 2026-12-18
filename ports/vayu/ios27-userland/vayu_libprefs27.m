@@ -1,16 +1,14 @@
 /*
- * libhakios-prefs27.dylib (f29b) -- Universal arm64+arm64e.v1 Settings shim for iOS 27.
+ * libhakios-prefs27.dylib (f30) -- Universal arm64+arm64e.v1 Settings shim for iOS 27.
  *
- * Adds:
- *   - Universal fat arm64 + arm64e.v1 binary with install_name /private/bootstrap/lib/libprefs27.dylib
- *   - Multi-path writable log fallback (TMPDIR, HOME/Library/Preferences, /private/var/mobile/Library/Preferences,
- *     /tmp, /private/var/tmp, stderr) so sandboxed Preferences always emits diagnostics.
- *   - Hooks -[UIViewController viewDidLoad] so AboutSettings classes (PSGAboutController,
- *     PSGAboutDataSource, PSSimStatusCache, PSUICoreTelephonySubscriberCache) are caught
- *     regardless of whether AboutSettings loaded via NSBundle, dlopen, or Swift SettingsExperience.
- *   - Swizzles -[PSSimStatusCache subscriptionContexts] (@[] -> nil when vayu_cell27=0) and
- *     -[PSUICoreTelephonySubscriberCache mobileEquipmentInfoLength] (<=1 -> 2 when 0 contexts),
- *     plus @try/@catch diagnostics around PSGAboutDataSource loadSpecifiers / _loadValues / viewDidLoad.
+ * Keeps all f29c fixes (char args[8192], PSSimStatusCache.subscriptionContexts,
+ * PSUICoreTelephonySubscriberCache.mobileEquipmentInfoLength, @try/@catch on
+ * PSGAboutDataSource / PSGAboutController) and adds:
+ *   - Unfiltered unique UIViewController.viewDidLoad class logging (catches
+ *     PreferencesControllerErrorHostingController, _EXHostViewController, etc.)
+ *   - NSBundle loadAndReturnError: / load / bundleWithPath: / bundleWithURL:
+ *     hooks for About / General / PreferenceBundles / Settings bundles
+ *   - Uncaught NSException logger
  *
  * SPDX-License-Identifier: MIT
  */
@@ -53,6 +51,8 @@ static int log_fd = -1;
 static char log_path_used[256];
 static struct vp27_seen seen_keys;
 static struct vp27_seen seen_services;
+static struct vp27_seen seen_uivc;
+static struct vp27_seen seen_bundles;
 static char tag[64];
 
 static void
@@ -124,11 +124,15 @@ static void
 say(const char *event, const char *key, const char *detail)
 {
 	struct vp27_seen *table = NULL;
-	char line[320];
+	char line[384];
 	int length;
 
 	if (strcmp(event, "no-service") == 0) {
 		table = &seen_services;
+	} else if (strcmp(event, "uivc") == 0) {
+		table = &seen_uivc;
+	} else if (strcmp(event, "bundle-path") == 0) {
+		table = &seen_bundles;
 	} else if (strcmp(event, "absent-boolean") == 0 || strcmp(event, "present-boolean") == 0 ||
 	    strcmp(event, "missing-key") == 0 || strcmp(event, "missing-identity") == 0 ||
 	    strcmp(event, "bool-override") == 0 || strcmp(event, "objc-swizzle") == 0) {
@@ -185,7 +189,7 @@ enabled(void)
 	pthread_mutex_unlock(&state_lock);
 
 	char msg[220];
-	snprintf(msg, sizeof(msg), "f29c sysctl_rc=%d errno=%d len=%zu on=%d about=%d cell27=%d log=%s",
+	snprintf(msg, sizeof(msg), "f30 sysctl_rc=%d errno=%d len=%zu on=%d about=%d cell27=%d log=%s",
 	    rc, saved_errno, size, on, about_fix_on, cell27_on, log_path_used[0] ? log_path_used : "none");
 	say_always("ctor", "prefs27", msg);
 	return on;
@@ -283,11 +287,13 @@ vayu_look_up2(mach_port_t bootstrap, const char *service, mach_port_t *port, pid
 }
 
 /* =========================================================================
- * f29b ObjC swizzles (caught on ctor, NSBundleDidLoad, AND UIViewController.viewDidLoad!)
+ * f30 ObjC swizzles: VC + NSBundle + AboutSettings / PreferencesExtended
  * ========================================================================= */
 static pthread_mutex_t hook_lock = PTHREAD_MUTEX_INITIALIZER;
-static int hooked_sim_ctx, hooked_mei_len, hooked_about_load, hooked_about_values, hooked_about_vdl, hooked_uivc;
-static IMP orig_sim_ctx, orig_mei_len, orig_about_load, orig_about_values, orig_about_vdl, orig_uivc_vdl;
+static int hooked_sim_ctx, hooked_mei_len, hooked_about_load, hooked_about_values, hooked_about_vdl;
+static int hooked_uivc, hooked_bundle_load_err, hooked_bundle_load, hooked_bundle_with_path;
+static IMP orig_sim_ctx, orig_mei_len, orig_about_load, orig_about_values, orig_about_vdl;
+static IMP orig_uivc_vdl, orig_bundle_load_err, orig_bundle_load, orig_bundle_with_path;
 static int about_load_is_void;
 
 static void install_about_hooks(const char *why);
@@ -296,6 +302,15 @@ static int
 about_no_cell(void)
 {
 	return enabled() && about_fix_on && !cell27_on;
+}
+
+static int
+is_interesting_bundle(const char *s)
+{
+	if (s == NULL) return 0;
+	return strstr(s, "About") != NULL || strstr(s, "General") != NULL ||
+	       strstr(s, "PreferenceBundles") != NULL || strstr(s, "PreferencesExtended") != NULL ||
+	       strstr(s, "Settings") != NULL;
 }
 
 static void
@@ -314,6 +329,12 @@ log_exception(const char *where, NSException *ex)
 		const char *s = [[syms objectAtIndex:i] UTF8String];
 		if (s) say_always("objc-bt", where, s);
 	}
+}
+
+static void
+vayu_uncaught_handler(NSException *ex)
+{
+	log_exception("uncaught", ex);
 }
 
 static id
@@ -409,15 +430,70 @@ swizzled_about_viewDidLoad(id self, SEL _cmd)
 	}
 }
 
+static BOOL
+swizzled_bundle_loadAndReturnError(id self, SEL _cmd, NSError * __autoreleasing *errPtr)
+{
+	typedef BOOL (*Fn)(id, SEL, NSError * __autoreleasing *);
+	NSError * __autoreleasing localErr = nil;
+	NSError * __autoreleasing *usePtr = (errPtr != NULL) ? errPtr : &localErr;
+	BOOL ok = ((Fn)orig_bundle_load_err)(self, _cmd, usePtr);
+	const char *bpath = [[(NSBundle *)self bundlePath] UTF8String];
+	if (is_interesting_bundle(bpath)) {
+		char det[240];
+		NSError *e = (usePtr != NULL) ? *usePtr : nil;
+		if (!ok && e != nil) {
+			const char *desc = [[e localizedDescription] UTF8String];
+			snprintf(det, sizeof(det), "ok=%d err=%s", (int)ok, desc ? desc : "?");
+		} else {
+			snprintf(det, sizeof(det), "ok=%d", (int)ok);
+		}
+		say_always("bundle-loadErr", bpath ? bpath : "?", det);
+	}
+	if (ok && (!hooked_about_load || !hooked_about_vdl)) {
+		install_about_hooks("bundle-loadErr");
+	}
+	return ok;
+}
+
+static BOOL
+swizzled_bundle_load(id self, SEL _cmd)
+{
+	typedef BOOL (*Fn)(id, SEL);
+	BOOL ok = ((Fn)orig_bundle_load)(self, _cmd);
+	const char *bpath = [[(NSBundle *)self bundlePath] UTF8String];
+	if (is_interesting_bundle(bpath)) {
+		say_always("bundle-load", bpath ? bpath : "?", ok ? "ok=1" : "ok=0");
+	}
+	if (ok && (!hooked_about_load || !hooked_about_vdl)) {
+		install_about_hooks("bundle-load");
+	}
+	return ok;
+}
+
+static id
+swizzled_bundle_withPath(id self, SEL _cmd, NSString *path)
+{
+	typedef id (*Fn)(id, SEL, NSString *);
+	id b = ((Fn)orig_bundle_with_path)(self, _cmd, path);
+	const char *p = [path UTF8String];
+	if (p != NULL && (strstr(p, "About") != NULL || strstr(p, "PreferenceBundles") != NULL)) {
+		say("bundle-path", p, b != nil ? "found" : "nil");
+	}
+	return b;
+}
+
 static void
 swizzled_uivc_viewDidLoad(id self, SEL _cmd)
 {
 	typedef void (*Fn)(id, SEL);
 	const char *cname = object_getClassName(self);
-	if (cname && (strstr(cname, "About") != NULL || strstr(cname, "General") != NULL || strstr(cname, "Settings") != NULL)) {
-		say_always("uivc", cname, "viewDidLoad");
+	if (cname != NULL && *cname != 0) {
+		/* Log EVERY unique VC class name (catches PreferencesControllerErrorHostingController, etc.) */
+		char short_name[128];
+		snprintf(short_name, sizeof(short_name), "%.127s", cname);
+		say("uivc", short_name, "viewDidLoad");
 	}
-	if (!hooked_about_load || !hooked_sim_ctx || !hooked_mei_len) {
+	if (!hooked_about_load || !hooked_about_vdl || !hooked_sim_ctx || !hooked_mei_len) {
 		install_about_hooks("uivc");
 	}
 	((Fn)orig_uivc_vdl)(self, _cmd);
@@ -438,6 +514,39 @@ install_about_hooks(const char *why)
 			hooked_uivc = 1;
 			pthread_mutex_unlock(&hook_lock);
 			say_always("objc-hook", "UIViewController.viewDidLoad", why);
+			pthread_mutex_lock(&hook_lock);
+		}
+	}
+	if (!hooked_bundle_load_err) {
+		Class c = objc_lookUpClass("NSBundle");
+		Method m = c ? class_getInstanceMethod(c, @selector(loadAndReturnError:)) : NULL;
+		if (m != NULL) {
+			orig_bundle_load_err = method_setImplementation(m, (IMP)swizzled_bundle_loadAndReturnError);
+			hooked_bundle_load_err = 1;
+			pthread_mutex_unlock(&hook_lock);
+			say_always("objc-hook", "NSBundle.loadAndReturnError:", why);
+			pthread_mutex_lock(&hook_lock);
+		}
+	}
+	if (!hooked_bundle_load) {
+		Class c = objc_lookUpClass("NSBundle");
+		Method m = c ? class_getInstanceMethod(c, @selector(load)) : NULL;
+		if (m != NULL) {
+			orig_bundle_load = method_setImplementation(m, (IMP)swizzled_bundle_load);
+			hooked_bundle_load = 1;
+			pthread_mutex_unlock(&hook_lock);
+			say_always("objc-hook", "NSBundle.load", why);
+			pthread_mutex_lock(&hook_lock);
+		}
+	}
+	if (!hooked_bundle_with_path) {
+		Class c = objc_lookUpClass("NSBundle");
+		Method m = c ? class_getClassMethod(c, @selector(bundleWithPath:)) : NULL;
+		if (m != NULL) {
+			orig_bundle_with_path = method_setImplementation(m, (IMP)swizzled_bundle_withPath);
+			hooked_bundle_with_path = 1;
+			pthread_mutex_unlock(&hook_lock);
+			say_always("objc-hook", "NSBundle.+bundleWithPath:", why);
 			pthread_mutex_lock(&hook_lock);
 		}
 	}
@@ -520,13 +629,18 @@ vayu_prefs27_start(void)
 		return;
 	}
 	if (about_fix_on) {
+		NSSetUncaughtExceptionHandler(vayu_uncaught_handler);
 		install_about_hooks("ctor");
 		[[NSNotificationCenter defaultCenter]
 		    addObserverForName:NSBundleDidLoadNotification
 		                object:nil
 		                 queue:nil
 		            usingBlock:^(NSNotification *note) {
-		                (void)note;
+		                NSBundle *b = (NSBundle *)[note object];
+		                const char *bp = b ? [[b bundlePath] UTF8String] : NULL;
+		                if (is_interesting_bundle(bp)) {
+		                    say_always("bundle-didLoad", bp ? bp : "?", "notif");
+		                }
 		                install_about_hooks("NSBundleDidLoad");
 		            }];
 	}
