@@ -42,6 +42,8 @@
 #include <os/atomic_private.h>
 
 #include "MiniIOSurface.h"
+/* the two switches of this path -- vayu_gpu_fair_ms and vayu_gpu_sel_flush -- and the decisions they are made of */
+#include "vayu_gpu_fair.h"
 
 extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
 
@@ -90,6 +92,9 @@ uint32_t hakios_gpu_last(void);
 void hakios_gpu_worked(uint64_t * microseconds, uint32_t * submissions, uint32_t by[7]);
 void hakios_gpu_report(const char * why);
 void hakios_gpu_stop(void);
+/* bsd/kern/kern_proc.c (bsd/sys/proc.h:285): the name of the process on this processor. gpu_fair_ms's one exception,
+ * the window server, is recognised by it and by nothing else here (as the reference does with proc_name()). */
+void proc_selfname(char * buffer, int size);
 
 void HakiosGPUStart(void);
 void HakiosGPUStop(void);
@@ -190,6 +195,8 @@ struct hakios_show {
 #define MSM_INFO_GET_FLAGS      5
 #define MSM_BO_GPU_READONLY     0x00000002
 #define MSM_PREP_NOSYNC         0x04
+#define MSM_SUBMIT_BO_READ      0x0001          /* a submission names it for the GPU to read */
+#define MSM_SUBMIT_BO_WRITE     0x0002          /* ... and for the GPU to write (sel_flush's read-only test: neither) */
 #define MSM_SUBMIT_CMD_BUF      1
 #define MSM_SUBMIT_FENCE_FD_OUT 0x20000000
 
@@ -206,6 +213,38 @@ static bool gGPUReported;
 static bool gGPUCached;                         /* boot-arg gpu_cached=1 */
 static bool gGPUEvictUnlocked;                  /* boot-arg gpu_evict_unlocked=1 */
 static bool gGPUPollFree;                       /* boot-arg gpu_poll_free=1 */
+/*
+ * boot-arg vayu_gpu_fair_ms=N: the ring is one and the 3D core does not preempt it, so a program that hands it frame
+ * after frame (the wallpaper's 40-55 ms ones, widgets) has the window server's frames wait behind all of them. Every
+ * program but the window server then submits only once its last submission is done, or N milliseconds have gone by
+ * (0: off, and 0 is the default; 30 recommended). vayu_gpu_fair.h is the whole of the policy -- who waits, how long,
+ * and the counters the five-second line is made of. The wait itself is here, and it holds no lock.
+ *
+ * boot-arg vayu_gpu_sel_flush=1: a buffer the GPU only reads is pushed out of this processor's cache when it is
+ * imported and not again until something has written it (vayu_gpu_fair.h's skip). 0 by default: every submission
+ * pushes what it names, exactly as it always did.
+ */
+static vayu_gpu_fair gGPUFair;
+static bool gGPUFairOn;                         /* either of the two, as the boot arguments left them */
+
+/* The policy's clock: this processor's, in nanoseconds (the five-second window of its line). */
+static uint64_t
+gpuFairNow(void * context)
+{
+	uint64_t nanoseconds = 0;
+
+	(void) context;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &nanoseconds);
+	return nanoseconds;
+}
+
+/* ... and its fence test: the word the 3D core writes when it is done with a submission (hakios.adreno.c). */
+static int
+gpuFairDone(uint32_t fence, void * context)
+{
+	(void) context;
+	return hakios_gpu_done(fence) ? 1 : 0;
+}
 
 /* What the last seconds' submissions were and cost here, for the log. */
 static struct {
@@ -480,7 +519,7 @@ HakiosGPUStart(void)
 {
 	IOService * provider = IOService::getPlatform();
 	HakiosGPU * gpu;
-	uint32_t cached = 0, ui_f15 = 0, evict_u = 0, poll_f = 0;
+	uint32_t cached = 0, ui_f15 = 0, evict_u = 0, poll_f = 0, fair_ms = 0, sel_flush = 0;
 
 	if (PE_parse_boot_argn("vayu_ui_f15", &ui_f15, sizeof(ui_f15)) && ui_f15 != 0) {
 		evict_u = 1;
@@ -493,6 +532,15 @@ HakiosGPUStart(void)
 	gGPUPollFree = poll_f != 0;
 	if (gGPUEvictUnlocked || gGPUPollFree) {
 		IOLog("HakiosGPU: evict_unlocked=%d poll_free=%d\n", gGPUEvictUnlocked ? 1 : 0, gGPUPollFree ? 1 : 0);
+	}
+	/* (both 0 unless the boot arguments are there: with them off not one branch below changes anything) */
+	(void) PE_parse_boot_argn("vayu_gpu_fair_ms", &fair_ms, sizeof(fair_ms));
+	(void) PE_parse_boot_argn("vayu_gpu_sel_flush", &sel_flush, sizeof(sel_flush));
+	vayu_gpu_fair_init(&gGPUFair, fair_ms, sel_flush != 0, gpuFairNow, gpuFairDone, NULL);
+	gGPUFairOn = vayu_gpu_fair_on(&gGPUFair) != 0;
+	if (gGPUFairOn) {
+		IOLog("HakiosGPU: gpu-fair: fair_ms=%u (0..%u, %u recommended) sel_flush=%d\n", gGPUFair.fair_ms,
+		    VAYU_GPU_FAIR_MS_MAX, VAYU_GPU_FAIR_MS_RECOMMENDED, gGPUFair.sel_flush);
 	}
 	gGPULock = IOLockAlloc();
 	gpu = OSTypeAlloc(HakiosGPU);
@@ -530,7 +578,23 @@ struct gpu_buffer {
 	uint64_t                        pushed;         /* ... and when that was */
 	bool                            seen;           /* by the program: mapped, and from then on written by it */
 	uint32_t                        fence;          /* the last submission that names it (0: none has) */
+	vayu_gpu_fair_flush             flush;          /* vayu_gpu_sel_flush: pushed out of the cache since it was imported */
 };
+
+/*
+ * Is the GPU only reading this buffer -- this program's own flag for it (msm_gem_new's MSM_BO_GPU_READONLY), or a
+ * submission that names it for reading and not for writing? Only what says so out loud counts: a submission that
+ * names a buffer with neither flag may be written by it (freedreno names every buffer of a frame alike), and is
+ * taken as written, as the display's fence is (submit()).
+ */
+static bool
+gpuReadOnly(const struct gpu_buffer * b, uint32_t flags)
+{
+	if ((b->flags & MSM_BO_GPU_READONLY) != 0) {
+		return true;
+	}
+	return (flags & (MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE)) == MSM_SUBMIT_BO_READ;
+}
 
 /*
  * A buffer given back while the GPU is still at it: its memory and its place in the GPU's
@@ -587,6 +651,7 @@ class HakiosGPUUserClient : public IOUserClient
 	uint32_t                fLeftCount;
 	struct gpu_kept         fKept[GPU_KEPT];
 	uint64_t                fKeptBytes;
+	vayu_gpu_fair_client    fFair;                  /* vayu_gpu_fair_ms: whose program this is, and its last fence */
 
 	struct gpu_buffer * buffer(uint32_t handle);
 	struct gpu_buffer * newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t flags, uint32_t * handle);
@@ -629,6 +694,14 @@ HakiosGPUUserClient::start(IOService * provider)
 		return false;
 	}
 	fBuffers = IONewZero(struct gpu_buffer, GPU_BUFFERS);
+	if (fBuffers != NULL && gGPUFairOn) {
+		/* (which process this is: the window server is the one whose submissions are never held back) */
+		char name[VAYU_GPU_FAIR_NAME_MAX];
+
+		name[0] = 0;
+		proc_selfname(name, (int) sizeof(name));
+		vayu_gpu_fair_client_init(&fFair, name);
+	}
 	return fBuffers != NULL;
 }
 
@@ -808,6 +881,7 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
 	b->pushed = 0;
 	b->seen = false;
 	b->fence = 0;
+	vayu_gpu_fair_flush_reset(&b->flush);
 	b->surface = NULL;
 	fBufferCount++;
 	fBufferBytes += size;
@@ -1080,6 +1154,28 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	}
 	IOLockLock(gGPULock);
 	/*
+	 * vayu_gpu_fair_ms=N (vayu_gpu_fair.h): this program's last submission is waited for first, so that the window
+	 * server's next frame stands behind one submission of this program's and not behind all of them. The window
+	 * server itself is never held back, and with the switch at 0 nobody is.
+	 *
+	 * The wait is taken with this lock let go of: what it waits for is the GPU's to finish, and this lock is the one
+	 * the window server's own submission wants (waiting with it held is the deadlock vayu_gpu_fair.h warns of;
+	 * gpuWaitFree() is the wait that holds nothing). N bounds it.
+	 */
+	if (gGPUFairOn && gGPUFair.fair_ms != 0) {
+		uint32_t fairFence = 0, fairMs = vayu_gpu_fair_wait_ms(&gGPUFair, &fFair, &fairFence);
+
+		if (fairMs != 0 && fairFence != 0) {
+			uint64_t fairBegan = mach_absolute_time(), fairNs = 0;
+
+			IOLockUnlock(gGPULock);
+			(void) gpuWaitFree(fairFence, fairMs);
+			IOLockLock(gGPULock);
+			absolutetime_to_nanoseconds(mach_absolute_time() - fairBegan, &fairNs);
+			vayu_gpu_fair_waited(&gGPUFair, fairNs);
+		}
+	}
+	/*
 	 * The GPU reads memory and writes memory. What this processor's cache holds of an IOSurface
 	 * (somebody has written it, or has read it, as the display's driver does, and the GPU is to
 	 * draw into it again) goes out of the cache now: when the surface is said to have changed
@@ -1103,6 +1199,17 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 
 			if (seed == b->seed && !b->seen && began - b->pushed < again) {
 				continue;
+			}
+			/*
+			 * vayu_gpu_sel_flush=1 (vayu_gpu_fair.h): a surface the GPU only reads is pushed when it is imported
+			 * and not again until its seed has moved -- something has locked it to write it -- or the program has
+			 * mapped it, which is the only other way its lines here differ from its memory. 0 by default, and then
+			 * this asks nothing and every push below happens as it did.
+			 */
+			if (gGPUFairOn && gGPUFair.sel_flush &&
+			    vayu_gpu_fair_skip_flush(&gGPUFair, &b->flush, gpuReadOnly(b, bos[i].flags) ? 1 : 0,
+			    (seed != b->seed || b->seen) ? 1 : 0, b->size)) {
+				continue;                       /* (b->seed and b->pushed stay what they were: nothing was pushed) */
 			}
 			b->seed = seed;
 			b->pushed = began;
@@ -1197,6 +1304,12 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		IOLog("HakiosGPU: submission %u: %u command buffers, the first at %#llx, %u words\n", request->fence, count,
 		    addresses[0], words[0]);
 	}
+	if (gGPUFairOn) {
+		uint64_t fairUs = 0;
+
+		absolutetime_to_nanoseconds(mach_absolute_time() - began, &fairUs);
+		vayu_gpu_fair_submitted(&gGPUFair, &fFair, request->fence, (uint32_t) (fairUs / NSEC_PER_USEC));
+	}
 	/* every five seconds in which something was submitted: how much, and what it cost here */
 	gGPUStat.submissions++;
 	gGPUStat.commands += count;
@@ -1227,6 +1340,13 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		    gGPUStat.waits, gGPUStat.waits ? waiting / NSEC_PER_USEC / gGPUStat.waits : 0, gGPUStat.over,
 		    gGPUStat.surfaces, gGPUStat.surfaces ? taking / NSEC_PER_USEC / gGPUStat.surfaces : 0, fBufferCount,
 		    fBufferBytes >> 20);
+		if (gGPUFairOn) {
+			char fairLine[VAYU_GPU_FAIR_LINE_MAX];
+
+			if (vayu_gpu_fair_log(&gGPUFair, fairLine, sizeof(fairLine))) {
+				IOLog("%s", fairLine);
+			}
+		}
 		bzero(&gGPUStat, sizeof(gGPUStat));
 	}
 	IOLockUnlock(gGPULock);

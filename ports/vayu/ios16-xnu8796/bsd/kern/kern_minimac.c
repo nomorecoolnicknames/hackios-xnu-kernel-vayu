@@ -34,6 +34,18 @@
  *            asks for. Nothing about AMFI's answers changes: the two requests this stand-in
  *            answers are the same two, every other one is still ENOPOLICY, and the line exists
  *            because that refusal is invisible to the caller and nothing else names it.
+ * vayu_blastdoor=1 (default 0) changes one answer in this file, and with the argument absent every
+ * request 2 answers exactly what it answered before:
+ *   the sandbox question Request 2 is sandbox_check(pid, NULL, 0), "is this process in a sandbox at
+ *            all?", and libsystem_sandbox reads the verdict from the word the policy wrote into
+ *            the caller's result. The stand-in wrote nothing, so every process was told "no".
+ *            Messages' BlastDoor stops when it is told that ("BlastDoor cannot run unsandboxed") and
+ *            imagent then drops the message, so an SMS the modem received never reaches Messages.
+ *            With the argument the question is answered yes for the process whose kernel short name
+ *            has "BlastDoo" in it (MessagesBlastDoorService is "MessagesBlastDoo": p_comm keeps 16
+ *            characters) and for nothing else; a question that names an operation is another
+ *            question and is left as it was. See vayu_sandbox_blastdoor.h, which holds the whole
+ *            of the decision and is run on the host.
  */
 
 #include <stdbool.h>
@@ -58,6 +70,8 @@
 #include <security/mac_framework.h>
 #include <security/mac_policy.h>
 
+#include "vayu_sandbox_blastdoor.h"
+
 void minimac_policy_init(void);
 
 /*
@@ -72,6 +86,23 @@ vayu_app_compat(void)
 
 	if (state == 0) {
 		state = (PE_parse_boot_argn("vayu_app_compat", &on, sizeof(on)) && on == 1) ? 2 : 1;
+	}
+	return state == 2;
+}
+
+/*
+ * vayu_blastdoor=1 (default 0), read the same way and once: the Sandbox stand-in's answer to "is
+ * this process sandboxed at all?" (request 2) becomes yes for Messages' BlastDoor. With the argument
+ * absent the request answers exactly what it answered before -- success, nothing written.
+ */
+static int
+vayu_blastdoor(void)
+{
+	static int state;               /* 0 = not read yet, 1 = off, 2 = on */
+	uint32_t on = 0;
+
+	if (state == 0) {
+		state = (PE_parse_boot_argn(VAYU_SANDBOX_BLASTDOOR_BOOTARG, &on, sizeof(on)) && on == 1) ? 2 : 1;
 	}
 	return state == 2;
 }
@@ -358,6 +389,53 @@ minisandbox_container_path(user_addr_t arg)
 	return error;
 }
 
+/* the pid named by the one line, once */
+static int minisandbox_blastdoor_logged_pid;
+
+/*
+ * Request 2, "is this process sandboxed?": sandbox_check(pid, NULL, 0). The arguments are the first
+ * three words of struct sandbox_check_args -- where the answer goes, the pid asked about, the name
+ * of the operation or 0 -- and the answer is the word 1 written into the caller's result. The
+ * process is looked up to read its name (BlastDoor asks about itself, but the question names a pid
+ * and that is the pid it is answered for), and a pid no process has is not answered at all.
+ * Everything that can go wrong leaves the request as it was: success with nothing written, which is
+ * what request 2 always returned and what the caller reads as "not sandboxed".
+ */
+static int
+minisandbox_blastdoor_check(user_addr_t arg)
+{
+	struct vayu_sandbox_check_args args;
+	uint64_t yes = VAYU_SANDBOX_BLASTDOOR_YES;
+	proc_t p;
+	char name[MAXCOMLEN + 1];
+	int pid;
+
+	if (!vayu_blastdoor() || copyin(arg, &args, sizeof(args)) != 0) {
+		return 0;
+	}
+	if (!vayu_sandbox_blastdoor_wanted(&args, 1)) {
+		return 0;
+	}
+	p = proc_find((int)args.pid);
+	if (p == PROC_NULL) {
+		return 0;
+	}
+	/* read while the process is held: the answer is printed after it is let go */
+	strlcpy(name, &p->p_comm[0], sizeof(name));
+	pid = proc_getpid(p);
+	proc_rele(p);
+	if (!vayu_sandbox_blastdoor_named(name) ||
+	    copyout(&yes, (user_addr_t)args.result, sizeof(yes)) != 0) {
+		return 0;
+	}
+	if (minisandbox_blastdoor_logged_pid == 0) {
+		minisandbox_blastdoor_logged_pid = pid;
+		printf("minisandbox: BlastDoor %s[%d] is sandboxed (%s=1)\n", name, pid,
+		    VAYU_SANDBOX_BLASTDOOR_BOOTARG);
+	}
+	return 0;
+}
+
 /* Which request numbers have been seen: one log line each, to learn what user space asks for. */
 static uint64_t minisandbox_seen;
 
@@ -367,10 +445,14 @@ minisandbox_policy_syscall(struct proc *p, int call, user_addr_t arg)
 	if (call >= 0 && call < 64 && (minisandbox_seen & (1ULL << call)) == 0) {
 		minisandbox_seen |= 1ULL << call;
 		printf("minisandbox: request %d (first seen from %s[%d]): %s\n", call, p->p_comm, proc_getpid(p),
-		    call == SANDBOX_SYSCALL_CONTAINER_PATH ? "answered" : "allowed");
+		    call == SANDBOX_SYSCALL_CONTAINER_PATH ||
+		    (call == VAYU_SANDBOX_CHECK_REQUEST && vayu_blastdoor()) ? "answered" : "allowed");
 	}
 	if (call == SANDBOX_SYSCALL_CONTAINER_PATH) {
 		return minisandbox_container_path(arg);
+	}
+	if (call == VAYU_SANDBOX_CHECK_REQUEST) {
+		return minisandbox_blastdoor_check(arg);
 	}
 	return 0;
 }

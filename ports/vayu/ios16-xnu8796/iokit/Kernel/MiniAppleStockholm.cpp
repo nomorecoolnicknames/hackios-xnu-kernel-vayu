@@ -96,6 +96,23 @@
  * "no SE" init branch 0x1f45533e0 needs ctx[325..328] all 2. vayu_nfc_se=1 (default) therefore
  * answers 20 03 05 02 a0 ec a0 ed with A0EC=0/A0ED=0 and 22 00 with 0 NFCEEs; vayu_nfc_se=0
  * leaves both to the chip. This is the untested part: static evidence only, see REPORT.md §2.2.
+ *
+ * f31 (track 2): vayu_nfc_ndef=1. The NCI/NDEF decoders this file and bsd/dev/vayu_nfc.c use are
+ * now the shared ones of bsd/sys/vayu_nfc_ndef.h, which test_f31_nfc_ndef.c exercises on the host
+ * (gcc -Wall -Wextra -Werror -O2, plus a 200 000-frame fuzz under ASan/UBSan). Two defects of the
+ * nx789j reference are the reason (GIT-LINCC/nx789j-hakios-ios26, report 04 §3.5-3.6):
+ *   - RF_DISCOVER_NTF is 61 03, the OID of RF_DISCOVER_CMD; 04h belongs to RF_DISCOVER_SELECT, and
+ *     a parser that waits for 04h never selects a tag and never sees 61 05 at all. This file and
+ *     vayu_nfc.c already used 03h; the header pins that down and the host test refuses 61 04.
+ *   - CORE_RESET_NTF's NCI 2.0 layout is Status, Trigger, Configuration Status, NCI Version,
+ *     Manufacturer ID, Manufacturer Info Length, Manufacturer Info. Both of our readers used the
+ *     1.0 offset (Status, Version, Manufacturer, Length, ...), i.e. they dropped the Status octet
+ *     and read 01h as the version and 20h as the manufacturer. With vayu_nfc_ndef=1 both now use
+ *     the parser that knows both layouts, with the CORE_RESET_RSP's shape as the hint; the
+ *     synthetic 60 00 05 00 00 10 00 00 injected below is deliberately the 1.0 shape nfcd accepts.
+ * The argument changes nothing that is sent: it decodes the packets that pass, prints one line per
+ * notification, and for a Type 2 tag reassembles the area nfcd read and prints the NDEF TLV it
+ * carries. Default 0, and then not one line of it runs.
  */
 
 #include <IOKit/IOLib.h>
@@ -109,6 +126,13 @@
 #include <sys/kpi_mbuf.h>
 #include <sys/proc.h>
 #include <sys/systm.h>
+/*
+ * bsd/sys/vayu_nfc_ndef.h: the NCI/NDEF decoders this file shares with bsd/dev/vayu_nfc.c, both
+ * off unless boot-arg vayu_nfc_ndef=1. The path is spelled out for the same reason the bridge API
+ * below is declared by hand -- bsd/sys is not on IOKit's include path. The header itself needs
+ * nothing from the kernel: <stdint.h> and <stddef.h>, no libc, every function static inline.
+ */
+#include "../../bsd/sys/vayu_nfc_ndef.h"
 /*
  * bsd/dev/vayu_nfc.c's bridge API (declared in bsd/sys/vayu_nfc.h, which IOKit's build cannot include: that
  * header is not exported). Keep these three in step with it.
@@ -571,6 +595,208 @@ static struct {
 	unsigned before_index;
 } gNfcPendingInject[kNfcUnsupportedMax];
 static unsigned gNfcPendingInjectCount;
+
+/* ---- f31: the NCI/NDEF decoders of bsd/sys/vayu_nfc_ndef.h (vayu_nfc_ndef=1) ------------------- */
+
+/*
+ * vayu_nfc_ndef=1. nfcd is the reader of a tag, so the tag's whole NDEF passes through this bridge
+ * as data packets on the static RF connection: the READ command on its way to the PN553, the
+ * sixteen bytes and their status on the way back. Nothing here changes a packet -- the arrays are
+ * filled from bytes that pass -- and with vayu_nfc_ndef=0 (the default) not one line of it runs,
+ * so every other argument of this file and of bsd/dev/vayu_nfc.c behaves exactly as in f30.
+ *
+ * What it adds, in one line each: RF_DISCOVER_NTF (61 03), RF_INTF_ACTIVATED_NTF (61 05: the
+ * discovery id, interface, protocol, technology, UID, SAK, ATQA and ATS of the tag) and
+ * RF_DEACTIVATE_NTF (61 06), both CORE_RESET_NTF layouts (60 00 -- NCI 2.0's Status, Trigger and
+ * Configuration Status in front of the version, report 04 §3.6) and, for a Type 2 tag, the NDEF TLV
+ * of the area nfcd read: its capability container, the TLV's length and the record decoded (text,
+ * URI, MIME). The parsers are the host-tested ones of the header (test_f31_nfc_ndef.c).
+ *
+ * The Type 2 side, spelled out: nfcd reads page 0 (the capability container sits in its bytes
+ * 12..15) and then sixteen bytes at a time from page 4 on; the page it asked for is remembered
+ * from its own READ (30h page) in filter(), and each answer (sixteen bytes plus the 00h status) is
+ * put back at (page - 4) * 4. The TLV walk of the header refuses a value that runs past what has
+ * arrived, so ndefT2TReport() simply waits for the next answer.
+ */
+static uint32_t gNfcNdef;               /* vayu_nfc_ndef=1: decode the tag packets as they pass */
+static uint8_t  gNdefResetLayout;       /* the CORE_RESET_RSP's shape, for the NTF after it */
+static uint8_t  gNdefT2TArea[256];      /* the Type 2 data area from page 4 on, as nfcd read it */
+static uint32_t gNdefT2TBlocks;         /* bit n: the sixteen bytes at 16 * n of the area arrived */
+static uint8_t  gNdefT2TPage;           /* the page nfcd's last READ asked for */
+static uint8_t  gNdefT2TCC[4];          /* page 3's capability container, learned from page 0 */
+static bool     gNdefT2TActive;         /* a Type 2 tag is activated on the static connection */
+static bool     gNdefT2THaveCC;
+static bool     gNdefReported;          /* this activation's NDEF was printed */
+static bool     gNdefSaidNothing;       /* ... or the area carried none, and that was printed */
+
+static void
+ndefT2TReset(void)
+{
+	memset(gNdefT2TArea, 0, sizeof(gNdefT2TArea));
+	gNdefT2TBlocks = 0;
+	gNdefT2TPage = 0;
+	gNdefT2TActive = false;
+	gNdefT2THaveCC = false;
+	gNdefReported = false;
+	gNdefSaidNothing = false;
+}
+
+/* The contiguous prefix of the area that has arrived, capped at the container's own size. */
+static unsigned
+ndefT2TLength(void)
+{
+	unsigned length = 0;
+
+	while (length + 16 <= sizeof(gNdefT2TArea) &&
+	    (gNdefT2TBlocks & (1UL << (length / 16))) != 0) {
+		length += 16;
+	}
+	if (gNdefT2THaveCC) {
+		struct vndef_t2t_cc cc;
+
+		if (vndef_t2t_cc_parse(gNdefT2TCC, (unsigned)sizeof(gNdefT2TCC), &cc) &&
+		    length > cc.capacity) {
+			length = cc.capacity;
+		}
+	}
+	return length;
+}
+
+/* The NDEF of the gathered area, once: the header's TLV walk and its record decoder. */
+static void
+ndefT2TReport(void)
+{
+	const uint8_t *message = 0;
+	unsigned message_length = 0;
+	unsigned length = ndefT2TLength();
+	char line[VNDEF_NDEF_TEXT_MAX + 64];
+	struct vndef_t2t_cc cc;
+
+	if (gNdefReported || gNdefSaidNothing || length == 0) {
+		return;
+	}
+	if (vndef_t2t_find_ndef(gNdefT2TArea, length, &message, &message_length) != 1) {
+		return;                 /* the TLV has not arrived whole yet, or there is none */
+	}
+	(void)vndef_format_ndef(line, sizeof(line), message, message_length);
+	if (gNdefT2THaveCC && vndef_t2t_cc_parse(gNdefT2TCC, (unsigned)sizeof(gNdefT2TCC), &cc)) {
+		stockholmLog("MiniAppleStockholm: ndef: T2T tag: %u-byte area, write access %02x, "
+		    "NDEF TLV %u bytes: %s\n", cc.capacity, cc.access & 0x0fu, message_length, line);
+	} else {
+		stockholmLog("MiniAppleStockholm: ndef: T2T tag: NDEF TLV %u bytes: %s\n",
+		    message_length, line);
+	}
+	gNdefReported = true;
+}
+
+/*
+ * nfcd's own command on its way to the chip: a Type 2 READ (30h page) says where the answer that
+ * follows belongs. Read-only, like everything else here.
+ */
+static void
+ndefNoteCommand(const uint8_t *packet, unsigned length)
+{
+	if (gNfcNdef == 0 || length < 5 || (packet[0] >> 5) != 0) {
+		return;                 /* not a data packet */
+	}
+	if (length - 3 == 2 && packet[3] == 0x30) {
+		gNdefT2TPage = packet[4];
+	}
+}
+
+/* One packet from the chip: the notifications, the CORE_RESET pair, and the Type 2 answer. */
+static void
+ndefWatchRx(const uint8_t *packet, unsigned length)
+{
+	char line[256];
+	struct vndef_discover discover;
+	struct vndef_activated activated;
+	struct vndef_deactivate deactivate;
+	struct vndef_core_reset_rsp rsp;
+
+	if (gNfcNdef == 0 || packet == NULL || length < 3) {
+		return;
+	}
+	if (vndef_parse_rf_discover_ntf(packet, length, &discover)) {
+		(void)vndef_format_discover(line, sizeof(line), &discover);
+		stockholmLog("MiniAppleStockholm: ndef: RF_DISCOVER_NTF (61 03): %s\n", line);
+		return;
+	}
+	if (vndef_parse_rf_intf_activated_ntf(packet, length, &activated)) {
+		ndefT2TReset();
+		(void)vndef_format_tag(line, sizeof(line), &activated);
+		stockholmLog("MiniAppleStockholm: ndef: RF_INTF_ACTIVATED_NTF (61 05): %s\n", line);
+		if (activated.rf_protocol == VNDEF_PROTO_T2T &&
+		    activated.rf_interface == VNDEF_IF_FRAME) {
+			gNdefT2TActive = true;
+			stockholmLog("MiniAppleStockholm: ndef: a Type 2 tag: its NDEF is TLV 03h "
+			    "from page 4 on, its size in the container of page 3\n");
+		} else if (activated.rf_protocol == VNDEF_PROTO_ISO_DEP) {
+			uint8_t apdu[16];
+			unsigned got = vndef_t4t_apdu_select_ndef_app(apdu, (unsigned)sizeof(apdu), 0);
+
+			stockholmLog("MiniAppleStockholm: ndef: an ISO-DEP tag: its NDEF is the file "
+			    "E104h after SELECT AID %02x %02x %02x %02x %02x %02x %02x (%u-byte "
+			    "command, built by the header's Type 4 helper)\n",
+			    apdu[5], apdu[6], apdu[7], apdu[8], apdu[9], apdu[10], apdu[11], got);
+		}
+		return;
+	}
+	if (vndef_parse_rf_deactivate_ntf(packet, length, &deactivate)) {
+		stockholmLog("MiniAppleStockholm: ndef: RF_DEACTIVATE_NTF (61 06): type %u (%s), "
+		    "reason %#x\n", deactivate.type, vndef_deactivate_name(deactivate.type),
+		    deactivate.reason);
+		ndefT2TReport();
+		if (gNdefT2TActive && !gNdefReported && !gNdefSaidNothing && ndefT2TLength() != 0) {
+			stockholmLog("MiniAppleStockholm: ndef: the %u-byte Type 2 area carried no "
+			    "NDEF TLV\n", ndefT2TLength());
+			gNdefSaidNothing = true;
+		}
+		ndefT2TReset();
+		return;
+	}
+	if (vndef_frame_mt(packet) == 2 && vndef_frame_gid(packet) == VNDEF_GID_CORE &&
+	    vndef_frame_oid(packet) == VNDEF_OID_CORE_RESET) {
+		if (vndef_parse_core_reset_rsp(packet, length, &rsp)) {
+			gNdefResetLayout = rsp.layout;
+			stockholmLog("MiniAppleStockholm: ndef: CORE_RESET_RSP: %s, status %#x, "
+			    "version %#x\n", rsp.layout == VNDEF_LAYOUT_NCI2 ? "NCI 2.0" : "NCI 1.0",
+			    rsp.status, rsp.version);
+		}
+		return;
+	}
+	if (vndef_ntf_kind(packet, length) == VNDEF_NTF_CORE_RESET) {
+		struct vndef_core_reset reset;
+
+		if (vndef_parse_core_reset_ntf(packet, length, gNdefResetLayout, &reset)) {
+			(void)vndef_format_core_reset(line, sizeof(line), &reset);
+			stockholmLog("MiniAppleStockholm: ndef: CORE_RESET_NTF (60 00): %s\n", line);
+		}
+		return;
+	}
+	/* A Type 2 answer: sixteen bytes and the status octet, put back where nfcd asked. */
+	if (gNdefT2TActive && vndef_frame_mt(packet) == 0 && length >= 3 + 17) {
+		if (packet[3 + 16] != 0x00) {
+			return;         /* the tag refused the read: no data to keep */
+		}
+		if (gNdefT2TPage == 0) {
+			memcpy(gNdefT2TCC, packet + 3 + 12, sizeof(gNdefT2TCC));
+			gNdefT2THaveCC = true;
+			stockholmLog("MiniAppleStockholm: ndef: page 0 read: capability container "
+			    "%02x %02x %02x %02x\n", gNdefT2TCC[0], gNdefT2TCC[1], gNdefT2TCC[2],
+			    gNdefT2TCC[3]);
+		} else if (gNdefT2TPage >= VNDEF_T2T_FIRST_DATA_PAGE) {
+			unsigned offset = (unsigned)(gNdefT2TPage - VNDEF_T2T_FIRST_DATA_PAGE) *
+			    VNDEF_T2T_PAGE;
+
+			if (offset + 16 <= sizeof(gNdefT2TArea)) {
+				memcpy(gNdefT2TArea + offset, packet + 3, 16);
+				gNdefT2TBlocks |= 1UL << (offset / 16);
+				ndefT2TReport();
+			}
+		}
+	}
+}
 
 static bool
 nfcUnsupportedHas(uint16_t id)
@@ -1415,6 +1641,14 @@ filter(const uint8_t * packet, unsigned length)
 	if (mt == 0) {                          /* data packet: straight to the chip or Virtual SE */
 		uint8_t conn = (uint8_t)(packet[0] & 0x0f);
 
+		/*
+		 * f31: vayu_nfc_ndef=1 needs to know which page nfcd's Type 2 READ asks for before
+		 * the answer arrives; nothing is changed and nothing happens with the argument off.
+		 */
+		if (gNfcNdef != 0) {
+			ndefNoteCommand(packet, length);
+		}
+
 		if (gNfcVse != 0 && gNfcVseConnValid && conn == gNfcVseConn && length >= 3) {
 			uint8_t frame[262];
 			unsigned plen = length - 3;
@@ -2179,6 +2413,14 @@ bridgeRx(const uint8_t * packet, unsigned length)
 		stockholmLog("MiniAppleStockholm: pn553 -> %u bytes: %s\n", length,
 		    hexAll(packet, length, hex, sizeof(hex)));
 	}
+	/*
+	 * f31: vayu_nfc_ndef=1. The same bytes, decoded: the notifications, the CORE_RESET pair and
+	 * the Type 2 answer nfcd asked for. Before the hwspoof rewrite below, so the UID and the
+	 * capability container are the chip's own; read-only, and not one line with the argument off.
+	 */
+	if (gNfcNdef != 0) {
+		ndefWatchRx(packet, length);
+	}
 	if (ref == NULL) return;
 	if (gNfcRfLog != 0 && length >= 4) {
 		if (packet[0] == 0x61 && packet[1] == 0x03 && length >= 7) {
@@ -2685,6 +2927,19 @@ MiniAppleStockholmStart(void)
 	(void)PE_parse_boot_argn("vayu_nfc_a1xx", &gNfcA1xx, sizeof(gNfcA1xx));
 	(void)PE_parse_boot_argn("vayu_nfc_cfgA1", &gNfcCfgA1, sizeof(gNfcCfgA1));
 	(void)PE_parse_boot_argn("vayu_nfc_rflog", &gNfcRfLog, sizeof(gNfcRfLog));
+	/*
+	 * f31: vayu_nfc_ndef=1 turns on the decoders of bsd/sys/vayu_nfc_ndef.h here and in
+	 * bsd/dev/vayu_nfc.c. Default 0: nothing decoded, not one line printed, the same behaviour
+	 * as f30.
+	 */
+	(void)PE_parse_boot_argn("vayu_nfc_ndef", &gNfcNdef, sizeof(gNfcNdef));
+	if (gNfcNdef != 0) {
+		gNfcNdef = 1;
+		ndefT2TReset();
+		stockholmLog("MiniAppleStockholm: ndef: the NCI/NDEF decoders are on "
+		    "(vayu_nfc_ndef=1): every 61 03/61 05/61 06, both CORE_RESET_NTF layouts and the "
+		    "NDEF of a Type 2 tag nfcd reads; nothing is written\n");
+	}
 	if (gNfcA1xx != 0 || gNfcCfgA1 != 0 || gNfcRfLog != 0) {
 		stockholmLog("MiniAppleStockholm: n17: a1xx=%u cfgA1=%u rflog=%u\n", gNfcA1xx, gNfcCfgA1, gNfcRfLog);
 	}
