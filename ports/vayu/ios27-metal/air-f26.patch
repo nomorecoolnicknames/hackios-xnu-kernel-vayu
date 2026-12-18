@@ -1,0 +1,359 @@
+--- /mnt/rb3/hakios-spill/f26-work/bak-air-f25/air_private.h	2026-11-19 13:01:11.112400650 +0000
++++ /mnt/forge/vlad/hakios/w0/b-m/repo/tools/mesa/air/air_private.h	2026-12-17 13:30:16.400485106 +0000
+@@ -150,6 +150,8 @@
+    struct hash_table *phi_cursors;
+    /* phi -> nir register decl */
+    struct hash_table *phi_regs;
++   /* aggregate phi -> struct air_phi_agg * */
++   struct hash_table *phi_aggs;
+    /* Where this function's constants are built: the top of its entry block,
+     * which dominates every use of them. air_get caches a constant the first
+     * time it is asked for, so the def has to be somewhere every later block
+--- /mnt/rb3/hakios-spill/f26-work/bak-air-f25/air_intrinsics.c	2026-12-17 12:26:05.690594783 +0000
++++ /mnt/forge/vlad/hakios/w0/b-m/repo/tools/mesa/air/air_intrinsics.c	2026-12-17 13:30:16.401485105 +0000
+@@ -2392,6 +2392,28 @@
+    if (!coord)
+       return false;
+ 
++   if (!strcmp(t.op, "read") && had_read_sampler && in->num_operands > arg &&
++       in->operands[arg]->type &&
++       in->operands[arg]->type->kind == AIR_TYPE_VECTOR) {
++      nir_def *off = air_get_ssa(c, in->operands[arg++]);
++      if (!off)
++         return false;
++      if (!all_zero(off)) {
++         nir_def *off32 = nir_i2i32(&c->b, off);
++         if (t.is_array && off32->num_components + 1 == coord->num_components) {
++            nir_def *ch[4];
++            for (unsigned i = 0; i < off32->num_components; i++)
++               ch[i] = nir_iadd(&c->b, nir_channel(&c->b, coord, i),
++                                nir_channel(&c->b, off32, i));
++            ch[off32->num_components] = nir_channel(&c->b, coord, off32->num_components);
++            coord = nir_vec(&c->b, ch, coord->num_components);
++         } else if (off32->num_components == coord->num_components) {
++            coord = nir_iadd(&c->b, coord, off32);
++         }
++      }
++      had_read_sampler = false;
++   }
++
+    if (!strcmp(t.op, "read") && tex.is_image) {
+       uint64_t extra;
+       if (!tex_flag(c, in, arg, &extra))
+--- /mnt/rb3/hakios-spill/f26-work/bak-air-f25/air_to_nir.c	2026-12-17 12:32:57.623248450 +0000
++++ /mnt/forge/vlad/hakios/w0/b-m/repo/tools/mesa/air/air_to_nir.c	2026-12-17 13:45:32.315680245 +0000
+@@ -593,7 +593,9 @@
+ param_glsl_type(struct air_ctx *c, const struct air_type *t)
+ {
+    unsigned bits = air_nir_bit_size(c, t);
+-   return glsl_vector_type(bits == 16 ? GLSL_TYPE_FLOAT16 :
++   return glsl_vector_type(bits == 1  ? GLSL_TYPE_BOOL :
++                           bits == 8  ? GLSL_TYPE_UINT8 :
++                           bits == 16 ? GLSL_TYPE_FLOAT16 :
+                            bits == 64 ? GLSL_TYPE_UINT64 : GLSL_TYPE_UINT,
+                            air_nir_components(t));
+ }
+@@ -1547,7 +1549,7 @@
+    AIR_SV_THREAD_POS_GRID, AIR_SV_THREAD_POS_TG, AIR_SV_TG_POS_GRID,
+    AIR_SV_THREADS_PER_TG, AIR_SV_TGS_PER_GRID, AIR_SV_THREAD_INDEX_TG,
+    AIR_SV_THREADS_PER_GRID, AIR_SV_SIMD_LANE, AIR_SV_SIMD_INDEX, AIR_SV_SIMD_WIDTH,
+-   AIR_SV_SIMDS_PER_TG,
++   AIR_SV_SIMDS_PER_TG, AIR_SV_QUAD_LANE, AIR_SV_QUAD_INDEX,
+ };
+ 
+ static const struct { const char *key; enum air_sysval sv; } sysvals[] = {
+@@ -1574,6 +1576,8 @@
+     * CS_MiniClusterCompaction take it as an input) */
+    { "air.thread_execution_width", AIR_SV_SIMD_WIDTH },
+    { "air.simdgroups_per_threadgroup", AIR_SV_SIMDS_PER_TG },
++   { "air.thread_index_in_quadgroup", AIR_SV_QUAD_LANE },
++   { "air.quadgroup_index_in_threadgroup", AIR_SV_QUAD_INDEX },
+ };
+ 
+ static nir_def *
+@@ -1607,6 +1611,8 @@
+     * to a constant whenever the workgroup size is one (ir3_nir.c).
+     */
+    case AIR_SV_SIMDS_PER_TG: return nir_load_num_subgroups(&c->b);
++   case AIR_SV_QUAD_LANE: return nir_iand_imm(&c->b, nir_load_subgroup_invocation(&c->b), 3);
++   case AIR_SV_QUAD_INDEX: return nir_ushr_imm(&c->b, nir_load_local_invocation_index(&c->b), 2);
+    }
+    return NULL;
+ }
+@@ -2411,6 +2417,21 @@
+ }
+ 
+ static bool
++input_fc_disabled(struct air_ctx *c, const struct air_md *node)
++{
++   const struct air_md *fc = md_key_node(node, "air.function_constant");
++   if (fc && fc->num_ops >= 1 && fc->ops[0] &&
++       fc->ops[0]->kind == AIR_MD_VALUE && fc->ops[0]->value &&
++       fc->ops[0]->value->kind == AIR_VALUE_GLOBAL) {
++      uint64_t pred = 1, phi = 0;
++      if (eval_static_init_global_128(c, (const struct air_global *)fc->ops[0]->value,
++                                      &pred, &phi, 32) && pred == 0)
++         return true;
++   }
++   return false;
++}
++
++static bool
+ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_varying)
+ {
+    uint64_t param;
+@@ -2423,6 +2444,10 @@
+ 
+    /* resources */
+    if (md_key(node, "air.buffer") >= 0) {
++      if (input_fc_disabled(c, node)) {
++         c->params[param] = air_val_ptr(c, (struct air_ptr){ .class = AIR_PTR_NONE });
++         return true;
++      }
+       uint64_t as = 0, index = 0, size = 0;
+       /* AIR before 2.4 (MapKit's Clear::clear_vertex, Metal 2.3 for iOS 14)
+        * writes no air.address_space on a buffer: the parameter's own pointer
+@@ -2469,6 +2494,10 @@
+       return translate_argument_buffer(c, node, param);
+ 
+    if (md_key(node, "air.texture") >= 0) {
++      if (input_fc_disabled(c, node)) {
++         c->params[param] = air_val_ptr(c, (struct air_ptr){ .class = AIR_PTR_NONE });
++         return true;
++      }
+       uint64_t index = 0;
+       md_key_int(node, "air.location_index", &index);
+       bool sample = md_key(node, "air.sample") >= 0;
+@@ -2489,6 +2518,10 @@
+    }
+ 
+    if (md_key(node, "air.sampler") >= 0) {
++      if (input_fc_disabled(c, node)) {
++         c->params[param] = air_val_ptr(c, (struct air_ptr){ .class = AIR_PTR_NONE });
++         return true;
++      }
+       uint64_t index = 0;
+       md_key_int(node, "air.location_index", &index);
+       struct air_ptr p = { .class = AIR_PTR_SAMPLER, .binding = index };
+@@ -4648,7 +4681,7 @@
+    nir_builder saved_b = c->b;
+    const struct air_function *saved_fn = c->fn;
+    struct hash_table *sv = c->values, *sb = c->blocks,
+-                     *sp = c->phi_cursors, *sr = c->phi_regs;
++                     *sp = c->phi_cursors, *sr = c->phi_regs, *sa = c->phi_aggs;
+    nir_deref_instr *saved_ret = c->ret_deref;
+    nir_deref_instr **saved_ret_fields = c->ret_fields;
+    unsigned saved_num_ret_fields = c->num_ret_fields;
+@@ -4662,6 +4695,7 @@
+    c->blocks = _mesa_pointer_hash_table_create(c->mem_ctx);
+    c->phi_cursors = _mesa_pointer_hash_table_create(c->mem_ctx);
+    c->phi_regs = _mesa_pointer_hash_table_create(c->mem_ctx);
++   c->phi_aggs = _mesa_pointer_hash_table_create(c->mem_ctx);
+    c->b = nir_builder_at(nir_before_impl(nir_function_impl_create(fn)));
+    /* as for the entry point: this translator emits an unstructured CFG with
+     * nir_goto, and nir_goto_if asserts on a structured impl. A new impl is
+@@ -4781,6 +4815,7 @@
+    c->blocks = sb;
+    c->phi_cursors = sp;
+    c->phi_regs = sr;
++   c->phi_aggs = sa;
+    c->const_cursor = saved_consts;
+    c->ret_deref = saved_ret;
+    c->ret_fields = saved_ret_fields;
+@@ -5648,6 +5683,88 @@
+    return true;
+ }
+ 
++struct air_phi_agg {
++   nir_def *reg;
++   unsigned comps;
++   unsigned bits;
++   unsigned num_elems;
++   struct air_phi_agg **elems;
++};
++
++static struct air_phi_agg *
++decl_phi_agg(struct air_ctx *c, nir_builder *entry, const struct air_type *t)
++{
++   struct air_phi_agg *pa = rzalloc(c->mem_ctx, struct air_phi_agg);
++   if (t->kind == AIR_TYPE_STRUCT) {
++      pa->num_elems = t->num_members;
++      pa->elems = rzalloc_array(c->mem_ctx, struct air_phi_agg *, MAX2(t->num_members, 1));
++      for (unsigned i = 0; i < t->num_members; i++) {
++         pa->elems[i] = decl_phi_agg(c, entry, t->members[i]);
++         if (!pa->elems[i])
++            return NULL;
++      }
++      return pa;
++   }
++   if (t->kind == AIR_TYPE_ARRAY) {
++      if (t->count > 64)
++         return NULL;
++      pa->num_elems = (unsigned)t->count;
++      pa->elems = rzalloc_array(c->mem_ctx, struct air_phi_agg *, MAX2(pa->num_elems, 1));
++      for (unsigned i = 0; i < pa->num_elems; i++) {
++         pa->elems[i] = decl_phi_agg(c, entry, t->elem);
++         if (!pa->elems[i])
++            return NULL;
++      }
++      return pa;
++   }
++   if (t->kind == AIR_TYPE_POINTER || t->kind == AIR_TYPE_VOID)
++      return NULL;
++   unsigned comps = air_nir_components(t);
++   unsigned bits = air_narrow_bits(c, t);
++   if (!comps || !bits || c->error[0])
++      return NULL;
++   pa->comps = comps;
++   pa->bits = bits;
++   pa->reg = nir_decl_reg(entry, comps, bits, 0);
++   return pa;
++}
++
++static struct air_val *
++load_phi_agg(struct air_ctx *c, const struct air_phi_agg *pa)
++{
++   if (pa->reg)
++      return air_val_ssa(c, nir_load_reg(&c->b, pa->reg));
++   struct air_val *agg = air_val_agg(c, pa->num_elems);
++   for (unsigned i = 0; i < pa->num_elems; i++)
++      agg->elems[i] = load_phi_agg(c, pa->elems[i]);
++   return agg;
++}
++
++static bool
++store_phi_agg(struct air_ctx *c, const struct air_phi_agg *pa, const struct air_val *v)
++{
++   if (!v)
++      return false;
++   if (pa->reg) {
++      if (v->kind != AIR_VAL_SSA || !v->def)
++         return false;
++      nir_def *d = v->def;
++      if (d->bit_size != pa->bits)
++         d = nir_u2uN(&c->b, d, pa->bits);
++      if (d->num_components != pa->comps)
++         return false;
++      nir_store_reg(&c->b, d, pa->reg);
++      return true;
++   }
++   if (v->kind != AIR_VAL_AGG || v->num_elems != pa->num_elems)
++      return false;
++   for (unsigned i = 0; i < pa->num_elems; i++) {
++      if (!store_phi_agg(c, pa->elems[i], v->elems[i]))
++         return false;
++   }
++   return true;
++}
++
+ static bool
+ translate_body(struct air_ctx *c)
+ {
+@@ -5677,10 +5794,15 @@
+           * not what is wrong with it.
+           */
+          if (in->base.type->kind == AIR_TYPE_STRUCT ||
+-             in->base.type->kind == AIR_TYPE_ARRAY)
+-            return air_error(c, "instruction: a phi of %s, which NIR has no register for",
+-                             in->base.type->kind == AIR_TYPE_STRUCT ? "a struct"
+-                                                                    : "an array");
++             in->base.type->kind == AIR_TYPE_ARRAY) {
++            struct air_phi_agg *pa = decl_phi_agg(c, &entry, in->base.type);
++            if (!pa)
++               return air_error(c, "instruction: a phi of %s, which NIR has no register for",
++                                in->base.type->kind == AIR_TYPE_STRUCT ? "a struct"
++                                                                       : "an array");
++            _mesa_hash_table_insert(c->phi_aggs, in, pa);
++            continue;
++         }
+          /* A phi of a width NIR has no register for is exact: the register
+           * is the next width up and a phi only COPIES, so a canonical value
+           * in is a canonical value out (narrow_int_bits). What may be done
+@@ -5759,6 +5881,11 @@
+                return false;
+             continue;
+          }
++         struct hash_entry *ae = _mesa_hash_table_search(c->phi_aggs, in);
++         if (ae) {
++            air_set(c, &in->base, load_phi_agg(c, ae->data));
++            continue;
++         }
+          struct hash_entry *e = _mesa_hash_table_search(c->phi_regs, in);
+          air_set(c, &in->base,
+                  air_val_ssa(c, nir_load_reg(&c->b, e->data)));
+@@ -5954,6 +6081,25 @@
+          const struct air_inst *in = blk->insts[i];
+          if (in->op != AIR_OP_PHI)
+             continue;
++         if (!live[bi])
++            continue;
++         struct hash_entry *ae = _mesa_hash_table_search(c->phi_aggs, in);
++         if (ae) {
++            for (unsigned k = 0; k < in->num_operands; k++) {
++               const struct air_block *pred = in->targets[k];
++               if (taken_succ[pred->index] >= 0 && taken_succ[pred->index] != (int)bi)
++                  continue;
++               struct hash_entry *ce = _mesa_hash_table_search(c->phi_cursors, pred);
++               if (!ce || undef_operand(in->operands[k]))
++                  continue;
++               c->b.cursor = *(nir_cursor *)ce->data;
++               struct air_val *ov = air_get(c, in->operands[k]);
++               if (!ov || !store_phi_agg(c, ae->data, ov))
++                  return air_error(c, "instruction: a phi of an aggregate whose operand cannot be stored");
++               *(nir_cursor *)ce->data = c->b.cursor;
++            }
++            continue;
++         }
+          struct hash_entry *re = _mesa_hash_table_search(c->phi_regs, in);
+          if (!re)
+             continue; /* a phi in an unreachable block, or one of pointers */
+@@ -6437,13 +6583,6 @@
+           * goes after the API's samplers, and the runtime creates the sampler
+           * from the state word (docs/air.md section 7.7).
+           */
+-         unsigned next = 0;
+-         for (unsigned k = 0; k < c->info->num_resources; k++)
+-            if (c->info->resources[k].kind == AIR_RESOURCE_SAMPLER)
+-               next = MAX2(next, c->info->resources[k].index + 1);
+-         pl->class = AIR_PTR_SAMPLER;
+-         pl->binding = next;
+-
+          uint64_t word = 0;
+          if (g->init && !air_const_uint(g->init, &word)) {
+             /* newer AIR (macOS 26's CoreAnimation, home_affordance_base) gives the state as an aggregate: its
+@@ -6461,6 +6600,27 @@
+                return;
+             }
+          }
++         /* Deduplicate identical constexpr inline samplers so large ubershaders
++          * (e.g. RenderBox uber_fragment with 15 inline sampler globals) stay
++          * within Adreno 640's 16-slot hardware sampler table (0..15). */
++         int dup_idx = -1;
++         unsigned next = 0;
++         for (unsigned k = 0; k < c->info->num_resources; k++) {
++            if (c->info->resources[k].kind == AIR_RESOURCE_SAMPLER) {
++               if (c->info->resources[k].inline_sampler &&
++                   c->info->resources[k].sampler_state == word) {
++                  dup_idx = (int)c->info->resources[k].index;
++                  break;
++               }
++               next = MAX2(next, c->info->resources[k].index + 1);
++            }
++         }
++         pl->class = AIR_PTR_SAMPLER;
++         if (dup_idx >= 0) {
++            pl->binding = (unsigned)dup_idx;
++            continue;
++         }
++         pl->binding = next;
+          struct air_shader_info *info = c->info;
+          info->resources = reralloc(c->mem_ctx, info->resources, struct air_resource,
+                                     info->num_resources + 1);
+@@ -6888,6 +7048,7 @@
+    c.blocks = _mesa_pointer_hash_table_create(ctx);
+    c.phi_cursors = _mesa_pointer_hash_table_create(ctx);
+    c.phi_regs = _mesa_pointer_hash_table_create(ctx);
++   c.phi_aggs = _mesa_pointer_hash_table_create(ctx);
+    c.num_params = fn->num_args;
+    c.params = rzalloc_array(ctx, struct air_val *, MAX2(c.num_params, 1));
+ 

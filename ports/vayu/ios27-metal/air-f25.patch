@@ -1,0 +1,548 @@
+Only in /mnt/forge/vlad/hakios/w0/b-m/repo/tools/mesa/air: air2nir.c
+Only in /mnt/forge/vlad/hakios/w0/b-m/repo/tools/mesa/air: air_bitcode.c
+Only in /mnt/forge/vlad/hakios/w0/b-m/repo/tools/mesa/air: air_bitcode.h
+diff -ru /mnt/rb3/hakios-spill/f25-work/bak-air/air_intrinsics.c /mnt/forge/vlad/hakios/w0/b-m/repo/tools/mesa/air/air_intrinsics.c
+--- /mnt/rb3/hakios-spill/f25-work/bak-air/air_intrinsics.c	2026-11-19 13:01:11.112400650 +0000
++++ /mnt/forge/vlad/hakios/w0/b-m/repo/tools/mesa/air/air_intrinsics.c	2026-12-17 12:26:05.690594783 +0000
+@@ -1759,6 +1759,18 @@
+       air_set(c, &in->base, air_val_ssa(c, nir_fabs(&c->b, a)));
+       return true;
+    }
++   if (!strncmp(name, "llvm.umax.", 10) || !strncmp(name, "llvm.umin.", 10) ||
++       !strncmp(name, "llvm.smax.", 10) || !strncmp(name, "llvm.smin.", 10)) {
++      nir_def *a = air_get_ssa(c, in->operands[1]);
++      nir_def *b = air_get_ssa(c, in->operands[2]);
++      if (!a || !b)
++         return false;
++      nir_def *r = name[5] == 'u'
++         ? (name[7] == 'a' ? nir_umax(&c->b, a, b) : nir_umin(&c->b, a, b))
++         : (name[7] == 'a' ? nir_imax(&c->b, a, b) : nir_imin(&c->b, a, b));
++      air_set(c, &in->base, air_val_ssa(c, r));
++      return true;
++   }
+    if (!strcmp(name, "llvm.trap"))
+       return air_error(c, "intrinsic: llvm.trap");
+    return air_error(c, "intrinsic: %s", name);
+@@ -2275,10 +2287,16 @@
+    struct air_ptr samp = { 0 };
+    bool have_sampler = !strcmp(t.op, "sample") || !strcmp(t.op, "gather") ||
+                        !strcmp(t.op, "lod");
++   bool had_read_sampler = false;
+    if (have_sampler) {
+       if (!tex_handle(c, in, arg, AIR_PTR_SAMPLER, &samp))
+          return false;
+       arg++;
++   } else if (!strcmp(t.op, "read") && in->num_operands > arg &&
++              in->operands[arg]->type &&
++              in->operands[arg]->type->kind == AIR_TYPE_POINTER) {
++      had_read_sampler = true;
++      arg++;
+    }
+ 
+    /* A depth texture takes a plane or aspect selector before the coordinate,
+@@ -2547,7 +2565,30 @@
+       /* read: a fetch by integer coordinate, with a level or a sample. Neither
+        * has to be a constant -- read_texture_2d_ms is called with a computed
+        * sample index throughout AppleMetalGLRenderer.
++       * AIR v29 (Metal 4.1) inserts a vector texel offset before the level when
++       * called with @air.get_read_sampler().
+        */
++      if (had_read_sampler && in->num_operands > arg &&
++          in->operands[arg]->type &&
++          in->operands[arg]->type->kind == AIR_TYPE_VECTOR) {
++         nir_def *off = air_get_ssa(c, in->operands[arg++]);
++         if (!off)
++            return false;
++         if (!all_zero(off)) {
++            nir_def *off32 = nir_i2i32(&c->b, off);
++            if (t.is_array && off32->num_components + 1 == coord->num_components) {
++               nir_def *ch[4];
++               for (unsigned i = 0; i < off32->num_components; i++)
++                  ch[i] = nir_iadd(&c->b, nir_channel(&c->b, coord, i),
++                                   nir_channel(&c->b, off32, i));
++               ch[off32->num_components] = nir_channel(&c->b, coord, off32->num_components);
++               coord = nir_vec(&c->b, ch, coord->num_components);
++            } else {
++               coord = nir_iadd(&c->b, coord, off32);
++            }
++            srcs[0].src = nir_src_for_ssa(coord);
++         }
++      }
+       nir_def *which = air_get_ssa(c, in->operands[arg++]);
+       if (!which)
+          return false;
+@@ -2634,6 +2675,14 @@
+       return atomic_op(c, in, &n);
+    if (!strcmp(n.part[0], "discard_fragment"))
+       return discard_op(c, in);
++   if (!strcmp(n.part[0], "get_read_sampler")) {
++      /* AIR v29 (Metal 4.1) passes an implicit read-sampler pointer to
++       * air.read_texture_*; txf needs no hardware sampler binding.
++       */
++      struct air_ptr p = { .class = AIR_PTR_SAMPLER, .binding = 0 };
++      air_set(c, &in->base, air_val_ptr(c, p));
++      return true;
++   }
+ 
+    bool handled = false;
+    /* before math_op, which resolves every argument as a number: these take a
+Only in /mnt/forge/vlad/hakios/w0/b-m/repo/tools/mesa/air: air_layout.c
+Only in /mnt/forge/vlad/hakios/w0/b-m/repo/tools/mesa/air: air_metallib.c
+Only in /mnt/forge/vlad/hakios/w0/b-m/repo/tools/mesa/air: air_module.c
+Only in /mnt/forge/vlad/hakios/w0/b-m/repo/tools/mesa/air: air_module.h
+Only in /mnt/forge/vlad/hakios/w0/b-m/repo/tools/mesa/air: air_print.c
+Only in /mnt/forge/vlad/hakios/w0/b-m/repo/tools/mesa/air: air_private.h
+Only in /mnt/forge/vlad/hakios/w0/b-m/repo/tools/mesa/air: air_run.c
+Only in /mnt/forge/vlad/hakios/w0/b-m/repo/tools/mesa/air: air_stitch.c
+diff -ru /mnt/rb3/hakios-spill/f25-work/bak-air/air_to_nir.c /mnt/forge/vlad/hakios/w0/b-m/repo/tools/mesa/air/air_to_nir.c
+--- /mnt/rb3/hakios-spill/f25-work/bak-air/air_to_nir.c	2026-11-19 13:01:11.113400649 +0000
++++ /mnt/forge/vlad/hakios/w0/b-m/repo/tools/mesa/air/air_to_nir.c	2026-12-17 12:32:57.623248450 +0000
+@@ -181,6 +181,7 @@
+  */
+ static struct air_global_plan *foldable_global_plan(struct air_ctx *c,
+                                                     const struct air_value *v);
++static int function_constant_index(struct air_ctx *c, const struct air_global *g);
+ static const char *function_constant_decl(struct air_ctx *c, unsigned index,
+                                           bool *required);
+ 
+@@ -1016,17 +1017,20 @@
+        * first thing that would tell a wrong packing from a right one is a
+        * pipeline that sets one of these two constants.
+        */
+-      if (comps * bits > 64)
++      if (comps * bits > 128)
+          return air_error(c, "interface: a function constant of %u components of %u bits, "
+-                             "which does not fit the one word air_constant_value carries",
++                             "which does not fit the 128 bits air_constant_value carries",
+                           comps, bits), NULL;
+-      nir_def *fields[NIR_MAX_VEC_COMPONENTS];
++      nir_const_value cvals[NIR_MAX_VEC_COMPONENTS];
++      unsigned cbits = as_bool ? 8 : bits;
+       for (unsigned i = 0; i < comps; i++) {
++         unsigned shift = i * bits;
++         uint64_t word = shift < 64 ? v->bits : v->bits_hi;
++         unsigned wshift = shift < 64 ? shift : shift - 64;
+          uint64_t mask = bits >= 64 ? ~0ull : (1ull << bits) - 1;
+-         fields[i] = nir_imm_intN_t(&c->b, (v->bits >> (i * bits)) & mask,
+-                                    as_bool ? 8 : bits);
++         cvals[i] = nir_const_value_for_raw_uint((word >> wshift) & mask, cbits);
+       }
+-      res = nir_vec(&c->b, fields, comps);
++      res = nir_build_imm(&c->b, comps, cbits, cvals);
+       break;
+    }
+    case AIR_PTR_ARGBUF:
+@@ -1169,6 +1173,252 @@
+  * a key whose value is itself a list, as `air.function_constant` is
+  * (`!{ptr @__metal_implicit_fc_pred_6, !"bool", !"vtx_attr_has_texcoords"}`)
+  */
++static bool eval_static_init_global_128(struct air_ctx *c, const struct air_global *g,
++                                        uint64_t *lo, uint64_t *hi, unsigned depth);
++
++static uint64_t
++mask_bits(uint64_t v, unsigned bits)
++{
++   return bits >= 64 ? v : (v & ((1ull << bits) - 1ull));
++}
++
++static int64_t
++sext_bits(uint64_t v, unsigned bits)
++{
++   v = mask_bits(v, bits);
++   if (bits == 0 || bits >= 64)
++      return (int64_t)v;
++   uint64_t sign = 1ull << (bits - 1);
++   return (int64_t)((v ^ sign) - sign);
++}
++
++static bool
++eval_static_init_val(struct air_ctx *c, const struct air_value *v,
++                     uint64_t *lo, uint64_t *hi, unsigned depth)
++{
++   if (!v || depth == 0)
++      return false;
++   uint64_t ku;
++   if (air_const_uint(v, &ku)) {
++      *lo = ku;
++      *hi = 0;
++      return true;
++   }
++   const struct air_constant *k = air_value_as_constant(v);
++   if (k && (k->ckind == AIR_CONST_NULL || k->ckind == AIR_CONST_UNDEF ||
++             k->ckind == AIR_CONST_POISON)) {
++      *lo = 0;
++      *hi = 0;
++      return true;
++   }
++   const struct air_inst *in = air_value_as_inst(v);
++   if (!in)
++      return false;
++   unsigned bits = (in->base.type && in->base.type->kind == AIR_TYPE_INT) ? in->base.type->bits : 32;
++   switch (in->op) {
++   case AIR_OP_LOAD:
++      if (in->num_operands >= 1 && in->operands[0] &&
++          in->operands[0]->kind == AIR_VALUE_GLOBAL) {
++         return eval_static_init_global_128(c, (const struct air_global *)in->operands[0],
++                                            lo, hi, depth - 1);
++      }
++      return false;
++   case AIR_OP_EXTRACTELT: {
++      uint64_t vlo = 0, vhi = 0, idx = 0;
++      if (in->num_operands < 2 || !air_const_uint(in->operands[1], &idx) ||
++          !eval_static_init_val(c, in->operands[0], &vlo, &vhi, depth - 1))
++         return false;
++      const struct air_type *vt = in->operands[0]->type;
++      unsigned eb = (vt && vt->kind == AIR_TYPE_VECTOR && vt->elem &&
++                     vt->elem->kind == AIR_TYPE_INT) ? vt->elem->bits : bits;
++      unsigned shift = (unsigned)idx * eb;
++      if (shift >= 128)
++         return false;
++      uint64_t word = shift < 64 ? vlo : vhi;
++      unsigned wshift = shift < 64 ? shift : shift - 64;
++      *lo = mask_bits(word >> wshift, eb);
++      *hi = 0;
++      return true;
++   }
++   case AIR_OP_CAST: {
++      uint64_t a = 0, ahi = 0;
++      if (in->num_operands < 1 || !eval_static_init_val(c, in->operands[0], &a, &ahi, depth - 1))
++         return false;
++      unsigned sbits = (in->operands[0]->type && in->operands[0]->type->kind == AIR_TYPE_INT)
++                       ? in->operands[0]->type->bits : 32;
++      switch (in->sub) {
++      case AIR_CAST_TRUNC:
++      case AIR_CAST_ZEXT:
++      case AIR_CAST_BITCAST:
++         *lo = mask_bits(a, bits);
++         *hi = 0;
++         return true;
++      case AIR_CAST_SEXT:
++         *lo = mask_bits((uint64_t)sext_bits(a, sbits), bits);
++         *hi = 0;
++         return true;
++      default:
++         return false;
++      }
++   }
++   case AIR_OP_BINOP: {
++      uint64_t a = 0, ahi = 0, b = 0, bhi = 0;
++      if (in->num_operands < 2 ||
++          !eval_static_init_val(c, in->operands[0], &a, &ahi, depth - 1) ||
++          !eval_static_init_val(c, in->operands[1], &b, &bhi, depth - 1))
++         return false;
++      a = mask_bits(a, bits);
++      b = mask_bits(b, bits);
++      uint64_t r = 0;
++      switch (in->sub) {
++      case AIR_BINOP_ADD:  r = a + b; break;
++      case AIR_BINOP_SUB:  r = a - b; break;
++      case AIR_BINOP_MUL:  r = a * b; break;
++      case AIR_BINOP_UDIV: if (!b) return false; r = a / b; break;
++      case AIR_BINOP_UREM: if (!b) return false; r = a % b; break;
++      case AIR_BINOP_SHL:  r = (b < 64) ? (a << b) : 0; break;
++      case AIR_BINOP_LSHR: r = (b < 64) ? (a >> b) : 0; break;
++      case AIR_BINOP_ASHR: r = (b < 64) ? (uint64_t)(sext_bits(a, bits) >> b) : 0; break;
++      case AIR_BINOP_AND:  r = a & b; break;
++      case AIR_BINOP_OR:   r = a | b; break;
++      case AIR_BINOP_XOR:  r = a ^ b; break;
++      default: return false;
++      }
++      *lo = mask_bits(r, bits);
++      *hi = 0;
++      return true;
++   }
++   case AIR_OP_CMP: {
++      uint64_t a = 0, ahi = 0, b = 0, bhi = 0;
++      if (in->num_operands < 2 ||
++          !eval_static_init_val(c, in->operands[0], &a, &ahi, depth - 1) ||
++          !eval_static_init_val(c, in->operands[1], &b, &bhi, depth - 1))
++         return false;
++      unsigned cb = (in->operands[0]->type && in->operands[0]->type->kind == AIR_TYPE_INT)
++                    ? in->operands[0]->type->bits : 32;
++      uint64_t ua = mask_bits(a, cb), ub = mask_bits(b, cb);
++      int64_t sa = sext_bits(a, cb), sb = sext_bits(b, cb);
++      bool res = false;
++      switch (in->sub) {
++      case AIR_ICMP_EQ:  res = ua == ub; break;
++      case AIR_ICMP_NE:  res = ua != ub; break;
++      case AIR_ICMP_UGT: res = ua > ub; break;
++      case AIR_ICMP_UGE: res = ua >= ub; break;
++      case AIR_ICMP_ULT: res = ua < ub; break;
++      case AIR_ICMP_ULE: res = ua <= ub; break;
++      case AIR_ICMP_SGT: res = sa > sb; break;
++      case AIR_ICMP_SGE: res = sa >= sb; break;
++      case AIR_ICMP_SLT: res = sa < sb; break;
++      case AIR_ICMP_SLE: res = sa <= sb; break;
++      default: return false;
++      }
++      *lo = res ? 1 : 0;
++      *hi = 0;
++      return true;
++   }
++   case AIR_OP_SELECT: {
++      uint64_t cond = 0, chi = 0;
++      if (in->num_operands < 3 ||
++          !eval_static_init_val(c, in->operands[0], &cond, &chi, depth - 1))
++         return false;
++      if (cond & 1)
++         return eval_static_init_val(c, in->operands[1], lo, hi, depth - 1);
++      return eval_static_init_val(c, in->operands[2], lo, hi, depth - 1);
++   }
++   case AIR_OP_CALL: {
++      const char *cname = (in->num_operands >= 1 && in->operands[0]) ? in->operands[0]->name : NULL;
++      if (cname && !strncmp(cname, "air.normalize_function_constant_predicate", 41) &&
++          in->num_operands >= 2) {
++         uint64_t a = 0, ahi = 0;
++         if (!eval_static_init_val(c, in->operands[1], &a, &ahi, depth - 1))
++            return false;
++         *lo = a ? 1 : 0;
++         *hi = 0;
++         return true;
++      }
++      if (cname && !strncmp(cname, "air.is_function_constant_defined", 32) &&
++          in->num_operands >= 2 && in->operands[1] &&
++          in->operands[1]->kind == AIR_VALUE_GLOBAL) {
++         int fci = function_constant_index(c, (const struct air_global *)in->operands[1]);
++         bool sup = false;
++         if (fci >= 0 && c->options) {
++            for (unsigned i = 0; i < c->options->num_constants; i++) {
++               if (c->options->constants[i].index == (unsigned)fci) {
++                  sup = c->options->constants[i].supplied;
++                  break;
++               }
++            }
++         }
++         *lo = sup ? 1 : 0;
++         *hi = 0;
++         return true;
++      }
++      return false;
++   }
++   default:
++      return false;
++   }
++}
++
++static bool
++eval_static_init_global_128(struct air_ctx *c, const struct air_global *g,
++                            uint64_t *lo, uint64_t *hi, unsigned depth)
++{
++   if (!g || depth == 0)
++      return false;
++   int fci = function_constant_index(c, g);
++   if (fci >= 0) {
++      *lo = 0;
++      *hi = 0;
++      if (c->options) {
++         for (unsigned i = 0; i < c->options->num_constants; i++) {
++            if (c->options->constants[i].index == (unsigned)fci) {
++               *lo = c->options->constants[i].bits;
++               *hi = c->options->constants[i].bits_hi;
++               break;
++            }
++         }
++      }
++      return true;
++   }
++   for (unsigned fi = 0; fi < c->m->num_functions; fi++) {
++      const struct air_function *f = c->m->functions[fi];
++      if (f->is_declaration || !f->section || strcmp(f->section, "air.static_init"))
++         continue;
++      for (unsigned bi = 0; bi < f->num_blocks; bi++) {
++         const struct air_block *blk = &f->blocks[bi];
++         for (unsigned ii = 0; ii < blk->num_insts; ii++) {
++            const struct air_inst *in = blk->insts[ii];
++            if (in->op == AIR_OP_STORE && in->num_operands >= 2 &&
++                in->operands[1] == &g->base) {
++               return eval_static_init_val(c, in->operands[0], lo, hi, depth - 1);
++            }
++         }
++      }
++   }
++   if (g->init)
++      return eval_static_init_val(c, g->init, lo, hi, depth - 1);
++   return false;
++}
++
++static bool
++md_rt_index(struct air_ctx *c, const struct air_md *node, unsigned idx, uint64_t *out)
++{
++   if (md_int(node, idx, out))
++      return true;
++   if (node && idx < node->num_ops && node->ops[idx] &&
++       node->ops[idx]->kind == AIR_MD_VALUE && node->ops[idx]->value &&
++       node->ops[idx]->value->kind == AIR_VALUE_GLOBAL) {
++      uint64_t lo = 0, hi = 0;
++      if (eval_static_init_global_128(c, (const struct air_global *)node->ops[idx]->value,
++                                      &lo, &hi, 32)) {
++         *out = lo;
++         return true;
++      }
++   }
++   return false;
++}
++
+ static const struct air_md *
+ md_key_node(const struct air_md *node, const char *key)
+ {
+@@ -2429,8 +2679,20 @@
+                                                      air_nir_bit_size(c, t)));
+          return true;
+       }
++      const struct air_md *rt_fc = md_key_node(node, "air.function_constant");
++      if (rt_fc && rt_fc->num_ops >= 1 && rt_fc->ops[0] &&
++          rt_fc->ops[0]->kind == AIR_MD_VALUE && rt_fc->ops[0]->value &&
++          rt_fc->ops[0]->value->kind == AIR_VALUE_GLOBAL) {
++         uint64_t pred = 1, phi = 0;
++         if (eval_static_init_global_128(c, (const struct air_global *)rt_fc->ops[0]->value,
++                                         &pred, &phi, 32) && pred == 0) {
++            c->params[param] = air_val_ssa(c, nir_undef(&c->b, air_nir_components(t),
++                                                        air_nir_bit_size(c, t)));
++            return true;
++         }
++      }
+       uint64_t n = 0;
+-      if (!md_int(node, rt_in + 1, &n))
++      if (!md_rt_index(c, node, rt_in + 1, &n))
+          return air_error(c, "interface: an air.render_target input without a target");
+       if (n >= MAX_DRAW_BUFFERS)
+          return air_error(c, "interface: air.render_target input %u", (unsigned)n);
+@@ -2533,6 +2795,17 @@
+    }
+ 
+    /* the one thing left that is not an error: an argument nothing reads */
++   if (md_key(node, "air.visible_function_table") >= 0) {
++      /* RenderBox uber_fragment passes a visible_function_table gated by
++       * air.function_constant (has_function_table). When false the call site is
++       * dead and pruned; if live, air_intrinsics refuses the call by name.
++       */
++      struct air_ptr p = { .class = AIR_PTR_SSBO, .binding = 0 };
++      c->params[param] = air_val_ptr(c, p);
++      return true;
++   }
++
++   /* the one thing left that is not an error: an argument nothing reads */
+    if (md_key(node, "air.arg_unused") >= 0) {
+       c->params[param] = air_val_ssa(c, nir_undef(&c->b, air_nir_components(t),
+                                                   air_nir_bit_size(c, t)));
+@@ -2558,7 +2831,7 @@
+    int rt = md_key(node, "air.render_target");
+    if (rt >= 0) {
+       uint64_t n = 0, dual = 0;
+-      md_int(node, rt + 1, &n);
++      md_rt_index(c, node, rt + 1, &n);
+       md_int(node, rt + 2, &dual);
+       location = FRAG_RESULT_DATA0 + n;
+       index = dual;
+@@ -3237,6 +3510,20 @@
+             return false;
+          if (pc->num_components != 1)
+             return air_error(c, "instruction: a vector select between pointers");
++         if (pa->kind == AIR_VAL_PTR && pb->kind == AIR_VAL_PTR &&
++             !pa->ptr.is_image && !pb->ptr.is_image &&
++             pa->ptr.class == pb->ptr.class && pa->ptr.binding == pb->ptr.binding) {
++            const enum air_ptr_class cl = pa->ptr.class;
++            if (cl == AIR_PTR_UBO || cl == AIR_PTR_SSBO || cl == AIR_PTR_SHARED ||
++                cl == AIR_PTR_SCRATCH || cl == AIR_PTR_CONSTANT_DATA) {
++               struct air_ptr p = pa->ptr;
++               nir_def *oa = pa->ptr.offset ? pa->ptr.offset : nir_imm_int(&c->b, 0);
++               nir_def *ob = pb->ptr.offset ? pb->ptr.offset : nir_imm_int(&c->b, 0);
++               p.offset = nir_bcsel(&c->b, pc, oa, ob);
++               air_set(c, &in->base, air_val_ptr(c, p));
++               return true;
++            }
++         }
+          air_set(c, &in->base, air_val_ptr_select(c, pc, pa, pb));
+          return true;
+       }
+@@ -3264,6 +3551,11 @@
+        * size: 1") and refuses the shader; a backend that did not say so would
+        * have read lane ~0u instead of lane 1.
+        */
++      uint64_t kidx = 0;
++      if (air_const_uint(in->operands[1], &kidx) && kidx < v->num_components) {
++         air_set(c, &in->base, air_val_ssa(c, nir_channel(&c->b, v, (unsigned)kidx)));
++         return true;
++      }
+       nir_def *idx = i->bit_size == 1 ? nir_b2i32(&c->b, i) : nir_u2u32(&c->b, i);
+       air_set(c, &in->base, air_val_ssa(c, nir_vector_extract(&c->b, v, idx)));
+       return true;
+@@ -4093,6 +4385,29 @@
+    return slot_leaves(c, c->slots[v->ptr.binding].val, out, n);
+ }
+ 
++static bool
++val_is_const_only(struct air_ctx *c, struct air_val *v, bool *has_const)
++{
++   if (!v)
++      return true;
++   if (v->kind == AIR_VAL_SSA) {
++      nir_const_value cv[NIR_MAX_VEC_COMPONENTS];
++      if (v->def && def_const(v->def, cv, 16, c->nir->info.float_controls_execution_mode)) {
++         *has_const = true;
++         return true;
++      }
++      return false;
++   }
++   if (v->kind == AIR_VAL_AGG) {
++      for (unsigned i = 0; i < v->num_elems; i++) {
++         if (!val_is_const_only(c, v->elems[i], has_const))
++            return false;
++      }
++      return true;
++   }
++   return false;
++}
++
+ static struct air_val *
+ rebind_here(struct air_ctx *c, struct air_val *v, unsigned arg)
+ {
+@@ -4108,6 +4423,12 @@
+       }
+       return n;
+    }
++   if (v->kind == AIR_VAL_SSA) {
++      nir_const_value cv[NIR_MAX_VEC_COMPONENTS];
++      if (v->def && def_const(v->def, cv, 16, c->nir->info.float_controls_execution_mode))
++         return air_val_ssa(c, nir_build_imm(&c->b, v->def->num_components, v->def->bit_size, cv));
++      return v;
++   }
+    if (v->kind != AIR_VAL_PTR || !v->ptr.offset)
+       return v;
+    nir_src src = nir_src_for_ssa(v->ptr.offset);
+@@ -4195,8 +4516,11 @@
+        * is still refused, and by rebind_slot_contents rather than here, is a
+        * slot holding a plain VALUE: that is a def of the caller's impl.
+        */
+-      is_param[i] = !ptr;
+-      specialised |= ptr;
++      bool has_const = false;
++      bool cval = !ptr && argv && argv[i] &&
++                  val_is_const_only(c, argv[i], &has_const) && has_const;
++      is_param[i] = !(ptr || cval);
++      specialised |= (ptr || cval);
+    }
+ 
+    struct hash_entry *e = specialised ? NULL : _mesa_hash_table_search(c->fns, f);
+@@ -5969,6 +6293,9 @@
+       unsigned stores = 0;
+ 
+       for (unsigned k = 0; ok && k < c->m->num_globals; k++) {
++         const char *kname = c->m->globals[k]->base.name;
++         if (kname && (!strcmp(kname, "llvm.compiler.used") || !strcmp(kname, "llvm.used")))
++            continue;
+          if (k != i && const_mentions(c->m->globals[k]->init, &g->base, 8))
+             ok = false;
+       }
+Only in /mnt/forge/vlad/hakios/w0/b-m/repo/tools/mesa/air: meson.build
+diff -ru /mnt/rb3/hakios-spill/f25-work/bak-air/nir_air.h /mnt/forge/vlad/hakios/w0/b-m/repo/tools/mesa/air/nir_air.h
+--- /mnt/rb3/hakios-spill/f25-work/bak-air/nir_air.h	2026-11-19 13:01:11.118400642 +0000
++++ /mnt/forge/vlad/hakios/w0/b-m/repo/tools/mesa/air/nir_air.h	2026-12-17 12:26:05.628594846 +0000
+@@ -436,6 +436,7 @@
+     * "nothing was supplied", which is the truth about it.
+     */
+    bool supplied;
++   uint64_t bits_hi;   /* high 64 bits for 96/128-bit vector function constants (e.g. uint4) */
+ };
+ 
+ /* -- function stitching ----------------------------------------------------
