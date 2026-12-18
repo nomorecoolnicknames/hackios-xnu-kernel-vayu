@@ -101,6 +101,13 @@
  *     the EP11 buffers of every run since then held nothing but 4..28-byte pieces).  The applied
  *     values are compared with the request and named when they differ, by which side, because the
  *     modem answers in fields of its own numbering (see the WDA reply line).
+ *   - vayu_cell_wda_norm=1 (f31, default 0) acts on that same reply instead of only naming it: when
+ *     the modem applied a downlink buffer below an MTU (f28: "DL max 16 x 0x3f", 63 bytes) the
+ *     format is sent once more with downlink aggregation 0, one datagram per buffer and 2048 bytes,
+ *     so a whole IPv4 packet fits without a manual vayu_cell_wda_dl_agg=0.  Both replies are
+ *     printed, and the normalizer of bsd/dev/vayu_bb_qmux.h -- the port of iola1999's
+ *     annibale_bb_qmux.h WDA 0x0020 handler -- is run on a scratch copy of the first one as hex.
+ *     One re-send per boot; a refused re-send leaves the first reply in force.
  *
  * vayu_cell_call_embedded=1 (default 0): optional WDS Start Call Type u8=1.
  * vayu_cell_modem_policy_diag=1 (default 0): owner WDS reads + isolated DFS/DFC clients.
@@ -139,6 +146,8 @@
 #include <sys/vayu_ipa_data.h>
 #include <sys/vayu_ipa_qmi.h>
 #include <sys/vayu_pas.h>
+
+#include "vayu_bb_qmux.h"
 
 static uint32_t cell_call_embedded,cell_policy_diag,cell_profile_check;
 static uint32_t cell_pdn_identity, cell_modem_stats, cell_ping_from_idle, cell_probe_l3;
@@ -263,6 +272,8 @@ static struct {
 	bool dpm_skip;
 	uint32_t sub_first;            /* 1 before Bind Mux, 2 before and after it */
 	uint32_t wda_ul_agg, wda_dl_agg, wda_dl_datagrams, wda_dl_size;
+	bool wda_norm;                 /* vayu_cell_wda_norm=1: act on a reply with a downlink bound below an MTU */
+	bool wda_norm_done;            /* the one re-send of this boot has been spent */
 	bool wait_modem_init;
 	bool no_start;                 /* vayu_cell_no_start=1: DPM/WDA/Bind as usual, WDS Start never sent */
 	bool raw_want;                 /* data_request_ms keeps the reply datagram in raw_reply */
@@ -655,6 +666,127 @@ data_say_hex(const char *what, const uint8_t *bytes, size_t length)
 	}
 }
 
+/*
+ * The applied-format line with the three comparisons against the request, for whichever reply is
+ * being reported: the first WDA Set Data Format or the normalizer's re-send.  `tag` is "" or
+ * " (normalize retry)", so a run without vayu_cell_wda_norm prints exactly what it printed before.
+ */
+static void
+data_wda_say_applied(const char *tag, const struct vayu_cell_wda_set_format_req *req,
+    const struct vayu_cell_wda_set_format_resp *resp)
+{
+	say("vayu-cell-data: WDA%s applied: link %s%u, UL agg %s%u (max %s%u x %s%u), DL agg %s%u "
+	    "(max %s%u x %s%#x), flow control %s%u (asked: UL agg %u)\n", tag,
+	    resp->llp_valid ? "" : "-", resp->llp, resp->ul_valid ? "" : "-", resp->ul,
+	    resp->ul_datagrams_valid ? "" : "-", resp->ul_datagrams,
+	    resp->ul_size_valid ? "" : "-", resp->ul_size,
+	    resp->dl_valid ? "" : "-", resp->dl, resp->dl_datagrams_valid ? "" : "-", resp->dl_datagrams,
+	    resp->dl_size_valid ? "" : "-", resp->dl_size, resp->flow_valid ? "" : "-",
+	    (unsigned)resp->flow, req->uplink_aggregation);
+	if (resp->dl_valid && resp->dl != req->downlink_aggregation) {
+		say("vayu-cell-data: WDA: the modem applied downlink aggregation %u, the request was %u\n",
+		    resp->dl, req->downlink_aggregation);
+	}
+	if (resp->dl_datagrams_valid && resp->dl_datagrams != req->downlink_max_datagrams) {
+		say("vayu-cell-data: WDA: the modem holds %u downlink datagrams per buffer, the request was "
+		    "%u\n", resp->dl_datagrams, req->downlink_max_datagrams);
+	}
+	if (resp->dl_size_valid && resp->dl_size != req->downlink_max_size) {
+		/* 0x3f is what m2's reply carried for a request of 0x3800, and no IPv4 packet fits in
+		 * it: with a bound like that the modem can only hand the AP pieces, which is what the
+		 * EP11 buffers held (4..28 bytes, no whole packet).  Not a guess about the modem -- the
+		 * two numbers are printed and the run that wants one element per buffer asks for it. */
+		say("vayu-cell-data: WDA: the modem applied downlink max size %#x, the request was %#x%s; "
+		    "a buffer limit below an MTU cannot carry a whole packet, and vayu_cell_wda_dl_agg=0 "
+		    "asks for one element per buffer instead\n", resp->dl_size, req->downlink_max_size,
+		    resp->dl_size < 1500 ? " (below an Ethernet MTU)" : "");
+	}
+}
+
+/*
+ * vayu_cell_wda_norm=1 (f31).  k90's normalizer rewrites such a reply on the Apple side, where the
+ * answer belongs to CommCenter; here the WDA client reads its own reply, so this file does what is
+ * left of that fix: it shows what the normalizer makes of the modem's own bytes (vayu_bb_qmux.h on
+ * a scratch copy, printed as hex) and re-sends the format once with the shape that carries a whole
+ * packet.  Only called for a reply this client accepted -- a refused first Set Data Format is
+ * retried by data_retry() exactly as before -- and only once per boot.  On a refused re-send the
+ * first reply stays in force and the log says which boot argument is left.
+ */
+static void
+data_wda_normalize(struct vayu_cell_wda_set_format_req *req,
+    struct vayu_cell_wda_set_format_resp *resp)
+{
+	struct vayu_bbq_norm_stats norm;
+	struct vayu_cell_wda_set_format_req clean = *req;
+	struct vayu_cell_wda_set_format_resp second = { 0 };
+	uint8_t normalized[sizeof(data.raw_reply)];
+	int ret;
+
+	data.wda_norm_done = true;     /* the one re-send of this boot, whatever the outcome */
+	if (!resp->dl_size_valid) {
+		say("vayu-cell-data: WDA normalize: the reply carries no downlink max size (TLV 0x16); "
+		    "nothing to correct\n");
+		return;
+	}
+	if (!vayu_bbq_wda_dl_size_bad(resp->dl_size)) {
+		say("vayu-cell-data: WDA normalize: the modem applied downlink max size %#x, at or above "
+		    "an MTU; no re-send\n", resp->dl_size);
+		return;
+	}
+	if (data.raw_length > 0) {
+		uint32_t length = vayu_bbq_wda_normalize_resp(data.raw_reply, (uint32_t)data.raw_length,
+		    normalized, (uint32_t)sizeof(normalized), 0, &norm);
+
+		if (length != 0) {
+			say("vayu-cell-data: WDA normalize: %u -> %u bytes, TLV field %u -> %u, %u value(s) "
+			    "rewritten, %u TLV(s) dropped, 0x16 %#x -> %#x (scratch copy only; the live "
+			    "reply stays the modem's)\n", norm.in_len, norm.out_len, norm.tlv_in,
+			    norm.tlv_out, norm.rewritten, norm.stripped, norm.dl_size_old, norm.dl_size_new);
+			data_say_hex("WDA rx normalized (scratch)", normalized, length);
+		} else {
+			say("vayu-cell-data: WDA normalize: the %u kept bytes are not a WDA 0x0020 response "
+			    "this helper reads; no scratch view\n", (unsigned)data.raw_length);
+		}
+	}
+	clean.downlink_aggregation = 0;
+	clean.downlink_max_datagrams = 1;
+	clean.downlink_max_size = VAYU_BBQ_WDA_DL_SIZE_FIX;
+	say("vayu-cell-data: WDA normalize: re-sending WDA Set Data Format once: downlink aggregation 0, "
+	    "1 datagram per buffer, %u bytes\n", clean.downlink_max_size);
+	{
+		uint8_t tx[96];
+		int length = hakios_qmi_encode(QMI_REQUEST, VAYU_CELL_WDA_SET_DATA_FORMAT, 0,
+		    vayu_cell_wda_set_format_req_ei, &clean, tx, sizeof(tx));
+
+		if (length > 0) data_say_hex("WDA tx normalize (transaction 0 here)", tx, (size_t)length);
+	}
+	data.raw_want = true;
+	ret = data_request("WDA Set Data Format (normalize retry)", data.wda_node, data.wda_port,
+	    VAYU_CELL_WDA_SET_DATA_FORMAT, vayu_cell_wda_set_format_req_ei, &clean,
+	    vayu_cell_wda_set_format_resp_ei, &second, &second.result);
+	data.raw_want = false;
+	if (data.raw_length > 0) data_say_hex("WDA rx normalize", data.raw_reply, data.raw_length);
+	else say("vayu-cell-data: WDA rx normalize: no raw reply kept (ret %d)\n", ret);
+	data_wda_say_applied(" (normalize retry)", &clean, &second);
+	if (!data_idempotent_ok(ret, (struct vayu_cell_result_resp *)&second)) {
+		say("vayu-cell-data: WDA normalize: the re-send did not take (ret %d, result %u error %u); "
+		    "the first reply stays in force, and vayu_cell_wda_dl_agg=0 is what carries a whole "
+		    "packet then\n", ret, second.result.result, second.result.error);
+		return;
+	}
+	say("vayu-cell-data: WDA normalize: the modem now applies downlink max %s%u x %s%#x\n",
+	    second.dl_datagrams_valid ? "" : "-", second.dl_datagrams,
+	    second.dl_size_valid ? "" : "-", second.dl_size);
+	if (!second.dl_size_valid || vayu_bbq_wda_dl_size_bad(second.dl_size)) {
+		say("vayu-cell-data: WDA normalize: that is still below an MTU; vayu_cell_wda_dl_agg=0 "
+		    "(one element per buffer) is the remaining shape\n");
+	}
+	*resp = second;                /* the applied format the stage line and the session now see */
+	req->downlink_aggregation = clean.downlink_aggregation;
+	req->downlink_max_datagrams = clean.downlink_max_datagrams;
+	req->downlink_max_size = clean.downlink_max_size;
+}
+
 static void
 data_wda(void)
 {
@@ -690,30 +822,13 @@ data_wda(void)
 	}
 	if (data.raw_length > 0) data_say_hex("WDA rx", data.raw_reply, data.raw_length);
 	else say("vayu-cell-data: WDA rx: no raw reply kept (ret %d)\n", ret);
-	say("vayu-cell-data: WDA applied: link %s%u, UL agg %s%u (max %s%u x %s%u), DL agg %s%u (max %s%u x %s%#x), "
-	    "flow control %s%u (asked: UL agg %u)\n",
-	    resp.llp_valid ? "" : "-", resp.llp, resp.ul_valid ? "" : "-", resp.ul,
-	    resp.ul_datagrams_valid ? "" : "-", resp.ul_datagrams, resp.ul_size_valid ? "" : "-", resp.ul_size,
-	    resp.dl_valid ? "" : "-", resp.dl, resp.dl_datagrams_valid ? "" : "-", resp.dl_datagrams,
-	    resp.dl_size_valid ? "" : "-", resp.dl_size, resp.flow_valid ? "" : "-", (unsigned)resp.flow,
-	    req.uplink_aggregation);
-	if (resp.dl_valid && resp.dl != req.downlink_aggregation) {
-		say("vayu-cell-data: WDA: the modem applied downlink aggregation %u, the request was %u\n",
-		    resp.dl, req.downlink_aggregation);
-	}
-	if (resp.dl_datagrams_valid && resp.dl_datagrams != req.downlink_max_datagrams) {
-		say("vayu-cell-data: WDA: the modem holds %u downlink datagrams per buffer, the request was "
-		    "%u\n", resp.dl_datagrams, req.downlink_max_datagrams);
-	}
-	if (resp.dl_size_valid && resp.dl_size != req.downlink_max_size) {
-		/* 0x3f is what m2's reply carried for a request of 0x3800, and no IPv4 packet fits in
-		 * it: with a bound like that the modem can only hand the AP pieces, which is what the
-		 * EP11 buffers held (4..28 bytes, no whole packet).  Not a guess about the modem -- the
-		 * two numbers are printed and the run that wants one element per buffer asks for it. */
-		say("vayu-cell-data: WDA: the modem applied downlink max size %#x, the request was %#x%s; "
-		    "a buffer limit below an MTU cannot carry a whole packet, and vayu_cell_wda_dl_agg=0 "
-		    "asks for one element per buffer instead\n", resp.dl_size, req.downlink_max_size,
-		    resp.dl_size < 1500 ? " (below an Ethernet MTU)" : "");
+	data_wda_say_applied("", &req, &resp);
+	if (data.wda_norm && !data.wda_norm_done &&
+	    data_idempotent_ok(ret, (struct vayu_cell_result_resp *)&resp)) {
+		data_wda_normalize(&req, &resp);
+		if (cell_dl_observe == 1) {
+			session_wda_set = resp;
+		}
 	}
 	if (data_idempotent_ok(ret, (struct vayu_cell_result_resp *)&resp)) {
 		say("vayu-cell-data: WDA data format accepted\n");
@@ -1814,6 +1929,14 @@ vayu_cell_data_start(struct vayu_qrtr *q)
 		v = VAYU_CELL_QMAP;
 		if (PE_parse_boot_argn("vayu_cell_wda_dl_agg", &v, sizeof(v)) && v <= 0x11) {
 			data.wda_dl_agg = v;
+		}
+		v = 0;
+		data.wda_norm = PE_parse_boot_argn("vayu_cell_wda_norm", &v, sizeof(v)) && v == 1;
+		if (data.wda_norm) {
+			say("vayu-cell-data: f31: vayu_cell_wda_norm=1: a WDA reply that applied a downlink "
+			    "buffer below an MTU is answered once more with downlink aggregation 0, 1 x %u; "
+			    "vayu_bb_qmux.h normalizes a scratch copy of the first reply\n",
+			    VAYU_BBQ_WDA_DL_SIZE_FIX);
 		}
 		if (data.sub_first || data.dpm_skip || data.wda_ul_agg != VAYU_CELL_QMAP || data.wda_dl_datagrams != 16 ||
 		    data.wda_dl_size != 0x3800 || data.wda_dl_agg != VAYU_CELL_QMAP) {

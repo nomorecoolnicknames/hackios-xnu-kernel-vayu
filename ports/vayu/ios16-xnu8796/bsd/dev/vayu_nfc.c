@@ -113,6 +113,20 @@
  *                          traffic would cut a tag session. Nothing is written to the chip, its
  *                          flash or any fuse by this argument: CoreNFC's tag commands reach the
  *                          PN553 through the bridge and are moved, not generated, here.
+ *   vayu_nfc_ndef=1        (f31; default 0: not one line of this, and the driver behaves exactly
+ *                          as it did in f30) the NCI/NDEF decoders of sys/vayu_nfc_ndef.h on
+ *                          every packet the driver reads: RF_DISCOVER_NTF (61 03 -- the OID the
+ *                          nx789j reference handled as 04h, report 04 §3.5), RF_INTF_ACTIVATED_NTF
+ *                          (61 05: rf_disc_id, interface, protocol, technology, UID, SAK, ATQA,
+ *                          ATS) and RF_DEACTIVATE_NTF (61 06) as one line each, plus the
+ *                          CORE_RESET_NTF of step 2 decoded with both NCI layouts -- the Status
+ *                          octet NCI 2.0 puts in front of Trigger, Configuration Status and the
+ *                          NCI Version, which the old code dropped (report 04 §3.6). The
+ *                          notification decides the version the driver then INITs with, so this
+ *                          is the diagnostic for "which NCI does this chip really speak". The
+ *                          same argument turns the same decoders on in MiniAppleStockholm, where
+ *                          the tag's NDEF is found in nfcd's own Type 2 reads. Read-only: no
+ *                          packet is changed, nothing is written to the chip.
  *
  * What each step does:
  *   1  reads pins 39, 40, 47, 48 and 102 into the loader's log and prints a verdict: VEN on,
@@ -151,6 +165,7 @@
 #include <sys/proc.h>
 #include <sys/systm.h>
 #include <sys/vayu_nfc.h>
+#include <sys/vayu_nfc_ndef.h>          /* the host-tested NCI/NDEF decoders, vayu_nfc_ndef=1 */
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
@@ -631,6 +646,66 @@ log_packet(const char *direction, const uint8_t *bytes, unsigned count)
 	say("%s %u: %s\n", direction, count, shown);
 }
 
+/* ---- the NCI decoders of sys/vayu_nfc_ndef.h (vayu_nfc_ndef=1) ---------------------------------- */
+
+static uint32_t nfc_ndef;                       /* vayu_nfc_ndef=1: decode the RF notifications */
+static uint8_t ndef_reset_layout;               /* the CORE_RESET_RSP's shape, for the NTF after it */
+
+/*
+ * vayu_nfc_ndef=1. Every RF management notification the chip sends is decoded by the shared,
+ * host-tested parsers of sys/vayu_nfc_ndef.h and printed as one line: RF_DISCOVER_NTF (61 03,
+ * the OID the nx reference got wrong -- report 04-camera-audio-haptics-sensors-nfc.md §3.5),
+ * RF_INTF_ACTIVATED_NTF (61 05, with the UID, the SAK, the ATQA and the ATS) and RF_DEACTIVATE_NTF
+ * (61 06). This is read-only: the packet is not changed, nothing is written to the chip, and with
+ * vayu_nfc_ndef=0 (the default) not one line of this runs -- every other boot-arg of this driver
+ * and of MiniAppleStockholm behaves exactly as it did in f30.
+ *
+ * The CORE_RESET_RSP is only noted here, for its shape: a three-octet payload is NCI 1.0's answer
+ * and means the 60 00 that follows is the 1.0 notification, a one-octet payload is 2.0's. Step 2
+ * decodes the notification itself, with that hint.
+ */
+static void
+ndef_watch(const uint8_t *packet, unsigned length)
+{
+	char line[200];
+	struct vndef_discover discover;
+	struct vndef_activated activated;
+	struct vndef_deactivate deactivate;
+
+	if (nfc_ndef == 0 || packet == NULL || length < 3) {
+		return;
+	}
+	if (vndef_frame_mt(packet) == 2 && vndef_frame_gid(packet) == VNDEF_GID_CORE &&
+	    vndef_frame_oid(packet) == VNDEF_OID_CORE_RESET) {
+		struct vndef_core_reset_rsp rsp;
+
+		if (vndef_parse_core_reset_rsp(packet, length, &rsp)) {
+			ndef_reset_layout = rsp.layout;
+		}
+		return;
+	}
+	if (vndef_parse_rf_discover_ntf(packet, length, &discover)) {
+		(void)vndef_format_discover(line, sizeof(line), &discover);
+		say("ndef: RF_DISCOVER_NTF (61 03): %s\n", line);
+		return;
+	}
+	if (vndef_parse_rf_intf_activated_ntf(packet, length, &activated)) {
+		(void)vndef_format_tag(line, sizeof(line), &activated);
+		say("ndef: RF_INTF_ACTIVATED_NTF (61 05): %s\n", line);
+		if (activated.tag.uid_length != 0 && activated.rf_protocol == VNDEF_PROTO_T2T) {
+			say("ndef: a Type 2 tag: its NDEF is TLV 03h from page 4 on\n");
+		} else if (activated.tag.uid_length != 0 &&
+		    activated.rf_protocol == VNDEF_PROTO_ISO_DEP) {
+			say("ndef: an ISO-DEP tag: its NDEF is the file E104h of the T4T application\n");
+		}
+		return;
+	}
+	if (vndef_parse_rf_deactivate_ntf(packet, length, &deactivate)) {
+		say("ndef: RF_DEACTIVATE_NTF (61 06): type %u (%s), reason %#x\n", deactivate.type,
+		    vndef_deactivate_name(deactivate.type), deactivate.reason);
+	}
+}
+
 /* ---- the I2C transactions ---------------------------------------------------------------------- */
 
 /*
@@ -867,6 +942,7 @@ nfc_recv(uint8_t *packet, unsigned capacity, unsigned timeout_ms)
 	}
 	log_packet("rx", packet, 3 + length);
 	irq_window_track(packet, 3 + length);
+	ndef_watch(packet, 3 + length);         /* vayu_nfc_ndef=1: not a byte otherwise */
 	return 3 + length;
 }
 
@@ -1185,6 +1261,27 @@ step2(void)
 		}
 		if (length == 0) {
 			continue;
+		}
+		/*
+		 * vayu_nfc_ndef=1: the notification is decoded by sys/vayu_nfc_ndef.h, which knows
+		 * that NCI 2.0 puts Status, Trigger and Configuration Status in front of the NCI
+		 * Version -- the four octets the branch below reads one early (report
+		 * 04-camera-audio-haptics-sensors-nfc.md §3.6). The layout comes from the RSP that
+		 * ndef_watch() saw a moment ago. With vayu_nfc_ndef=0 all of this is skipped and the
+		 * branch below runs exactly as it does in f30.
+		 */
+		if (nfc_ndef != 0 && packet[0] == (NCI_MT_NTF | NCI_GID_CORE) && packet[1] == 0x00) {
+			struct vndef_core_reset reset;
+
+			if (vndef_parse_core_reset_ntf(packet, length, ndef_reset_layout, &reset)) {
+				char line[200];
+
+				version = reset.version;
+				have_version = true;
+				(void)vndef_format_core_reset(line, sizeof(line), &reset);
+				say("2: CORE_RESET_NTF: %s\n", line);
+				continue;
+			}
 		}
 		if (length >= 8 && packet[0] == (NCI_MT_NTF | NCI_GID_CORE) && packet[1] == 0x00 &&
 		    packet[2] >= 5) {
@@ -4733,6 +4830,13 @@ vayu_nfc_init(void)
 	}
 	if (PE_parse_boot_argn("vayu_nfc_tag_fix", &value, sizeof(value))) {
 		nfc_tag_fix = value;
+	}
+	if (PE_parse_boot_argn("vayu_nfc_ndef", &value, sizeof(value))) {
+		nfc_ndef = value != 0 ? 1 : 0;  /* the shared NCI/NDEF decoders: off unless asked for */
+	}
+	if (nfc_ndef != 0) {
+		say("ndef: the decoders of sys/vayu_nfc_ndef.h are on (vayu_nfc_ndef=1): every 61 03/"
+		    "61 05/61 06 and the CORE_RESET_NTF as one line each; nothing is written\n");
 	}
 	if (nfc_tag_fix != 0) {
 		nfc_frame_max = NFC_FRAME_MAX_NCI;      /* 3 + 255, the same ceiling vayu_nfc_frame258 raises */

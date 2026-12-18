@@ -83,6 +83,13 @@
  *   nvt: fps-fix2: 5003 ms: 1201 looks (240 a second), 601 new reports (120 a second), 1201 placed on the
  *   refresh grid (0 given up, the largest move to it 902 us), 41 us late on average, 700 us the worst, a
  *   read 300 us on average, 850 us the worst, the last look 1043 us after a refresh
+ * vayu_5finger_exit=1 (default 0: none of it is timed, and a look pays one test) makes five fingers held on the
+ * screen for 1.5 s end the run and go back to the loader -- iola1999's gesture (k90_input.c: EXIT_FINGERS 5,
+ * EXIT_HOLD_MS 1500). It fires once per run, never in the first ten seconds after the boot, and only while five
+ * fingers stay down without a break: lift one and the 1.5 s begin again. Without a loader's return stub in this
+ * run nothing is called -- one console line says so and the run goes on. The rules themselves are
+ * sys/vayu_5finger_exit.h, tested on the host.
+ *
  * nvt_cmd=0xNN sends one NVT host command (event buffer + 0x50, the register the firmware
  * download already uses for 0xAE) after the download and prints the answer: the vendor's
  * report-rate / game-mode command, if this firmware has one, is expected there.
@@ -107,6 +114,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/hakios.input.h>
 #include <sys/systm.h>
+#include <sys/vayu_5finger_exit.h>
 #include <sys/vayu_display_power.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -1073,6 +1081,73 @@ nvt_release_all(uint64_t time)
 	}
 }
 
+/* ---- vayu_5finger_exit=1: five fingers held for 1.5 s go back to the loader --------------------- */
+
+/*
+ * osfmk/arm64/loader_return.c: the way back, and whether this run has one. loader_stub_slot is the slot the
+ * loader patches with the physical address of its return stub (start.s), and loader_jump() reads slot 1 being
+ * zero as "no loader is listening". On 8796 that test is made *after* loader_return() has stopped the other
+ * processors and quiesced every block (there is no loader_present() there to ask first), so a run without a
+ * loader has to be turned away here and not there.
+ */
+extern uint64_t loader_stub_slot[4];
+extern void loader_return(void);
+
+static struct vayu_5finger_exit exit_gesture;   /* boot arg vayu_5finger_exit=1; see nvt_thread() */
+
+static bool
+loader_return_available(void)
+{
+	return loader_stub_slot[1] != 0;
+}
+
+/* How many fingers the last decoded report left down (contact[] is what nvt_report() keeps). */
+static uint32_t
+nvt_fingers(void)
+{
+	uint32_t fingers = 0;
+
+	for (unsigned i = 0; i < NVT_MAX_TOUCHES; i++) {
+		fingers += contact[i].down ? 1 : 0;
+	}
+	return fingers;
+}
+
+/*
+ * The way out itself. It runs in nvt_thread -- a kernel thread of this driver's own, at normal context, with no
+ * lock of this driver held (vayu_nvt.c takes none at all) and the SPI transaction of the look already over -- so
+ * the blocking loader_return() is in the right context here; a thread_call would only add a hop, which is what
+ * k90_input.c needs for a driver whose samples arrive from an interrupt. The gesture is spent either way:
+ * triggered stays set, one ask per run.
+ */
+static void
+nvt_five_finger_exit(void)
+{
+	if (!loader_return_available()) {
+		printf("nvt: %u fingers held for %llu ms: no return stub in this run, so there is no loader to go "
+		    "back to; the run goes on\n", exit_gesture.exit_fingers, (unsigned long long)exit_gesture.hold_ms);
+		return;
+	}
+	printf("nvt: %u fingers held for %llu ms: back to the loader\n", exit_gesture.exit_fingers,
+	    (unsigned long long)exit_gesture.hold_ms);
+	loader_return();
+}
+
+/* One look's worth of the gesture: the fingers on the screen now, and the instant the look began. */
+static void
+nvt_five_finger_check(uint32_t fingers, uint64_t at)
+{
+	uint64_t ns;
+
+	if (!exit_gesture.enabled) {
+		return;                 /* the default boot: nothing beyond this test, 240 times a second */
+	}
+	absolutetime_to_nanoseconds(at, &ns);
+	if (vayu_5finger_exit_update(&exit_gesture, fingers, ns / NSEC_PER_MSEC)) {
+		nvt_five_finger_exit();
+	}
+}
+
 /*
  * One look at the event buffer, stamped with the time it began (at): the chip is a snapshot, not a
  * queue, so the position it holds now was taken somewhere in the last report period, and the read
@@ -1106,6 +1181,7 @@ nvt_poll(uint64_t at)
 		page_held = false;
 		nvt_last_fresh_abs = 0;         /* the gap across a lift is not a report gap */
 		nvt_release_all(at);
+		nvt_five_finger_check(0, at);  /* a lift is no hold */
 		return;
 	}
 	page_held = true;
@@ -1142,6 +1218,7 @@ nvt_poll(uint64_t at)
 		    report[62], report[63], report[64]);
 	}
 	nvt_report(report, at);
+	nvt_five_finger_check(nvt_fingers(), at);
 }
 
 /* ---- the looks on the display's refresh grid (vayu_fps_fix2) ------------------------------------- */
@@ -1307,6 +1384,23 @@ nvt_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 		if (PE_parse_boot_argn("nvt_dump", &dump, sizeof(dump))) {
 			nvt_dump = dump;
+		}
+	}
+	/*
+	 * vayu_5finger_exit=1 (default 0: nothing of it runs): five fingers held on the screen for 1.5 s end the
+	 * run and go back to the loader -- iola1999's gesture (k90_input.c). The rules are
+	 * sys/vayu_5finger_exit.h (tested on the host, test_f31_5finger.c); the way back is loader_return(),
+	 * asked for only when loader_return_available() says this run has one.
+	 */
+	{
+		uint32_t five = 0;
+
+		(void)PE_parse_boot_argn("vayu_5finger_exit", &five, sizeof(five));
+		vayu_5finger_exit_init(&exit_gesture, five != 0);
+		if (exit_gesture.enabled) {
+			printf("nvt: vayu_5finger_exit=1: %u fingers held for %llu ms go back to the loader%s\n",
+			    exit_gesture.exit_fingers, (unsigned long long)exit_gesture.hold_ms,
+			    loader_return_available() ? "" : "; this run has no loader to go back to");
 		}
 	}
 	PE_parse_boot_argn("touch_flip", &flip, sizeof(flip));
