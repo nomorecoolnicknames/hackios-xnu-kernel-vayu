@@ -536,7 +536,7 @@ dump(void)
 __attribute__((constructor)) static void
 island_start(void)
 {
-	char args[1024] = "";
+	char args[8192] = ""; /* f31b: i27 kern.bootargs is ~3.9 KB */
 	size_t size = sizeof(args) - 1;
 	struct vmg_prologue pro_answer, pro_copy;
 	uintptr_t where_answer = 0, where_copy = 0;

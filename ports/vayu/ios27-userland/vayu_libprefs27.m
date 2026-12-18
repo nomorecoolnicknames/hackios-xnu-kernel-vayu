@@ -560,6 +560,20 @@ mg_install(void)
 		return;
 	}
 	where = (uintptr_t)ptrauth_strip(at, ptrauth_key_function_pointer);
+	{
+		uintptr_t own_page = (uintptr_t)ptrauth_strip((const void *)&mg_write, ptrauth_key_function_pointer) & ~(uintptr_t)(vm_page_size - 1);
+		uintptr_t tgt_page = where & ~(uintptr_t)(vm_page_size - 1);
+		Dl_info di;
+		memset(&di, 0, sizeof(di));
+		(void)dladdr((const void *)where, &di);
+		snprintf(line, sizeof(line), "f31b resolved where=0x%lx img=%s (own_page=0x%lx)",
+		    (unsigned long)where, di.dli_fname ? di.dli_fname : "?", (unsigned long)own_page);
+		say_always("mg27", "MGGetBoolAnswer", line);
+		if (tgt_page == own_page) {
+			say_always("mg27", "MGGetBoolAnswer", "f31b GUARD: target is on own __TEXT page, refusing vm_protect!");
+			return;
+		}
+	}
 	if (!vmg_decode((const uint32_t *)where, &pro, &why)) {
 		snprintf(line, sizeof(line), "not patched: %s", why != NULL ? why : "?");
 		say_always("mg27", "MGGetBoolAnswer", line);
@@ -931,7 +945,7 @@ install_about_hooks(const char *why)
 	    { (const void *)(uintptr_t)&replacement, (const void *)(uintptr_t)&replacee }
 
 VAYU_PREFS27_INTERPOSE(vayu_copy_answer, MGCopyAnswer);
-VAYU_PREFS27_INTERPOSE(vayu_get_bool_answer, MGGetBoolAnswer);
+/* f31b: removed MGGetBoolAnswer __DATA,__interpose so dlsym resolves real libMobileGestalt in dyld_shared_cache */
 VAYU_PREFS27_INTERPOSE(vayu_look_up, bootstrap_look_up);
 VAYU_PREFS27_INTERPOSE(vayu_look_up2, bootstrap_look_up2);
 
