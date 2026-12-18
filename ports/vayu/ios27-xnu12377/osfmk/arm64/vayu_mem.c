@@ -45,6 +45,8 @@
 #include <pexpert/device_tree.h>
 #include <pexpert/arm64/board_config.h>
 #include <string.h>
+/* B-f33: the pure-C placement arithmetic (vayu_surfpool_f33_math.h, host-tested by tools/vayu/tests/f33) */
+#include "vayu_surfpool_f33_math.h"
 
 /*
  * What this file and the DMA contract are written for; a build that changes any of it has to look at them again.
@@ -430,10 +432,52 @@ vayu_dma_sync_for_cpu(vm_offset_t va, vm_size_t len)
  * vayu_surface_pool=N (default 0, at most 8): keep native full-screen runs below 4 GiB before IOKit, root/COW and GEM
  * allocations. Each slot stays wired for the boot; a surface returns it only after its mappings and GPU/display
  * references are gone. Exhaustion falls back to a normal IOSurface, without another contiguous scan/zone GC.
+ *
+ * B-f33, why N = 3 kept two slots on real hardware (f32d, 11cc4e72, 8 GB, vayu_surface_pool=3):
+ *
+ *	VAYU SURFPOOL: reserve slot 0 pa 0xfe848000 bytes 10452992 below4g
+ *	VAYU SURFPOOL: reserve slot 1 pa 0xff240000 bytes 10452992 below4g
+ *	VAYU SURFPOOL: reserve slot 2 failed (3); keeping 2 slots
+ *
+ * 0xfe848000 + 0x9f8000 = 0xff240000: the two slots are one 20.9 MB run in the topmost 24.8 MB of the window below
+ * 4 GiB (0x100000000 - 0xfe848000), and what is left of that band -- 3.78 MB -- is not the 10.45 MB the third slot
+ * needs. The third call came back 3, KERN_NO_SPACE.
+ * That is not "SM8150 has no memory below 4 GiB" -- it has ~2 GiB there, and three slots are 31.35 MB of it. It is how
+ * the pool asked: three times with one and the same ceiling (vayu_dma_alloc_contig_below4g() -> max_pnum = the last page
+ * below 4 GiB), each answer from the top of that window, no check that the addresses came back as a set, and no second
+ * question when the top band ran out. The placement was the bug; and two slots instead of three is what made SpringBoard
+ * miss a buffer during animations (source=buffer, 120 Hz -> 60 Hz).
+ *
+ * So with N >= 3 (and, by name, with vayu_surface_pool_plan=1) the slots are planned by vayu_surfpool_f33_math.h
+ * instead of hoped for:
+ *   - vayu_surface_pool_block (default 1): ONE kmem_alloc_contig() of N x slot, split into the N slots. One 31.35 MB
+ *     contiguity is one request, searched over the whole map below the ceiling instead of only at its top.
+ *   - vayu_surface_pool_ladder (default 1): failing that, one slot at a time over a ladder of ceilings (the ceiling,
+ *     then three quarters of the span above gDramBase, then a half, then a quarter), so a fragmented top band costs a
+ *     rung and not a slot.
+ *   - vayu_surface_pool_guard_kb (default 2048): the band at the top of the window that is never used, so no slot sits
+ *     in the last pages below 4 GiB, where the kernel's own low allocations land.
+ *   - vayu_surface_pool_max_mb (default 4096): the ceiling itself (never above 4096).
+ *   - vayu_surface_pool_plan=0 (default: 1 for N >= 3, 0 for N = 1 and 2): the f32 path, one call per slot and one
+ *     ceiling, kept so the f32d log can be reproduced on purpose.
+ * Every address the allocator hands back is checked before it is kept (16K aligned, wholly below the ceiling, outside
+ * the guard band, on no page another slot owns); a run that fails the check is given back and the next rung is tried.
+ * Fewer slots than asked for is not an error: it is logged with the exact addresses, slot size, alignment, ceiling and
+ * return code, and the pool carries on with what it has.
+ *
+ * With N = 1 or 2 and no vayu_surface_pool_plan argument every line below is the f32 line: one ceiling, one request per
+ * slot, the same addresses, the same log.
  */
 static struct vayu_surface_pool vayu_surfaces;
 static LCK_GRP_DECLARE(vayu_surface_lck_grp, "vayu_surface_pool");
 static LCK_MTX_DECLARE(vayu_surface_lock, &vayu_surface_lck_grp);
+
+/* B-f33: how the slots are placed, and what the placement settled on (all zero: the f32 path) */
+static bool vayu_surface_pool_planned;          /* the planner is in force for this boot */
+static bool vayu_surface_pool_block;            /* vayu_surface_pool_block: one N-slot reservation first */
+static bool vayu_surface_pool_ladder;           /* vayu_surface_pool_ladder: retry lower after a KERN_NO_SPACE */
+static uint64_t vayu_surface_pool_ceiling = VAYU_F33_GIB4;      /* vayu_surface_pool_max_mb, in bytes */
+static uint64_t vayu_surface_pool_guard;        /* vayu_surface_pool_guard_kb, in bytes */
 
 bool vayu_surface_pool_enabled(void);
 kern_return_t vayu_surface_pool_alloc(vm_size_t size, vm_offset_t *va, uint64_t *pa);
@@ -443,10 +487,169 @@ void vayu_surface_pool_unhold(vm_offset_t va);
 void vayu_surface_pool_snapshot(char *buf, unsigned size);
 void vayu_surface_pool_result(const char *caller, int pid, uint32_t id, uint32_t bytes, bool pooled, int result);
 
+/* The slot size the planner can work with: 1..1 GiB and a whole number of pages, else 0 (and the pool stays off). */
+static uint64_t
+vayu_surface_pool_slot_bytes(void)
+{
+	uint64_t bytes = (uint64_t)VAYU_SURFACE_POOL_BYTES;
+
+	if (bytes == 0 || (bytes & PAGE_MASK) != 0 || bytes > (1ULL << 30)) {
+		return 0;
+	}
+	return bytes;
+}
+
+/*
+ * The addresses that come back are checked, not trusted: vayu_f33_validate() -- the same lines the host test runs --
+ * over the slots already kept plus the run that was just handed over. false: the run is outside the contract.
+ */
+static bool
+vayu_surface_pool_accept(const uint64_t *pa, uint32_t count, uint64_t bytes)
+{
+	struct vayu_f33_plan plan;
+	uint32_t bad, i;
+
+	if (pa == NULL || count == 0 || count > VAYU_F33_MAX_SLOTS) {
+		return false;
+	}
+	vayu_f33_plan_clear(&plan, bytes);
+	for (i = 0; i < count; i++) {
+		plan.pa[i] = pa[i];
+	}
+	plan.slots = count;
+	/* (the ceiling the check uses is the one the slots are planned below: the guard band is not a place to live) */
+	bad = vayu_f33_validate(&plan, bytes, (uint64_t)PAGE_SIZE,
+	    vayu_surface_pool_ceiling - vayu_surface_pool_guard, NULL);
+	if (bad != 0) {
+		printf("VAYU SURFPOOL: %u run(s) from pa %#llx refused: %s (%#x); given back\n", count, pa[0],
+		    vayu_f33_problem(bad), bad);
+		return false;
+	}
+	return true;
+}
+
+/* the slots already kept, plus `pa`, as the set the check above wants */
+static bool
+vayu_surface_pool_accept_one(uint64_t pa, uint64_t bytes)
+{
+	uint64_t set[VAYU_F33_MAX_SLOTS];
+	uint32_t count = 0;
+
+	for (uint32_t i = 0; i < vayu_surfaces.slots && i < VAYU_F33_MAX_SLOTS; i++) {
+		set[count++] = vayu_surfaces.pa[i];
+	}
+	if (count == VAYU_F33_MAX_SLOTS) {
+		printf("VAYU SURFPOOL: %u slot(s) already kept: no room to check another\n", count);
+		return false;
+	}
+	set[count++] = pa;
+	return vayu_surface_pool_accept(set, count, bytes);
+}
+
+/*
+ * One slot, from the ceiling ladder (vayu_surfpool_f33_math.h): each rung is one kmem_alloc_contig() through
+ * vayu_dma_alloc(), which also applies vayu_mem_guard=1's answer. `rungs_max` 1: the f32 call, one ceiling, no retry.
+ */
+static kern_return_t
+vayu_surface_pool_reserve_slot(uint32_t index, uint64_t bytes, uint32_t rungs_max, uint64_t *used_ceiling)
+{
+	uint64_t rungs[VAYU_F33_LADDER];
+	uint32_t n, i;
+	kern_return_t last = KERN_NO_SPACE;
+
+	if (used_ceiling != NULL) {
+		*used_ceiling = 0;
+	}
+
+	n = vayu_f33_ladder(vayu_surface_pool_ceiling, (uint64_t)gDramBase, bytes, rungs);
+	if (n > rungs_max) {
+		n = rungs_max;
+	}
+	if (n == 0) {
+		printf("VAYU SURFPOOL: slot %u: no ceiling below %#llx can hold %llu bytes above gDramBase %#llx\n", index,
+		    vayu_surface_pool_ceiling, bytes, (unsigned long long)gDramBase);
+		return KERN_NO_SPACE;
+	}
+	for (i = 0; i < n; i++) {
+		vm_offset_t va = 0;
+		uint64_t pa = 0;
+		kern_return_t kr = vayu_dma_alloc((vm_size_t)bytes, rungs[i], 0, &va, &pa);
+
+		if (kr == KERN_SUCCESS && vayu_surface_pool_accept_one(pa, bytes)) {
+			vayu_surfaces.va[index] = va;
+			vayu_surfaces.pa[index] = pa;
+			vayu_surfaces.slots = index + 1;
+			if (used_ceiling != NULL) {
+				*used_ceiling = rungs[i];
+			}
+			return KERN_SUCCESS;
+		}
+		if (kr == KERN_SUCCESS) {
+			vayu_dma_free(va, (vm_size_t)bytes);
+			last = KERN_FAILURE;            /* (outside the contract: give it back, ask again lower) */
+		} else {
+			last = kr;
+		}
+		if (vayu_surface_pool_planned) {
+			printf("VAYU SURFPOOL: slot %u: ceiling %#llx (rung %u of %u): %s (%d)\n", index, rungs[i], i + 1, n,
+			    vayu_f33_reason((uint32_t)last), last);
+		}
+	}
+	return last;
+}
+
+/*
+ * One reservation for every slot: N x slot bytes in one kmem_alloc_contig(), split into the slots at pa + k x bytes.
+ * All of them or none: the set is checked before any is kept, so a block that fails the contract leaves no slot behind.
+ */
+static bool
+vayu_surface_pool_block_take(uint32_t count, uint64_t bytes)
+{
+	uint64_t rungs[VAYU_F33_LADDER], total, set[VAYU_F33_MAX_SLOTS];
+	uint32_t n, i;
+
+	if (count < 2 || count > VAYU_F33_MAX_SLOTS || bytes > UINT64_MAX / count) {
+		return false;
+	}
+	total = bytes * count;
+	if (total > (1ULL << 30)) {
+		return false;
+	}
+	n = vayu_f33_ladder(vayu_surface_pool_ceiling, (uint64_t)gDramBase, total, rungs);
+	for (i = 0; i < n; i++) {
+		vm_offset_t va = 0;
+		uint64_t pa = 0;
+		kern_return_t kr = vayu_dma_alloc((vm_size_t)total, rungs[i], 0, &va, &pa);
+
+		if (kr != KERN_SUCCESS) {
+			printf("VAYU SURFPOOL: block of %u x %llu bytes: ceiling %#llx (rung %u of %u): %s (%d)\n", count, bytes,
+			    rungs[i], i + 1, n, vayu_f33_reason((uint32_t)kr), kr);
+			continue;
+		}
+		for (uint32_t k = 0; k < count; k++) {
+			set[k] = pa + (uint64_t)k * bytes;
+		}
+		if (!vayu_surface_pool_accept(set, count, bytes)) {
+			vayu_dma_free(va, (vm_size_t)total);
+			continue;
+		}
+		for (uint32_t k = 0; k < count; k++) {
+			vayu_surfaces.va[k] = va + (vm_size_t)k * (vm_size_t)bytes;
+			vayu_surfaces.pa[k] = set[k];
+		}
+		vayu_surfaces.slots = count;
+		printf("VAYU SURFPOOL: one reservation of %u slot(s): pa %#llx..%#llx, bytes %llu each, ceiling %#llx, "
+		    "top guard %#llx\n", count, pa, set[count - 1] + bytes, bytes, rungs[i], vayu_surface_pool_guard);
+		return true;
+	}
+	return false;
+}
+
 static void
 vayu_surface_pool_start(void)
 {
-	uint32_t count = 0, on = 0, contig = 0;
+	uint32_t count = 0, on = 0, contig = 0, arg = 0, block = 1, ladder = 1, guard_kb = 0, max_mb = 0;
+	uint64_t bytes;
 
 	PE_parse_boot_argn("vayu_surface_pool", &count, sizeof(count));
 	if (!count) {
@@ -459,23 +662,88 @@ vayu_surface_pool_start(void)
 		    VAYU_SURFACE_POOL_MAX);
 		return;
 	}
-	vayu_surfaces.requested = count;
-	for (uint32_t i = 0; i < count; i++) {
-		vm_offset_t va;
-		uint64_t pa;
-		kern_return_t kr = vayu_dma_alloc_contig_below4g(VAYU_SURFACE_POOL_BYTES, &va, &pa);
-
-		if (kr != KERN_SUCCESS) {
-			printf("VAYU SURFPOOL: reserve slot %u failed (%d); keeping %u slots\n", i, kr, vayu_surfaces.slots);
-			break;
+	bytes = vayu_surface_pool_slot_bytes();
+	if (bytes == 0) {
+		printf("VAYU SURFPOOL: disabled: VAYU_SURFACE_POOL_BYTES %u is not 1..1 GiB of whole %lu byte pages\n",
+		    (unsigned)VAYU_SURFACE_POOL_BYTES, (unsigned long)PAGE_SIZE);
+		return;
+	}
+	/*
+	 * B-f33: N >= 3 is planned; N = 1 and 2 keep the f32 path unless the planner is asked for by name, and
+	 * vayu_surface_pool_plan=0 puts even N >= 3 back on it (the f32d log, on purpose).
+	 */
+	vayu_surface_pool_planned = count >= 3;
+	if (PE_parse_boot_argn("vayu_surface_pool_plan", &arg, sizeof(arg))) {
+		vayu_surface_pool_planned = arg != 0;
+	}
+	if (vayu_surface_pool_planned) {
+		if (!PE_parse_boot_argn("vayu_surface_pool_block", &block, sizeof(block))) {
+			block = 1;
 		}
-		vayu_surfaces.va[i] = va;
-		vayu_surfaces.pa[i] = pa;
-		vayu_surfaces.slots++;
-		printf("VAYU SURFPOOL: reserve slot %u pa %#llx bytes %u below4g\n", i, pa, VAYU_SURFACE_POOL_BYTES);
+		if (!PE_parse_boot_argn("vayu_surface_pool_ladder", &ladder, sizeof(ladder))) {
+			ladder = 1;
+		}
+		if (!PE_parse_boot_argn("vayu_surface_pool_guard_kb", &guard_kb, sizeof(guard_kb))) {
+			guard_kb = (uint32_t)(VAYU_F33_DEFAULT_GUARD >> 10);
+		}
+		if (!PE_parse_boot_argn("vayu_surface_pool_max_mb", &max_mb, sizeof(max_mb)) || max_mb == 0) {
+			max_mb = 4096;
+		}
+		if (count > VAYU_F33_POOL_CAP) {
+			printf("VAYU SURFPOOL: %u slot(s) asked for: at most %u are planned below 4 GiB\n", count,
+			    VAYU_F33_POOL_CAP);
+			count = VAYU_F33_POOL_CAP;
+		}
+		vayu_surface_pool_block = block != 0;
+		vayu_surface_pool_ladder = ladder != 0;
+		vayu_surface_pool_ceiling = (uint64_t)(max_mb > 4096 ? 4096 : max_mb) << 20;
+		vayu_surface_pool_guard = (uint64_t)guard_kb << 10;
+		if (vayu_surface_pool_guard >= vayu_surface_pool_ceiling) {
+			vayu_surface_pool_guard = 0;
+		}
+		printf("VAYU SURFPOOL: plan %u slot(s) of %llu bytes (%llu KiB, %lu byte aligned), ceiling %#llx, top guard "
+		    "%#llx, %s, %s\n", count, bytes, bytes >> 10, (unsigned long)PAGE_SIZE, vayu_surface_pool_ceiling,
+		    vayu_surface_pool_guard, vayu_surface_pool_block ? "one reservation first" : "one slot at a time",
+		    vayu_surface_pool_ladder ? "ceilings stepped down on failure" : "no retry");
+	}
+	vayu_surfaces.requested = count;
+	if (vayu_surface_pool_planned && vayu_surface_pool_block && vayu_surface_pool_block_take(count, bytes)) {
+		/* (the slots are in: nothing left to ask for) */
+	} else {
+		uint32_t first = vayu_surface_pool_planned ? vayu_surfaces.slots : 0;
+
+		for (uint32_t i = first; i < count; i++) {
+			uint32_t rungs = vayu_surface_pool_ladder ? VAYU_F33_LADDER : 1;
+			uint64_t used = 0;
+			kern_return_t kr = vayu_surface_pool_reserve_slot(i, bytes, rungs, &used);
+
+			if (kr != KERN_SUCCESS) {
+				printf("VAYU SURFPOOL: reserve slot %u failed (%d); keeping %u slots\n", i, kr, vayu_surfaces.slots);
+				if (vayu_surface_pool_planned) {
+					printf("VAYU SURFPOOL: slot %u: %s (%d) for %llu bytes at %lu alignment below %#llx "
+					    "(top guard %#llx): %u of %u slot(s) placed, %#llx..%#llx\n", i,
+					    vayu_f33_reason((uint32_t)kr), kr, bytes, (unsigned long)PAGE_SIZE,
+					    vayu_surface_pool_ceiling, vayu_surface_pool_guard, vayu_surfaces.slots, count,
+					    vayu_surfaces.slots != 0 ? vayu_surfaces.pa[0] : 0,
+					    vayu_surfaces.slots != 0 ? vayu_surfaces.pa[vayu_surfaces.slots - 1] + bytes : 0);
+				}
+				break;
+			}
+			printf("VAYU SURFPOOL: reserve slot %u pa %#llx bytes %u below4g", i, vayu_surfaces.pa[i],
+			    VAYU_SURFACE_POOL_BYTES);
+			if (vayu_surface_pool_planned) {
+				printf(" (ceiling %#llx, guard %#llx, %lu byte aligned)", used,
+				    vayu_surface_pool_guard, (unsigned long)PAGE_SIZE);
+			}
+			printf("\n");
+		}
 	}
 	printf("VAYU SURFPOOL: ready requested=%u slots=%u bytes=%u (f30 EARLY_BOOT, before IOKit/root/COW/GEM)\n",
 	    count, vayu_surfaces.slots, vayu_surfaces.slots * VAYU_SURFACE_POOL_BYTES);
+	if (vayu_surfaces.slots < count) {
+		printf("VAYU SURFPOOL: %u of %u slot(s) below %#llx: callers without one fall back to a normal IOSurface\n",
+		    vayu_surfaces.slots, count, vayu_surface_pool_ceiling);
+	}
 }
 STARTUP(EARLY_BOOT, STARTUP_RANK_FIRST, vayu_surface_pool_start);
 
