@@ -1793,6 +1793,10 @@ extern void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
 /* iokit/Kernel/arm/SweetFramebuffer.cpp: the buffer on scanout, and its geometry; 0 before the framebuffer starts */
 extern int hakios_fb_scanned(uintptr_t *base, uint32_t *width, uint32_t *height, uint32_t *rowbytes,
     unsigned *index);
+extern uint64_t hakios_fb_scan_gen(void);
+extern int hakios_fb_scanned_acquire(uintptr_t *base, uint32_t *width, uint32_t *height, uint32_t *rowbytes,
+    unsigned *index, uint64_t *gen, void **token);
+extern void hakios_fb_scanned_release(void *token);
 
 static uint64_t
 usbnet_fb_now_ns(void)
@@ -1923,32 +1927,75 @@ usbnet_fbstream_serve(socket_t cs)
 	}
 	period_ns = NSEC_PER_SEC / (uint64_t)fps;
 	next_ns = usbnet_fb_now_ns();
+	uint64_t last_gen = 0;
+	unsigned last_index = 0xffffffffu;
 	while (link_up) {
 		struct vayu_fbs_hdr hdr;
 		uint8_t wire[VAYU_FBS_HDR_SIZE];
 		uint8_t flags = 0;
 		uint32_t ow = 0, oh = 0;
+		uint64_t gen = 0;
+		void *tok = NULL;
 		size_t len;
-		uint8_t *swap;
+		int force_kf = (seq % VAYU_FBS_KEYFRAME_EVERY) == 0;
+		int updated = 0;
 
 		/*
-		 * (the panel is read again every frame: it can be another buffer, or gone, if the framebuffer restarted;
-		 * a size that changed means this client's geometry is stale -- it is let go and the next one gets the new
-		 * one)
+		 * f35: acquire retained scanout buffer + monotonic generation so we never UAF a recycled SweetSurface,
+		 * skip uncached DDR reads entirely when no frame was presented, and retry once if a flip raced mid-read.
 		 */
-		if (hakios_fb_scanned(&base, &sw, &sh, &rowbytes, &index) == 0 || base == 0 ||
+		if (hakios_fb_scanned_acquire(&base, &sw, &sh, &rowbytes, &index, &gen, &tok) == 0 || base == 0 ||
 		    sw / div != w || sh / div != h) {
+			hakios_fb_scanned_release(tok);
 			break;
 		}
-		if (vayu_fbs_downsample_rgb565((const uint8_t *)(uintptr_t)base, sw, sh, rowbytes, div,
-		    (uint16_t *)(void *)cur, &ow, &oh) != 0 || ow != w || oh != h) {
-			break;
-		}
-		len = vayu_fbs_encode_frame((const uint16_t *)(const void *)cur,
-		    seq == 0 ? NULL : (const uint16_t *)(const void *)prev, w, h,
-		    (seq % VAYU_FBS_KEYFRAME_EVERY) == 0, enc, enc_cap, &flags);
-		if (len == (size_t)-1) {
-			break;                  /* (cannot happen with a buffer sized as above; not a crash if it does) */
+		if (seq > 0 && gen != 0 && gen == last_gen && index == last_index) {
+			hakios_fb_scanned_release(tok);
+			if (!force_kf) {
+				flags = (uint8_t)VAYU_FBS_FLAG_UNCHANGED;
+				len = 0;
+			} else {
+				/* Keyframe of unchanged screen: encode cached prev directly in RAM, 0 framebuffer reads */
+				len = vayu_fbs_encode_frame((const uint16_t *)(const void *)prev, NULL, w, h, 1,
+				    enc, enc_cap, &flags);
+				if (len == (size_t)-1) {
+					break;
+				}
+			}
+		} else {
+			int ds_ok = (vayu_fbs_downsample_rgb565((const uint8_t *)(uintptr_t)base, sw, sh, rowbytes, div,
+			    (uint16_t *)(void *)cur, &ow, &oh) == 0 && ow == w && oh == h);
+			uint64_t gen_after = hakios_fb_scan_gen();
+			hakios_fb_scanned_release(tok);
+			tok = NULL;
+			if (!ds_ok) {
+				break;
+			}
+			/* If a flip landed mid-downsample on a double-buffered swapchain, grab one clean post-flip frame */
+			if (gen != 0 && gen_after != gen) {
+				if (hakios_fb_scanned_acquire(&base, &sw, &sh, &rowbytes, &index, &gen, &tok) != 0 &&
+				    base != 0 && sw / div == w && sh / div == h) {
+					ds_ok = (vayu_fbs_downsample_rgb565((const uint8_t *)(uintptr_t)base, sw, sh,
+					    rowbytes, div, (uint16_t *)(void *)cur, &ow, &oh) == 0 && ow == w && oh == h);
+					hakios_fb_scanned_release(tok);
+					tok = NULL;
+					if (!ds_ok) {
+						break;
+					}
+				} else {
+					hakios_fb_scanned_release(tok);
+					break;
+				}
+			}
+			len = vayu_fbs_encode_frame((const uint16_t *)(const void *)cur,
+			    seq == 0 ? NULL : (const uint16_t *)(const void *)prev, w, h,
+			    force_kf, enc, enc_cap, &flags);
+			if (len == (size_t)-1) {
+				break;                  /* (cannot happen with a buffer sized as above; not a crash if it does) */
+			}
+			last_gen = gen;
+			last_index = index;
+			updated = 1;
 		}
 		hdr.magic = VAYU_FBS_MAGIC;
 		hdr.seq = seq;
@@ -1964,9 +2011,11 @@ usbnet_fbstream_serve(socket_t cs)
 			break;
 		}
 		seq++;
-		swap = prev;                    /* (what the client has is what was just sent: cur, or prev unchanged) */
-		prev = cur;
-		cur = swap;
+		if (updated) {
+			uint8_t *swap = prev;           /* (what the client has is what was just sent: cur) */
+			prev = cur;
+			cur = swap;
+		}
 		/* (the pace: an absolute schedule, so that a slow frame does not push every frame after it late) */
 		next_ns += period_ns;
 		{

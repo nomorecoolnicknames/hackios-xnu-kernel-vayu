@@ -278,14 +278,28 @@ vayu_fbs_downsample_rgb565(const uint8_t *bgra, uint32_t src_w, uint32_t src_h, 
 		return -1;
 	}
 	off = div / 2;
-	for (y = 0; y < h; y++) {
-		const uint8_t *row = bgra + (size_t)(y * div + off) * (size_t)rowbytes;
-		uint16_t *dst = dst_rgb565 + (size_t)y * w;
+	if ((((uintptr_t)bgra | (uintptr_t)rowbytes) & 3u) == 0u) {
+		/* f35: single 32-bit load per pixel (3x fewer uncached/WC framebuffer reads on ARM64) */
+		for (y = 0; y < h; y++) {
+			const uint32_t *row32 = (const uint32_t *)(const void *)(bgra + (size_t)(y * div + off) * (size_t)rowbytes);
+			uint16_t *dst = dst_rgb565 + (size_t)y * w;
 
-		for (x = 0; x < w; x++) {
-			const uint8_t *p = row + (size_t)(x * div + off) * 4u;
+			for (x = 0; x < w; x++) {
+				uint32_t px = row32[(size_t)(x * div + off)];
 
-			dst[x] = (uint16_t)((uint16_t)(p[0] >> 3) | ((uint16_t)(p[1] >> 2) << 5) | ((uint16_t)(p[2] >> 3) << 11));
+				dst[x] = (uint16_t)(((px & 0xf8u) >> 3) | (((px >> 8) & 0xfcu) << 3) | (((px >> 16) & 0xf8u) << 8));
+			}
+		}
+	} else {
+		for (y = 0; y < h; y++) {
+			const uint8_t *row = bgra + (size_t)(y * div + off) * (size_t)rowbytes;
+			uint16_t *dst = dst_rgb565 + (size_t)y * w;
+
+			for (x = 0; x < w; x++) {
+				const uint8_t *p = row + (size_t)(x * div + off) * 4u;
+
+				dst[x] = (uint16_t)((uint16_t)(p[0] >> 3) | ((uint16_t)(p[1] >> 2) << 5) | ((uint16_t)(p[2] >> 3) << 11));
+			}
 		}
 	}
 	*out_w = w;

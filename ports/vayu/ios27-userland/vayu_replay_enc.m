@@ -1,3 +1,6 @@
+#if defined(__has_feature) && __has_feature(ptrauth_calls)
+#include <ptrauth.h>
+#endif
 /*
  * libhakios-replay.dylib: the software encoder that replayd never registers, the properties that a
  * software encoder cannot answer, and the f33 iOS 27 session-creation retry that makes native tap-
@@ -154,6 +157,13 @@ typedef OSStatus (*vayu_compression_create_fn)(CFAllocatorRef allocator, int32_t
     VTCompressionSessionRef *session_out);
 
 typedef OSStatus (*vayu_session_set_property_fn)(VTSessionRef session, CFStringRef key, CFTypeRef value);
+typedef OSStatus (*vayu_compression_create_opts_fn)(CFAllocatorRef allocator, int32_t width, int32_t height,
+    CMVideoCodecType codec_type, CFDictionaryRef encoder_specification,
+    CFDictionaryRef source_image_buffer_attributes, CFAllocatorRef compressed_data_allocator,
+    VTCompressionOutputCallback output_callback, void *output_callback_refcon,
+    CFDictionaryRef options, VTCompressionSessionRef *session_out);
+static vayu_compression_create_opts_fn vayu_original_create_opts = NULL;
+static char vayu_software_avc_id[VAYU_ENCODER_ID_MAX] = "";
 
 static struct vayu_replay_cfg vayu_cfg;
 static int vayu_log_file = -1;
@@ -218,7 +228,8 @@ vayu_log_open(void)
 	/* /dev/console is the one place a daemon's early line is still visible on the phone; it can
 	 * refuse (no entitlement, no console), and then only the file has it. */
 	vayu_log_console = open(VAYU_CONSOLE_PATH, O_WRONLY | O_NOCTTY);
-	vayu_log_file = open(VAYU_LOG_PATH, O_WRONLY | O_CREAT | O_APPEND, 0644);
+	vayu_log_file = open(VAYU_LOG_PATH, O_WRONLY | O_CREAT | O_APPEND, 0666);
+	if (vayu_log_file >= 0) { (void)fchmod(vayu_log_file, 0666); }
 	if (vayu_log_file < 0) {
 		/* a file left by an earlier boot as another user; say so while the console still can */
 		vayu_log("log file %s: %s (console only)", VAYU_LOG_PATH, strerror(errno));
@@ -597,6 +608,25 @@ vayu_capture_software_encoder_id(void)
 		char identifier[VAYU_ENCODER_ID_MAX];
 		int score = vayu_software_encoder_score(entry);
 
+		/* Also capture any software avc1 encoder (e.g. iOS 27 built-in anon-1 hardware=no) */
+		{
+			CFTypeRef ct = CFDictionaryGetValue(entry, kVTVideoEncoderList_CodecType);
+			CFTypeRef hw = CFDictionaryGetValue(entry, kVTVideoEncoderList_IsHardwareAccelerated);
+			CFTypeRef eid = CFDictionaryGetValue(entry, kVTVideoEncoderList_EncoderID);
+			int32_t cval = 0;
+			if (vayu_software_avc_id[0] == '\0' && ct != NULL &&
+			    CFGetTypeID(ct) == CFNumberGetTypeID() &&
+			    CFNumberGetValue((CFNumberRef)ct, kCFNumberSInt32Type, &cval) &&
+			    (uint32_t)cval == kCMVideoCodecType_H264 &&
+			    hw != NULL && CFGetTypeID(hw) == CFBooleanGetTypeID() &&
+			    !CFBooleanGetValue((CFBooleanRef)hw) &&
+			    eid != NULL && CFGetTypeID(eid) == CFStringGetTypeID() &&
+			    CFStringGetCString((CFStringRef)eid, identifier, sizeof(identifier), kCFStringEncodingUTF8) &&
+			    identifier[0] != '\0') {
+				snprintf(vayu_software_avc_id, sizeof(vayu_software_avc_id), "%s", identifier);
+				vayu_log("AVC: software EncoderID captured from VTCopyVideoEncoderList: '%s' (hardware=no)", vayu_software_avc_id);
+			}
+		}
 		if (score <= best_score || score <= 0) {
 			continue;
 		}
@@ -1077,11 +1107,18 @@ vayu_session_set_property(VTSessionRef session, CFStringRef key, CFTypeRef value
 	if (status == noErr) {
 		return status;
 	}
+	if (software == 1 && (status == -12900 || status == -12100)) {
+		vayu_log("session: VTSessionSetProperty(%s) on software session -> %d (softened to 0)", text, (int)status);
+		return noErr;
+	}
 	if (software == 1 && vayu_replay_is_hw_only_prop(text) &&
 	    vayu_replay_should_soften_status((int32_t)status, software)) {
 		vayu_log("session: %s on a software session answered %d; reported as success (the key "
 		    "tunes hardware that is not there)", text, (int)status);
 		return noErr;
+	}
+	if (software == 1 && status != noErr) {
+		vayu_log("session: VTSessionSetProperty(%s) on software session returned %d (unsoftened)", text, (int)status);
 	}
 	return status;
 }
@@ -1212,6 +1249,126 @@ vayu_compression_session_create(CFAllocatorRef allocator, int32_t width, int32_t
 	    (int)width, (int)height, software ? "software" : "hardware",
 	    removed > 0 ? ", hardware-only keys dropped" : "",
 	    fell_back ? ", software EncoderID retry succeeded" : "");
+	return status;
+}
+
+static CFDictionaryRef
+vayu_spec_id_only(const char *encoder_id)
+{
+	const void *k[1];
+	const void *v[1];
+	CFStringRef id_str;
+	CFDictionaryRef d;
+	if (encoder_id == NULL || encoder_id[0] == '\0') return NULL;
+	id_str = CFStringCreateWithCString(kCFAllocatorDefault, encoder_id, kCFStringEncodingUTF8);
+	if (id_str == NULL) return NULL;
+	k[0] = CFSTR("EncoderID");
+	v[0] = id_str;
+	d = CFDictionaryCreate(kCFAllocatorDefault, k, v, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	CFRelease(id_str);
+	return d;
+}
+
+static OSStatus
+vayu_compression_session_create_with_options(CFAllocatorRef allocator, int32_t width, int32_t height,
+    CMVideoCodecType codec_type, CFDictionaryRef encoder_specification,
+    CFDictionaryRef source_image_buffer_attributes, CFAllocatorRef compressed_data_allocator,
+    VTCompressionOutputCallback output_callback, void *output_callback_refcon,
+    CFDictionaryRef options, VTCompressionSessionRef *session_out)
+{
+	CFMutableDictionaryRef specification;
+	OSStatus status;
+	char codec_text[8];
+	int removed = 0, require_removed = 0, old_enable = -1;
+	int fell_back = 0;
+
+	if (vayu_original_create_opts == NULL) {
+		return -12908;
+	}
+	specification = vayu_specification_sanitized(encoder_specification, &removed,
+	    &require_removed, &old_enable);
+	vayu_fourcc((uint32_t)codec_type, codec_text);
+	vayu_log("session-opts: request codec='%s' %dx%d opts=%p src_attrs=%p (spec keys=%ld)",
+	    codec_text, (int)width, (int)height, (const void *)options,
+	    (const void *)source_image_buffer_attributes,
+	    encoder_specification != NULL ? (long)CFDictionaryGetCount(encoder_specification) : 0L);
+
+	/* Attempt 1: sanitized spec + caller options */
+	status = vayu_original_create_opts(allocator, width, height, codec_type,
+	    specification != NULL ? (CFDictionaryRef)specification : encoder_specification,
+	    source_image_buffer_attributes, compressed_data_allocator, output_callback,
+	    output_callback_refcon, options, session_out);
+	vayu_log("session-opts: attempt 1 ('%s' sanitized) -> %d (sess=%p)",
+	    codec_text, (int)status, (void *)(session_out != NULL ? *session_out : NULL));
+
+	/* f35: when H.264 is requested, prioritize fast built-in SW avc1 (anon-1, ~20-30 FPS) before slow VCPHEVC hvc1 */
+	/* Attempt 2: built-in software avc1 (anon-1, hardware=no) + EnableHardware=false */
+	if (status != noErr && vayu_software_avc_id[0] != '\0' && specification != NULL &&
+	    codec_type == kCMVideoCodecType_H264) {
+		CFMutableDictionaryRef avc_spec = vayu_specification_for_retry(specification, vayu_software_avc_id);
+		if (avc_spec != NULL) {
+			OSStatus s2 = vayu_original_create_opts(allocator, width, height, kCMVideoCodecType_H264,
+			    (CFDictionaryRef)avc_spec, source_image_buffer_attributes, compressed_data_allocator,
+			    output_callback, output_callback_refcon, options, session_out);
+			vayu_log("session-opts: attempt 2 ('avc1' id='%s' hw=false) -> %d (sess=%p)",
+			    vayu_software_avc_id, (int)s2, (void *)(session_out != NULL ? *session_out : NULL));
+			CFRelease(avc_spec);
+			if (s2 == noErr) { status = s2; codec_type = kCMVideoCodecType_H264; fell_back = 1; }
+		}
+	}
+
+	/* Attempt 2b: built-in software avc1 EncoderID-only + null src/opts (fast SW H.264 before VCPHEVC fallback) */
+	if (status != noErr && vayu_software_avc_id[0] != '\0' && codec_type == kCMVideoCodecType_H264) {
+		CFDictionaryRef id_spec = vayu_spec_id_only(vayu_software_avc_id);
+		OSStatus s2b = vayu_original_create_opts(allocator, width, height, kCMVideoCodecType_H264,
+		    id_spec, NULL, compressed_data_allocator, output_callback,
+		    output_callback_refcon, NULL, session_out);
+		vayu_log("session-opts: attempt 2b ('avc1' id-only='%s', null src/opts) -> %d (sess=%p)",
+		    vayu_software_avc_id, (int)s2b, (void *)(session_out != NULL ? *session_out : NULL));
+		if (id_spec != NULL) CFRelease(id_spec);
+		if (s2b == noErr) { status = s2b; codec_type = kCMVideoCodecType_H264; fell_back = 1; }
+	}
+
+	/* Attempt 3: VCPHEVC hvc1 EncoderID-only (no EnableHardware=false, because iOS 27 lists hardware=?) */
+	if (status != noErr) {
+		CFDictionaryRef id_spec = vayu_spec_id_only(vayu_software_encoder_id());
+		OSStatus s3 = vayu_original_create_opts(allocator, width, height, VAYU_REPLAY_CODEC_HEVC,
+		    id_spec, NULL, compressed_data_allocator, output_callback,
+		    output_callback_refcon, NULL, session_out);
+		vayu_log("session-opts: attempt 3 ('hvc1' id-only='%s', null src/opts) -> %d (sess=%p)",
+		    vayu_software_encoder_id(), (int)s3, (void *)(session_out != NULL ? *session_out : NULL));
+		if (id_spec != NULL) CFRelease(id_spec);
+		if (s3 == noErr) { status = s3; codec_type = VAYU_REPLAY_CODEC_HEVC; fell_back = 1; }
+	}
+
+	/* Attempt 4: built-in software avc1 EncoderID-only + null src/opts (fallback if hvc1 failed) */
+	if (status != noErr && vayu_software_avc_id[0] != '\0') {
+		CFDictionaryRef id_spec = vayu_spec_id_only(vayu_software_avc_id);
+		OSStatus s4 = vayu_original_create_opts(allocator, width, height, kCMVideoCodecType_H264,
+		    id_spec, NULL, compressed_data_allocator, output_callback,
+		    output_callback_refcon, NULL, session_out);
+		vayu_log("session-opts: attempt 4 ('avc1' id-only='%s', null src/opts) -> %d (sess=%p)",
+		    vayu_software_avc_id, (int)s4, (void *)(session_out != NULL ? *session_out : NULL));
+		if (id_spec != NULL) CFRelease(id_spec);
+		if (s4 == noErr) { status = s4; codec_type = kCMVideoCodecType_H264; fell_back = 1; }
+	}
+
+	/* Attempt 5: hvc1 completely bare (NULL spec, NULL src, NULL opts) */
+	if (status != noErr) {
+		OSStatus s5 = vayu_original_create_opts(allocator, width, height, VAYU_REPLAY_CODEC_HEVC,
+		    NULL, NULL, compressed_data_allocator, output_callback,
+		    output_callback_refcon, NULL, session_out);
+		vayu_log("session-opts: attempt 5 ('hvc1' bare NULL spec/src/opts) -> %d (sess=%p)",
+		    (int)s5, (void *)(session_out != NULL ? *session_out : NULL));
+		if (s5 == noErr) { status = s5; codec_type = VAYU_REPLAY_CODEC_HEVC; fell_back = 1; }
+	}
+
+	if (specification != NULL) CFRelease(specification);
+	if (status == noErr && session_out != NULL && *session_out != NULL) {
+		vayu_session_note(*session_out, 1);
+		vayu_log("session-opts: READY codec='%s' %dx%d (fell_back=%d)",
+		    vayu_fourcc((uint32_t)codec_type, codec_text), (int)width, (int)height, fell_back);
+	}
 	return status;
 }
 
@@ -1407,20 +1564,68 @@ vayu_probe_alternate_entry_points(void)
  * The hooks are taken through void* and cast to their own types here, so that the engine never has
  * to write through a void** that aliases a function pointer.
  */
+
+/*
+ * iOS 27 out-of-process VideoToolbox fix (f34b):
+ * On iOS 27, VTCompressionSessionCreateWithOptions calls
+ *   VTVideoCodecService_ShouldUseSeparateCodecProcessForEncode()
+ *     ? FigServer_IsVideocodecd() : FigServer_IsServerProcess();
+ * When false, it forwards the create over XPC to videocodecd, where our in-process software
+ * encoders fail with -12912 (kVTVideoEncoderMalfunctionErr). Patching FigServer_IsVideocodecd to
+ * return 1 (mov w0, #1; ret — 8 bytes, no island needed) routes VTCompressionSessionCreateWithOptions
+ * through the in-process encoder path (built-in SW avc1 + registered VCPHEVC hvc1) in replayd,
+ * AVAssetWriter, and vayu_screenrec without affecting iOS 16.5 (where the symbol is absent).
+ */
+static bool
+vayu_patch_return_one(const char *symbol)
+{
+	void *sym = dlsym(RTLD_DEFAULT, symbol);
+	void *target;
+	uint32_t words[2];
+
+	if (sym == NULL) {
+		vayu_log("patch: %s not present in this OS (in-process already default)", symbol);
+		return false;
+	}
+#if defined(__has_feature) && __has_feature(ptrauth_calls)
+	target = ptrauth_strip(sym, ptrauth_key_asia);
+#else
+	target = sym;
+#endif
+	if (!vayu_page_writable(target, 8)) {
+		vayu_log("patch: %s at %p cannot be made writable", symbol, target);
+		return false;
+	}
+	words[0] = 0x52800020u;	/* mov w0, #1 */
+	words[1] = 0xd65f03c0u;	/* ret */
+	memcpy(target, words, sizeof(words));
+	sys_icache_invalidate(target, 8);
+	vayu_page_executable(target, 8);
+	vayu_log("patch: %s at %p patched to return 1 (in-process VideoToolbox SW encoder enabled)", symbol, target);
+	return true;
+}
+
 static void
 vayu_install_hooks(void)
 {
 	void *original = NULL;
 
+	if (dlsym(RTLD_DEFAULT, "VTVideoCodecService_ShouldUseSeparateCodecProcessForEncode") != NULL) {
+		vayu_patch_return_one("FigServer_IsVideocodecd");
+	}
+
 	/* The patch is what both kinds of caller see. __DATA,__interpose is deliberately not used on
 	 * these symbols: with a patch in place the interposed copy would be the function our own hook
 	 * calls, and the recursion would end in a crash rather than a recording. */
-	if (vayu_patch_install("VTCompressionSessionCreate", (void *)vayu_compression_session_create,
+	if (vayu_patch_install("VTCompressionSessionCreateWithOptions",
+	    (void *)vayu_compression_session_create_with_options, &original)) {
+		vayu_original_create_opts = (vayu_compression_create_opts_fn)original;
+		vayu_log("patch: VTCompressionSessionCreateWithOptions hooked (covers Create + AVAssetWriter + replayd)");
+	} else if (vayu_patch_install("VTCompressionSessionCreate", (void *)vayu_compression_session_create,
 	    &original)) {
 		vayu_original_create = (vayu_compression_create_fn)original;
 	} else {
-		vayu_log("patch: VTCompressionSessionCreate is NOT hooked; the registry alone will have "
-		    "to do (the explicit-EncoderID retry and property softening are off)");
+		vayu_log("patch: neither CreateWithOptions nor Create hooked");
 	}
 	original = NULL;
 	if (vayu_patch_install("VTSessionSetProperty", (void *)vayu_session_set_property, &original)) {
