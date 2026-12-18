@@ -21,6 +21,9 @@
  * port: telegdyd/ios-vayu, branch vayu-dev, commit 66d2e6bcb3c0 (its command port, from ios-jasmine).
  *
  * usbnet_log=1: the kernel's log, live, on en2 alone, TCP 5140 (below, "the live log"; the same commit's log port).
+ * vayu_fbstream=1: the screen, live, as binary frames on en2 alone, TCP 5144 (below, "the frame stream"), for
+ * a host that wants video rather than a log: the codec is sys/vayu_fbstream.h, nothing on the port prints, and
+ * the three buffers are allocated while a client is connected and freed the moment it goes.
  * vayu_usb_ncm=1 (default 0): CDC-NCM instead of CDC-ECM -- Windows has usbncm.sys in the box and no
  * ECM driver, Linux's cdc_ncm and macOS drive both. The descriptors (an interface association, device
  * class 0xef/2/1, subclass 0x0d, the NCM functional descriptor, data protocol 1), NCM 1.0's class
@@ -34,6 +37,7 @@
  */
 #include <machine/machine_routines.h>
 #include <kern/clock.h>
+#include <kern/kalloc.h>
 #include <kern/locks.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
@@ -46,6 +50,7 @@
 #include <net/if_types.h>
 #include <net/kpi_interface.h>
 #include <net/route.h>
+#include <netinet/tcp.h>
 #include <netinet/in.h>
 #include <pexpert/pexpert.h>
 #include <stdbool.h>
@@ -55,6 +60,7 @@
 #include <sys/sockio.h>
 #include <sys/systm.h>
 #include <sys/vayu_net_privacy.h>
+#include <sys/vayu_fbstream.h>
 #include <sys/vayu_usbnet.h>
 
 extern void loader_log_putc(char c);
@@ -2065,6 +2071,318 @@ usbnet_log_start(void)
 	}
 }
 
+/* ---- the frame stream ----------------------------------------------------------------------- */
+
+#if defined(__clang__)
+/* (the tree's rule for new code: both of these are errors, as vayu_fbthumb.c makes them -- scoped to this block) */
+#pragma clang diagnostic push
+#pragma clang diagnostic error "-Wuninitialized"
+#pragma clang diagnostic error "-Wsometimes-uninitialized"
+#endif
+
+/*
+ * vayu_fbstream=1 (default 0): the screen, live, as binary frames on en2 alone, TCP 5144.
+ *
+ * The log's port (5140, usbnet_log=1) is the kernel's log and has to stay the log: a frame written into it would
+ * interleave with log lines, and printing one as base64 would cost a third more bytes and all of the CPU. So this
+ * is a port of its own, and nothing on it prints and nothing base64s: the frames are binary, and the codec is
+ * sys/vayu_fbstream.h's -- a row that did not change is one 0x00 byte, a row that did is RLE'd RGB565, and every
+ * frame carries mach_absolute_time() in ms so the host can put it where it belongs in time. The only text either
+ * way is the one line the client may send first, "div=3 fps=30".
+ *
+ * What a client sees, at 30 fps by default and 360x800 (a 1080x2400 panel shrunk by 3):
+ *
+ *   a still screen                         24 bytes a frame (flags UNCHANGED, no payload)
+ *   a row of text changed, a cursor        tens of bytes
+ *   a scroll or an animation               1-60 KB a frame
+ *   every 60th frame, and the first        a keyframe: the whole screen, RLE'd, a few hundred KB at worst
+ *
+ * Nothing runs and nothing is allocated while no client is connected: the thread is asleep in sock_accept(), and
+ * the three buffers are allocated on the way in and freed the moment the client goes -- the cable pulled, nc
+ * killed, the host's reader closed. Reading the panel is one sample a div x div block (vayu_fbs_downsample_rgb565),
+ * so a frame costs a line of reads, not a full-size copy of the screen.
+ *
+ * Nothing here may print: every line of its own would come back as more log on 5140, and this stream is meant to
+ * cost the log nothing at all. The one line before the first client, as the log port says its own.
+ */
+#define USBNET_FB_PORT          5144
+#define USBNET_FB_CFG_MS        200             /* (the patience for the client's line: nc sends none) */
+#define USBNET_FB_FRAME_MAX     (4 * 1024 * 1024) /* (w * h * 2 of the shrunk screen, at most) */
+#define USBNET_FB_SND_SEC       20              /* (a host that stops reading is let go in this long) */
+
+#ifndef NSEC_PER_MSEC
+#define NSEC_PER_MSEC           1000000ull
+#endif
+#ifndef NSEC_PER_SEC
+#define NSEC_PER_SEC            1000000000ull
+#endif
+
+extern uint64_t mach_absolute_time(void);
+extern void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
+/* iokit/Kernel/arm/SweetFramebuffer.cpp: the buffer on scanout, and its geometry; 0 before the framebuffer starts */
+extern int hakios_fb_scanned(uintptr_t *base, uint32_t *width, uint32_t *height, uint32_t *rowbytes,
+    unsigned *index);
+
+static uint64_t
+usbnet_fb_now_ns(void)
+{
+	uint64_t ns = 0;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns;
+}
+
+/* the client is gone: it closed its end, or the cable went (the peek finds EOF and nothing to read) */
+static bool
+usbnet_fb_gone(socket_t cs)
+{
+	char c;
+	struct iovec iov = { .iov_base = &c, .iov_len = 1 };
+	struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
+	size_t got = 0;
+
+	return sock_receive(cs, &msg, MSG_DONTWAIT | MSG_PEEK, &got) == 0 && got == 0;
+}
+
+/*
+ * The header and the payload in one send: one call a frame, so that a frame never starts in the middle of another,
+ * and nothing for Nagle to hold back between the two (TCP_NODELAY is set on the connection as well).
+ */
+static bool
+usbnet_fb_send(socket_t cs, const uint8_t *hdr, const uint8_t *payload, size_t payload_len)
+{
+	struct iovec iov[2];
+	int iov_count = 1;
+	size_t iov_index = 0;
+
+	iov[0].iov_base = (void *)(uintptr_t)hdr;
+	iov[0].iov_len = VAYU_FBS_HDR_SIZE;
+	if (payload != NULL && payload_len != 0) {
+		iov[1].iov_base = (void *)(uintptr_t)payload;
+		iov[1].iov_len = payload_len;
+		iov_count = 2;
+	}
+	while (iov_index < (size_t)iov_count) {
+		struct msghdr msg = { .msg_iov = &iov[iov_index], .msg_iovlen = iov_count - (int)iov_index };
+		size_t sent = 0;
+
+		if (sock_send(cs, &msg, 0, &sent) != 0 || sent == 0) {
+			return false;
+		}
+		while (sent != 0 && iov_index < (size_t)iov_count) {
+			if (sent >= iov[iov_index].iov_len) {
+				sent -= iov[iov_index].iov_len;
+				iov_index++;
+			} else {
+				iov[iov_index].iov_base = (void *)((uintptr_t)iov[iov_index].iov_base + sent);
+				iov[iov_index].iov_len -= sent;
+				sent = 0;
+			}
+		}
+	}
+	return true;
+}
+
+/*
+ * One client, from its line to its last frame: the buffers are allocated here and freed here, so that a phone with
+ * nobody watching it has nothing allocated for this at all.
+ */
+static void
+usbnet_fbstream_serve(socket_t cs)
+{
+	struct timeval brief = { .tv_sec = 0, .tv_usec = USBNET_FB_CFG_MS * 1000 };
+	struct timeval patience = { .tv_sec = USBNET_FB_SND_SEC, .tv_usec = 0 };
+	char line[VAYU_FBS_CFG_MAX];
+	size_t got = 0;
+	uint32_t div = VAYU_FBS_DIV_DEFAULT, fps = VAYU_FBS_FPS_DEFAULT;
+	uint32_t w = 0, h = 0, sw = 0, sh = 0, rowbytes = 0;
+	uintptr_t base = 0;
+	unsigned index = 0;
+	uint8_t *prev = NULL, *cur = NULL, *enc = NULL;
+	size_t frame_bytes = 0, enc_cap = 0;
+	uint64_t period_ns = NSEC_PER_SEC, next_ns = 0;
+	uint32_t seq = 0;
+	int on = 1;
+
+	line[0] = 0;
+	(void)sock_setsockopt(cs, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
+	(void)sock_setsockopt(cs, SOL_SOCKET, SO_SNDTIMEO, &patience, sizeof(patience));
+	/* (the client's line, if it sends one: 200 ms is enough for nc to show that it has none) */
+	(void)sock_setsockopt(cs, SOL_SOCKET, SO_RCVTIMEO, &brief, sizeof(brief));
+	while (got < sizeof(line) - 1) {
+		struct iovec iov = { .iov_base = line + got, .iov_len = sizeof(line) - 1 - got };
+		struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
+		size_t n = 0;
+
+		if (sock_receive(cs, &msg, 0, &n) != 0 || n == 0) {
+			break;
+		}
+		got += n;
+		line[got] = 0;
+		if (strchr(line, '\n') != NULL) {
+			break;
+		}
+	}
+	line[got] = 0;
+	(void)vayu_fbs_parse_req(line, &div, &fps);
+
+	/* the panel's buffer: the frame is its size / div (360x800 of a 1080x2400 phone at the default 3) */
+	for (;;) {
+		if (hakios_fb_scanned(&base, &sw, &sh, &rowbytes, &index) != 0 && base != 0 && sw >= div && sh >= div) {
+			break;
+		}
+		if (!link_up || usbnet_fb_gone(cs)) {
+			return;                 /* (nothing has been allocated yet) */
+		}
+		IOSleep(250);
+	}
+	w = sw / div;
+	h = sh / div;
+	frame_bytes = (size_t)w * h * 2;
+	if (w == 0 || h == 0 || frame_bytes > USBNET_FB_FRAME_MAX) {
+		return;
+	}
+	/* (a row at its worst: 0x01, a control byte every 128 pixels, and two bytes a pixel) */
+	enc_cap = frame_bytes + (size_t)h + (size_t)h * ((w + VAYU_FBS_RUN_MAX - 1) / VAYU_FBS_RUN_MAX) + 16;
+	prev = kalloc_data(frame_bytes, Z_WAITOK);
+	cur = kalloc_data(frame_bytes, Z_WAITOK);
+	enc = kalloc_data(enc_cap, Z_WAITOK);
+	if (prev == NULL || cur == NULL || enc == NULL) {
+		goto done;
+	}
+	period_ns = NSEC_PER_SEC / (uint64_t)fps;
+	next_ns = usbnet_fb_now_ns();
+	while (link_up) {
+		struct vayu_fbs_hdr hdr;
+		uint8_t wire[VAYU_FBS_HDR_SIZE];
+		uint8_t flags = 0;
+		uint32_t ow = 0, oh = 0;
+		size_t len;
+		uint8_t *swap;
+
+		/*
+		 * (the panel is read again every frame: it can be another buffer, or gone, if the framebuffer restarted;
+		 * a size that changed means this client's geometry is stale -- it is let go and the next one gets the new
+		 * one)
+		 */
+		if (hakios_fb_scanned(&base, &sw, &sh, &rowbytes, &index) == 0 || base == 0 ||
+		    sw / div != w || sh / div != h) {
+			break;
+		}
+		if (vayu_fbs_downsample_rgb565((const uint8_t *)(uintptr_t)base, sw, sh, rowbytes, div,
+		    (uint16_t *)(void *)cur, &ow, &oh) != 0 || ow != w || oh != h) {
+			break;
+		}
+		len = vayu_fbs_encode_frame((const uint16_t *)(const void *)cur,
+		    seq == 0 ? NULL : (const uint16_t *)(const void *)prev, w, h,
+		    (seq % VAYU_FBS_KEYFRAME_EVERY) == 0, enc, enc_cap, &flags);
+		if (len == (size_t)-1) {
+			break;                  /* (cannot happen with a buffer sized as above; not a crash if it does) */
+		}
+		hdr.magic = VAYU_FBS_MAGIC;
+		hdr.seq = seq;
+		hdr.ts_ms = (uint32_t)(usbnet_fb_now_ns() / NSEC_PER_MSEC);
+		hdr.width = (uint16_t)w;
+		hdr.height = (uint16_t)h;
+		hdr.fmt = (uint8_t)VAYU_FBS_FMT_RGB565_ROWRLE;
+		hdr.flags = flags;
+		hdr.reserved = 0;
+		hdr.payload_len = (uint32_t)len;
+		vayu_fbs_hdr_write(wire, &hdr);
+		if (!usbnet_fb_send(cs, wire, enc, len)) {
+			break;
+		}
+		seq++;
+		swap = prev;                    /* (what the client has is what was just sent: cur, or prev unchanged) */
+		prev = cur;
+		cur = swap;
+		/* (the pace: an absolute schedule, so that a slow frame does not push every frame after it late) */
+		next_ns += period_ns;
+		{
+			uint64_t now = usbnet_fb_now_ns();
+
+			if (now < next_ns) {
+				uint64_t rem_ms = (next_ns - now) / NSEC_PER_MSEC;
+
+				if (rem_ms != 0) {
+					IOSleep((unsigned int)(rem_ms > 1000 ? 1000 : rem_ms));
+				}
+			} else if (now - next_ns > period_ns * 4) {
+				next_ns = now;  /* (a keyframe over a slow link: the schedule starts again from here) */
+			}
+		}
+		if (usbnet_fb_gone(cs)) {
+			break;
+		}
+	}
+done:
+	if (prev != NULL) {
+		kfree_data(prev, frame_bytes);
+	}
+	if (cur != NULL) {
+		kfree_data(cur, frame_bytes);
+	}
+	if (enc != NULL) {
+		kfree_data(enc, enc_cap);
+	}
+}
+
+static void
+usbnet_fbstream_thread(__unused void *arg, __unused wait_result_t wr)
+{
+	struct sockaddr_in me = { .sin_len = sizeof(me), .sin_family = AF_INET, .sin_port = htons(USBNET_FB_PORT) };
+	socket_t ls = NULL;
+	int on = 1, index;
+
+	for (;;) {
+		index = usbnet_ifp != NULL ? (int)ifnet_index(usbnet_ifp) : 0;
+		if (index != 0 && sock_socket(PF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, NULL, &ls) == 0) {
+			(void)sock_setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+			if (sock_setsockopt(ls, IPPROTO_IP, IP_BOUND_IF, &index, sizeof(index)) == 0 &&
+			    sock_bind(ls, (struct sockaddr *)&me) == 0 && sock_listen(ls, 1) == 0) {
+				break;
+			}
+			sock_close(ls);
+			ls = NULL;
+		}
+		IOSleep(1000);
+	}
+	/* (said once, before the first client: from here on the thread is silent -- see the top of this section) */
+	printf("vayu-usbnet: the frame stream is TCP %u on en2 (vayu_fbstream=1)\n", USBNET_FB_PORT);
+	for (;;) {
+		socket_t cs = NULL;
+
+		/*
+		 * Nothing allocated, nothing read, no CPU: this is where the thread lives when nobody is watching, asleep
+		 * in the accept until a host connects.
+		 */
+		if (sock_accept(ls, NULL, 0, 0, NULL, NULL, &cs) != 0 || cs == NULL) {
+			IOSleep(500);
+			continue;
+		}
+		usbnet_fbstream_serve(cs);
+		sock_close(cs);
+	}
+}
+
+static void
+usbnet_fbstream_start(void)
+{
+	uint32_t on = 0;
+	thread_t thread;
+
+	if (!PE_parse_boot_argn("vayu_fbstream", &on, sizeof(on)) || on != 1) {
+		return;                         /* (default 0: nothing started, nothing listening, nothing allocated) */
+	}
+	if (kernel_thread_start(usbnet_fbstream_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
+	}
+}
+
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+
 /* ---- what the controller's side calls -------------------------------------------------------- */
 
 void
@@ -2112,6 +2430,7 @@ vayu_usbnet_ecm_init(void)
 	}
 	usbnet_cmd_start();
 	usbnet_log_start();
+	usbnet_fbstream_start();
 }
 
 void

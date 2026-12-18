@@ -1,0 +1,127 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.hakios.jbreg</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/var/jb/bin/sh</string>
+		<string>-c</string>
+		<string>export PATH=/var/jb/usr/sbin:/var/jb/usr/bin:/var/jb/sbin:/var/jb/bin:/usr/sbin:/usr/bin:/sbin:/bin
+JB_APPS=/private/preboot/jb-rw/Applications
+VP=/var/mobile/Library/Preferences/com.apple.VideoProcessing.plist
+UICACHE=/var/jb/usr/bin/uicache
+LS_REBUILD=/redwood/bin/ls_rebuild
+HKM=/private/var/tmp/HakiosMetal.clients
+printf 'BrawlStars\n' &gt; "$HKM" 2&gt;/dev/null || true
+chmod 0644 "$HKM" 2&gt;/dev/null || true
+sleep 35
+echo "jbreg: start: euid $(id -u 2&gt;/dev/null), the applications directory $JB_APPS"
+src=
+if [ -d /redwood/Applications/MiRemote.app ]; then
+	src=/redwood/Applications/MiRemote.app
+elif [ -d /Applications/MiRemote.app ]; then
+	src=/Applications/MiRemote.app
+fi
+if mkdir -p "$JB_APPS" 2&gt;/dev/null &amp;&amp; [ -d "$JB_APPS" ]; then
+	if [ -z "$src" ]; then
+		echo "jbreg: MiRemote.app: not in /redwood/Applications or /Applications: nothing copied"
+	elif [ -x "$JB_APPS/MiRemote.app/MiRemote" ] &amp;&amp; [ "${JBREG_FORCE_COPY:-0}" != 1 ] &amp;&amp; [ ! "$src" -nt "$JB_APPS/MiRemote.app/MiRemote" ]; then
+		echo "jbreg: MiRemote.app: already in $JB_APPS and not newer: left as it is"
+	else
+		stage=$JB_APPS/.MiRemote.app.new
+		old=$JB_APPS/.MiRemote.app.old
+		rm -rf "$stage" "$old" 2&gt;/dev/null || true
+		if cp -R "$src" "$stage" 2&gt;/dev/null; then
+			chmod -R a+rX "$stage" 2&gt;/dev/null || true
+			chmod 0755 "$stage/MiRemote" 2&gt;/dev/null || true
+			mv "$JB_APPS/MiRemote.app" "$old" 2&gt;/dev/null || true
+			if mv "$stage" "$JB_APPS/MiRemote.app" 2&gt;/dev/null; then
+				rm -rf "$old" 2&gt;/dev/null || true
+				echo "jbreg: COPIED: $src -&gt; $JB_APPS/MiRemote.app"
+				echo "jbreg: MiRemote: $(ls -l "$JB_APPS/MiRemote.app/MiRemote" 2&gt;&amp;1)"
+			else
+				mv "$old" "$JB_APPS/MiRemote.app" 2&gt;/dev/null || true
+				echo "jbreg: MiRemote.app: the rename failed: the old copy is back"
+			fi
+		else
+			echo "jbreg: MiRemote.app: cp -R $src failed: nothing changed"
+		fi
+	fi
+else
+	echo "jbreg: $JB_APPS: cannot be created: nothing copied"
+fi
+mkdir -p "${VP%/*}" 2&gt;/dev/null || true
+if [ ! -f "$VP" ] &amp;&amp; [ -f /redwood/etc/com.apple.VideoProcessing.plist ]; then
+	cp /redwood/etc/com.apple.VideoProcessing.plist "$VP" 2&gt;/dev/null || true
+fi
+if [ ! -f "$VP" ]; then
+	cat &gt; "$VP" 2&gt;/dev/null &lt;&lt;'PLIST' || true
+&lt;?xml version="1.0" encoding="UTF-8"?&gt;
+&lt;!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"&gt;
+&lt;plist version="1.0"&gt;
+&lt;dict&gt;
+	&lt;key&gt;threading&lt;/key&gt;
+	&lt;string&gt;auto&lt;/string&gt;
+	&lt;key&gt;max-threads&lt;/key&gt;
+	&lt;string&gt;7&lt;/string&gt;
+&lt;/dict&gt;
+&lt;/plist&gt;
+PLIST
+fi
+PLUTIL=
+if [ -x /usr/bin/plutil ]; then
+	PLUTIL=/usr/bin/plutil
+elif command -v plutil &gt;/dev/null 2&gt;&amp;1; then
+	PLUTIL=plutil
+fi
+if [ -n "$PLUTIL" ] &amp;&amp; [ -f "$VP" ]; then
+	"$PLUTIL" -replace threading -string auto "$VP" &gt;/dev/null 2&gt;&amp;1 || "$PLUTIL" -insert threading -string auto "$VP" &gt;/dev/null 2&gt;&amp;1 || true
+	"$PLUTIL" -replace max-threads -string 7 "$VP" &gt;/dev/null 2&gt;&amp;1 || "$PLUTIL" -insert max-threads -string 7 "$VP" &gt;/dev/null 2&gt;&amp;1 || true
+	chmod 0644 "$VP" 2&gt;/dev/null || true
+	chown mobile:mobile "$VP" 2&gt;/dev/null || true
+	echo "jbreg: VideoProcessing: $("$PLUTIL" -p "$VP" 2&gt;/dev/null | tr '\n' ' ')"
+else
+	echo "jbreg: VideoProcessing: what is there is what was seeded: no plutil ran"
+fi
+registered=0
+for app in "$JB_APPS"/*.app; do
+	[ -d "$app" ] || continue
+	ok=0
+	for try in 1 2 3 4 5 6 7 8 9 10; do
+		out=$("$UICACHE" -p "$app" 2&gt;&amp;1 || true)
+		echo "jbreg: try $try $app: ${out:-OK}"
+		case "$out" in
+		*Error*|*Unable*|*failed*)
+			sleep 4
+			;;
+		*)
+			echo "jbreg: REGISTERED: $app (try $try)"
+			ok=1
+			registered=$((registered + 1))
+			break
+			;;
+		esac
+	done
+	[ "$ok" = 1 ] || echo "jbreg: NOT REGISTERED after 10 tries: $app"
+done
+echo "jbreg: $registered application(s) registered from $JB_APPS"
+if [ -x "$LS_REBUILD" ]; then
+	"$LS_REBUILD" --app=org.coolstar.SileoStore 2&gt;&amp;1 || true
+	"$LS_REBUILD" --app=com.tigisoftware.Filza 2&gt;&amp;1 || true
+	"$LS_REBUILD" --app=com.hakios.miremote 2&gt;&amp;1 || true
+else
+	echo "jbreg: $LS_REBUILD: not executable: the uicache pass is all"
+fi
+exit 0
+</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StandardOutPath</key>
+	<string>/dev/console</string>
+	<key>StandardErrorPath</key>
+	<string>/dev/console</string>
+</dict>
+</plist>
