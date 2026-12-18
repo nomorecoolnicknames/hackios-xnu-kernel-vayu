@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- a platform binary: not sandboxed, may look at the system it is measuring -->
+	<key>platform-application</key>
+	<true/>
+	<key>com.apple.private.security.no-sandbox</key>
+	<true/>
+
+	<!-- ReplayKit's screen recording, the system recording that replayd performs, and the
+	     TCC services the harness touches when it writes the file into the photo library -->
+	<key>com.apple.private.replaykit.screenrecording</key>
+	<true/>
+	<key>com.apple.private.replaykit.allow-system-recording</key>
+	<true/>
+	<key>com.apple.private.tcc.allow</key>
+	<array>
+		<string>kTCCServiceScreenCapture</string>
+		<string>kTCCServicePhotos</string>
+	</array>
+
+	<!-- the video codecs this tool is about are in the system's VideoCodecs directory and are
+	     not delivered as assets; these are the only asset families it may reach -->
+	<key>com.apple.private.assets.accessible-asset-types</key>
+	<array>
+		<string>com.apple.MobileAsset.VideoToolbox</string>
+		<string>com.apple.MobileAsset.VideoProcessing</string>
+	</array>
+</dict>
+</plist>
