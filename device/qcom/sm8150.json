@@ -1,0 +1,21 @@
+{
+  "family": "sm8xxx",
+  "soc": "sm8150",
+  "marketing_name": "Qualcomm Snapdragon 855 / 855+ / 860",
+  "gpu": "Adreno 640",
+  "cpus": 8,
+  "default_defconfig": "qcom_generic",
+  "bootargs": [
+    "-v",
+    "console_screen=1",
+    "console_scale=2",
+    "launchd_unsecure_cache=1",
+    "cpufreq=1",
+    "ufs=2",
+    "bootcpu=7",
+    "vtimer_intid=19",
+    "thermal=2",
+    "th_trip=800",
+    "th_clear=740"
+  ]
+}
