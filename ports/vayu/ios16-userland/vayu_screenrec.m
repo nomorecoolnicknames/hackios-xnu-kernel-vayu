@@ -761,11 +761,152 @@ vayu_usage(void)
 }
 
 /* the command itself, with the arguments that follow it; the caller has dropped privileges */
+
+/* ---- vtraw: direct VideoToolbox VTCompressionSessionCreate + AVAssetWriter passthrough ---- */
+struct vayu_vtraw_ctx {
+	AVAssetWriter *writer;
+	AVAssetWriterInput *input;
+	int encoded_frames;
+	unsigned long long encoded_bytes;
+	bool writer_started;
+	bool failed;
+};
+
+static void
+vayu_vtraw_cb(void *refcon, void *source_refcon, OSStatus status, VTEncodeInfoFlags flags,
+    CMSampleBufferRef sample)
+{
+	struct vayu_vtraw_ctx *ctx = (struct vayu_vtraw_ctx *)refcon;
+	(void)source_refcon;
+	(void)flags;
+	if (status != noErr || sample == NULL) {
+		if (!ctx->failed) {
+			vayu_say("vtraw cb: status=%d sample=%p", (int)status, (void *)sample);
+			ctx->failed = true;
+		}
+		return;
+	}
+	ctx->encoded_frames++;
+	CMBlockBufferRef bb = CMSampleBufferGetDataBuffer(sample);
+	if (bb != NULL) {
+		ctx->encoded_bytes += (unsigned long long)CMBlockBufferGetDataLength(bb);
+	}
+	if (ctx->writer != nil && !ctx->writer_started) {
+		CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sample);
+		ctx->input = [[AVAssetWriterInput alloc] initWithMediaType:AVMediaTypeVideo
+		    outputSettings:nil sourceFormatHint:fmt];
+		ctx->input.expectsMediaDataInRealTime = NO;
+		if ([ctx->writer canAddInput:ctx->input]) {
+			[ctx->writer addInput:ctx->input];
+			if ([ctx->writer startWriting]) {
+				[ctx->writer startSessionAtSourceTime:kCMTimeZero];
+				ctx->writer_started = true;
+			} else {
+				vayu_say("vtraw passthrough writer startWriting failed: %s",
+				    [[ctx->writer.error description] UTF8String]);
+			}
+		}
+	}
+	if (ctx->writer_started && ctx->input != nil && ctx->input.readyForMoreMediaData) {
+		[ctx->input appendSampleBuffer:sample];
+	}
+}
+
+static int
+vayu_vtraw_command(const char *output)
+{
+	const CMVideoCodecType codecs[2] = { kCMVideoCodecType_HEVC, kCMVideoCodecType_H264 };
+	const char *names[2] = { "hvc1", "avc1" };
+	NSDictionary *pb_attrs = @{
+		(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+		(__bridge NSString *)kCVPixelBufferWidthKey: @(VAYU_WIDTH),
+		(__bridge NSString *)kCVPixelBufferHeightKey: @(VAYU_HEIGHT),
+	};
+	NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:output]];
+
+	for (int i = 0; i < 2; i++) {
+		VTCompressionSessionRef sess = NULL;
+		struct vayu_vtraw_ctx ctx = { 0 };
+		NSError *werr = nil;
+		[[NSFileManager defaultManager] removeItemAtURL:url error:NULL];
+		ctx.writer = [[AVAssetWriter alloc] initWithURL:url fileType:AVFileTypeMPEG4 error:&werr];
+		if (ctx.writer == nil) {
+			vayu_say("vtraw %s: AVAssetWriter init error: %s", names[i],
+			    werr ? [[werr description] UTF8String] : "nil");
+		}
+		NSMutableDictionary *enc_spec = [NSMutableDictionary dictionary];
+		enc_spec[@"EnableHardwareAcceleratedVideoEncoder"] = @NO;
+		enc_spec[@"RequireHardwareAcceleratedVideoEncoder"] = @NO;
+		if (codecs[i] == kCMVideoCodecType_HEVC) {
+			enc_spec[@"EncoderID"] = @"com.apple.videotoolbox.videoencoder.hevc.vcp.sw";
+		}
+		OSStatus st = VTCompressionSessionCreate(kCFAllocatorDefault, VAYU_WIDTH, VAYU_HEIGHT,
+		    codecs[i], (__bridge CFDictionaryRef)enc_spec, (__bridge CFDictionaryRef)pb_attrs, NULL, vayu_vtraw_cb, &ctx, &sess);
+		if (st != noErr) {
+			/* Retry without explicit EncoderID in case system registered under another ID */
+			[enc_spec removeObjectForKey:@"EncoderID"];
+			st = VTCompressionSessionCreate(kCFAllocatorDefault, VAYU_WIDTH, VAYU_HEIGHT,
+			    codecs[i], (__bridge CFDictionaryRef)enc_spec, (__bridge CFDictionaryRef)pb_attrs, NULL, vayu_vtraw_cb, &ctx, &sess);
+		}
+		vayu_say("vtraw %s: VTCompressionSessionCreate -> %d (sess=%p)", names[i], (int)st, (void *)sess);
+		if (st != noErr || sess == NULL) {
+			continue;
+		}
+		CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+		int nframes = 60;
+		for (int f = 0; f < nframes; f++) {
+			CVPixelBufferRef px = NULL;
+			if (CVPixelBufferCreate(kCFAllocatorDefault, VAYU_WIDTH, VAYU_HEIGHT,
+			    kCVPixelFormatType_32BGRA, (__bridge CFDictionaryRef)pb_attrs, &px) != kCVReturnSuccess) {
+				break;
+			}
+			vayu_fill_frame(px, f);
+			OSStatus est = VTCompressionSessionEncodeFrame(sess, px, CMTimeMake(f, VAYU_FRAME_RATE),
+			    CMTimeMake(1, VAYU_FRAME_RATE), NULL, NULL, NULL);
+			CVPixelBufferRelease(px);
+			if (est != noErr) {
+				vayu_say("vtraw %s: EncodeFrame(%d) -> %d", names[i], f, (int)est);
+				break;
+			}
+		}
+		OSStatus cst = VTCompressionSessionCompleteFrames(sess, kCMTimeInvalid);
+		VTCompressionSessionInvalidate(sess);
+		CFRelease(sess);
+		double dt = CFAbsoluteTimeGetCurrent() - t0;
+		vayu_say("vtraw %s: complete=%d encoded=%d frames bytes=%llu elapsed=%.2fs (%.1f fps) writer_started=%d",
+		    names[i], (int)cst, ctx.encoded_frames, ctx.encoded_bytes, dt,
+		    dt > 0 ? ctx.encoded_frames / dt : 0.0, ctx.writer_started ? 1 : 0);
+		if (ctx.writer_started) {
+			[ctx.input markAsFinished];
+			dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+			[ctx.writer finishWritingWithCompletionHandler:^{ dispatch_semaphore_signal(sem); }];
+			dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
+			unsigned long long fsz = 0;
+			bool has_moov = false;
+			int natoms = 0;
+			vayu_inspect_movie(output, &fsz, &has_moov, &natoms);
+			vayu_say("vtraw %s: MP4 status=%ld size=%llu moov=%d atoms=%d",
+			    names[i], (long)ctx.writer.status, fsz, has_moov ? 1 : 0, natoms);
+			if (ctx.writer.status == AVAssetWriterStatusCompleted && has_moov) {
+				return 0;
+			}
+		}
+	}
+	return 1;
+}
+
 static int
 vayu_run(const char *command, int argument, int argc, char **argv)
 {
 	if (strcmp(command, "list") == 0) {
 		return vayu_list_command();
+	}
+	if (strcmp(command, "vtraw") == 0) {
+		const char *output = (argument < argc) ? argv[argument] : "/private/var/mobile/Media/vayu-vtraw.mp4";
+		alarm(180);
+		int vtr = vayu_vtraw_command(output);
+		alarm(0);
+		return vtr;
 	}
 	if (strcmp(command, "vt") == 0) {
 		const char *output = argument < argc ? argv[argument] : "out.mp4";
@@ -825,7 +966,7 @@ main(int argc, char **argv)
 		return 2;
 	}
 	command = argv[argument++];
-	if (strcmp(command, "list") != 0 && strcmp(command, "vt") != 0 && strcmp(command, "replay") != 0) {
+	if (strcmp(command, "list") != 0 && strcmp(command, "vt") != 0 && strcmp(command, "vtraw") != 0 && strcmp(command, "replay") != 0) {
 		vayu_say("unknown command %s", command);
 		vayu_usage();
 		return 2;

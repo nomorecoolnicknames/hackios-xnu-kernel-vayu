@@ -403,11 +403,8 @@ vayu_register_hevc(void)
 		vayu_log("HEVC: %s is already registered in this process; nothing to add", VAYU_HEVC_ID);
 		return;
 	}
-	if (access(VAYU_HEVC_CODEC, F_OK) != 0) {
-		vayu_log("HEVC: %s is not in this image (%s); the H.264 scan follows", VAYU_HEVC_CODEC,
-		    strerror(errno));
-		return;
-	}
+	/* f32d: VCPHEVC.videocodec lives inside dyld_shared_cache on iOS 16.5 & iOS 27
+	 * (access()/stat() returns ENOENT while dlopen() loads it cleanly!). Try dlopen() directly. */
 	if (vayu_register_encoder('hvc1', VAYU_HEVC_CODEC, VAYU_HEVC_CREATE, identifier, name, "HEVC")) {
 		vayu_log("HEVC: the software encoder of VCPHEVC.videocodec is registered for 'hvc1', in "
 		    "this process's VideoToolbox registry, so it is visible to the dyld shared cache's "
@@ -728,29 +725,21 @@ vayu_compression_session_create(CFAllocatorRef allocator, int32_t width, int32_t
 static uint32_t *
 vayu_island_allocate(void)
 {
-	uint32_t *island;
+	void *page;
 
 	if (vayu_page_size == 0) {
 		vayu_page_size = (size_t)getpagesize();
 	}
-	if (vayu_island_page == NULL) {
-		void *page = mmap(NULL, vayu_page_size, PROT_READ | PROT_WRITE,
-		    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-
-		if (page == MAP_FAILED) {
-			vayu_log("patch: mmap for the island page: %s", strerror(errno));
-			return NULL;
-		}
-		vayu_island_page = (uint32_t *)page;
-		vayu_island_used = 0;
-	}
-	if (vayu_island_used + VMG_PATCH_BYTES * 2 > vayu_page_size) {
-		vayu_log("patch: the island page is full");
+	/* Fresh RW page per hook so sealing island #1 RX never SIGBUSes island #2 (f32b fix). */
+	page = mmap(NULL, vayu_page_size, PROT_READ | PROT_WRITE,
+	    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (page == MAP_FAILED) {
+		vayu_log("patch: mmap for the island page: %s", strerror(errno));
 		return NULL;
 	}
-	island = (uint32_t *)((uint8_t *)vayu_island_page + vayu_island_used);
-	vayu_island_used += VMG_PATCH_BYTES * 2;	/* island + its literal, 32 bytes */
-	return island;
+	vayu_island_page = (uint32_t *)page;
+	vayu_island_used = VMG_PATCH_BYTES * 2;
+	return (uint32_t *)page;
 }
 
 /* the island has to be executable before anything can branch to it */
@@ -813,11 +802,11 @@ vayu_page_writable(void *address, size_t length)
 	end = ((uintptr_t)address + length + vayu_page_size - 1) & ~(uintptr_t)(vayu_page_size - 1);
 	result = vm_protect(mach_task_self(), (vm_address_t)page,
 	    (vm_size_t)(end - page), FALSE,
-	    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE | VM_PROT_COPY);
+	    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
 	if (result != KERN_SUCCESS) {
 		result = vm_protect(mach_task_self(), (vm_address_t)page,
 		    (vm_size_t)(end - page), FALSE,
-		    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
+		    VM_PROT_READ | VM_PROT_WRITE);
 	}
 	if (result != KERN_SUCCESS) {
 		if (mprotect((void *)page, end - page, PROT_READ | PROT_WRITE | PROT_EXEC) == 0) {
