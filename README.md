@@ -1,3 +1,30 @@
+# HakiOS — POCO X3 Pro (`vayu`, SM8150) Fork
+
+This repository is the POCO X3 Pro (`vayu`, Qualcomm Snapdragon 860 / SM8150, Adreno 640) fork of
+[oosexgang/hakios-xnu-kernel](https://github.com/oosexgang/hakios-xnu-kernel), organized to match
+upstream HakiOS conventions:
+
+- **`common`** (default branch): synced with upstream `oosexgang/hakios-xnu-kernel:common` (Darwin 26/27,
+  `xnu-12377`, Arcturus Engine, HakiOS OpenCore/OpenDuet), plus `device/xiaomi/vayu/`, `device/qcom/sm8150.json`,
+  and consolidated `ports/vayu/` sources/patches through **`f30`**.
+- **`vayu`**: classic `XNU 8796` tree (iOS 16.5 + macOS 13.4 + `tools/mesa/air` `f26` + `ports/vayu/` through **`f30`**).
+- **Device package & userland apps/shims (`MiRemote.app` v2.8.0, `board.dts`, UEFI, full 3-OS hardware matrix):**
+  [nomorecoolnicknames/hakios-sm8150](https://github.com/nomorecoolnicknames/hakios-sm8150).
+
+### POCO X3 Pro (`vayu`) Live Hardware Highlights (`f28` flashed Tri-Boot 2.9 + `f29`/`f30`)
+
+- **Tri-Boot 2.9 (`sde49` / `sda34` / `sda35`)**: boots **iOS 16.5**, **iOS 27**, and **macOS 13.4** from UFS 3.1.
+- **iOS 16.5 (live on hardware):** 120.0 Hz VSYNC + NT36672C SPI touch, Adreno 640, WCN3990 Wi-Fi/BT/AWDL/Hotspot,
+  MPSS LTE + IPA v4 mobile data, ADSP speakers/mic, PM8150B 900 mA charging + LRA haptics, IMX582/S5K3T2/OV8856 cameras,
+  Goodix GF3626 Touch ID TA, and native **`/dev/vayu-ir`** 1.92 MHz SPI IR blaster + **MiRemote.app v2.8.0**.
+- **iOS 27 (live on hardware):** 120.0 Hz VSYNC, Adreno 640 Metal shaders (100% A640-capable across 14 `.metallib`s,
+  11.3x NEON shadow merge), `vayu_calm27=1` thermal control (`68.4 C`), live `/dev/vayu-ir` IR blaster,
+  WCN3990 Bluetooth 5.1 (`step 9/9`), `SweetBattery` + PM8150B LRA haptics, plus `f30` `STARTUP(EARLY_BOOT)` `vayu_surface_pool` fix.
+- **macOS 13.4 (live on hardware):** UFS 3.1 + HFS+ clean unmount, 120 Hz + Adreno 640 (`257 MHz` idle, `49.6 C`),
+  native `bluetoothd` (`PowerState:1 managerState:5`), Wi-Fi, audio, charging.
+
+---
+
 # HakiOS kernel
 
 Apple's XNU kernel (`xnu-12377.121.6`, Darwin 26 and 27) made to boot on Qualcomm phones and in QEMU.
