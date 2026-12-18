@@ -1,25 +1,31 @@
 /*
- * libhakios-replay.dylib: the software encoder that replayd never registers, and the properties
- * that a software encoder cannot answer.
+ * libhakios-replay.dylib: the software encoder that replayd never registers, the properties that a
+ * software encoder cannot answer, and the f33 iOS 27 session-creation retry that makes native tap-
+ * to-record work.
  *
  * The measurement this file exists for, on vayu (SM8150, iOS 27 24A446 and iOS 16.5 20F66): replayd
  * and Control Center's RPControlCenterModuleHQLR start, RPScreenRecorder reports itself available,
- * the recording is asked for, and VideoToolbox answers OSStatus -12100 (kVTPropertyNotSupportedErr)
- * or -12908 (kVTCouldNotFindVideoEncoderErr). There are three separate causes and this library has
- * one answer for each:
+ * the recording is asked for, and VideoToolbox answers OSStatus -12100 (kVTPropertyNotSupportedErr),
+ * -12908 (kVTCouldNotFindVideoEncoderErr), or on iOS 27 -12912 (kVTVideoEncoderMalfunctionErr).
+ * There are four separate causes and this library has one answer for each:
  *
  *  1. No software HEVC encoder is registered in this process. Apple ships one -- inside
  *     /System/Library/VideoCodecs/VCPHEVC.videocodec, the same codec that decodes every HEIC picture
  *     -- and mediaserverd registers it for itself (src/inject_media.c:408-442, for the camera's
  *     HEIF stills). VCPHEVCRegisterEncoder, the codec's own "register me" entry, is an empty
- *     function. So it is registered here with VTRegisterVideoEncoderWithInfo, as hardware=false.
+ *     function. So it is registered here with VTRegisterVideoEncoderWithInfo, whose info dictionary
+ *     explicitly says kVTVideoEncoderList_IsHardwareAccelerated = kCFBooleanFalse,
+ *     kVTVideoEncoderList_EncoderID = com.apple.videotoolbox.videoencoder.hevc.vcp,
+ *     kVTVideoEncoderList_CodecType = 'hvc1', and kVTVideoEncoderList_EncoderName = "<name>".
  *
  *     Why this reaches everybody: the registry VTRegisterVideoEncoderWithInfo writes is a global
  *     *in-process* list, not a per-image one. Code in the dyld shared cache (AVFoundation's
  *     FigAssetWriter, VideoToolbox's own session creation) and code in a standalone executable
- *     (/usr/libexec/replayd, vayu_screenrec) read the same list. That is why this mechanism is the
- *     one that matters: it needs no interposing and no patching to be seen by either kind of caller.
- *     The constructor checks the result by asking VTCopyVideoEncoderList() and logs what came back.
+ *     (/usr/libexec/replayd, vayu_screenrec, mediaplaybackd, ReplayKitAngel) read the same list.
+ *     That is why this mechanism is the one that matters: it needs no interposing and no patching
+ *     to be seen by either kind of caller. The constructor checks the result by asking
+ *     VTCopyVideoEncoderList() and captures the ID VideoToolbox actually lists (on iOS 27 that can
+ *     be "anon-5", not the ID string we passed in) for the explicit-EncoderID retry.
  *
  *  2. VCPHEVC runs on one thread unless com.apple.VideoProcessing says otherwise. The shipped
  *     plist has threading=auto, max-threads=7 (in/com.apple.VideoProcessing.plist); the codec reads
@@ -30,16 +36,27 @@
  *
  *  3. replayd / AVAssetWriter ask for properties that only a hardware encoder can answer
  *     (RequireHardwareAcceleratedVideoEncoder, RealTime, ProfileLevel, ...) and for 'avc1', for
- *     which iOS on this phone has no software encoder at all. So two hooks:
+ *     which iOS on this phone has no software encoder at all. f33's critical fix: on iOS 27,
+ *     *removing* EnableHardwareAcceleratedVideoEncoder was wrong -- with the key absent,
+ *     VideoToolbox tried the non-existent AppleH16/AVE hardware path and returned -12912. The
+ *     sanitized specification therefore ALWAYS contains
+ *     EnableHardwareAcceleratedVideoEncoder = kCFBooleanFalse (inserted if absent, overwritten if
+ *     true, NEVER stripped), strips RequireHardwareAcceleratedVideoEncoder and the other
+ *     hardware-only tuning keys.
  *
- *       - VTCompressionSessionCreate is patched: hardware-only keys are removed from the encoder
- *         specification before the call goes through, and if an 'avc1' session still fails with
- *         -12908/-12100/-12902 the creation is retried as 'hvc1' (VCPHEVC), which is what
- *         vayu_replay_hevc_fallback is for.
- *       - VTSessionSetProperty is patched: -12100 on a *software* session for a hardware-only
- *         tuning key is reported as success, and logged. Memory, invalid-session, parameter and
- *         malfunction errors are never touched (vayu_replay_should_soften_status in the policy
- *         header owns that rule, and the host test proves it).
+ *  4. If a session creation still fails with -12912 / -12908 / -12902, the create hook retries:
+ *       - 'hvc1' as 'hvc1', or 'avc1' as 'hvc1' (the latter only when vayu_replay_hevc_fallback=1),
+ *       - with kVTVideoEncoderSpecification_EncoderID set to the software EncoderID captured from
+ *         VTCopyVideoEncoderList (falling back to com.apple.videotoolbox.videoencoder.hevc.vcp),
+ *       - and with BOTH EnableHardwareAcceleratedVideoEncoder and
+ *         RequireHardwareAcceleratedVideoEncoder explicitly set to kCFBooleanFalse.
+ *     Every attempt logs its exact OSStatus, codec FourCC, pixel format, width x height and every
+ *     encoder-spec key/value before and after the call.
+ *
+ *     VTSessionSetProperty is patched as well: -12100 on a *software* session for a hardware-only
+ *     tuning key is reported as success, and logged. Memory, invalid-session, parameter and
+ *     malfunction errors are never touched (vayu_replay_should_soften_status in the policy header
+ *     owns that rule, and the host test proves it).
  *
  * How the hooks are installed, and why not __DATA,__interpose. These two functions live in the dyld
  * shared cache, so an interpose would only be seen by callers *outside* the cache -- replayd's own
@@ -51,11 +68,23 @@
  * one 64-bit address, 32 bytes). Calling the island runs the real prologue and continues the real
  * function.
  *
+ * Alternate entry points: the constructor probes for VTCompressionSessionCreateWithOptions and
+ * FigCompressionSessionCreate at run time and logs whether they exist, but deliberately does NOT
+ * patch them -- their argument lists are not declared by the SDK and a guessed hook could corrupt a
+ * caller's stack. The software-encoder registration is process-wide and is seen by every entry
+ * point; the explicit EncoderID retry applies to VTCompressionSessionCreate, which is the entry
+ * point replayd and AVAssetWriter use on both iOS 16.5 and iOS 27.
+ *
  * Every one of these costs something, so all of it is behind vayu_replay_enc=1, default 0. With the
  * switch off this constructor returns before it opens a file, writes a preference, loads a codec or
  * touches a page: the library is inert. The boot-arg is read into char args[8192] -- iOS 27's
  * kern.bootargs is ~3.9 KB, so the 1024-byte buffer the earlier libraries used would lose the
- * switch entirely.
+ * switch entirely. The library is safe in replayd, videocodecd, mediaserverd, mediaplaybackd,
+ * ReplayKitAngel, SpringBoard and vayu_screenrec: all registry/CF calls are checked, and nothing is
+ * written unless every guard passes.
+ *
+ * Control Center's ModuleConfiguration.plist seed (the native Screen Recording tile) lives in the
+ * pure-C vayu_cc_config.h, not here.
  *
  * Build (macbuild, clang, iOS SDK):
  *   clang -arch arm64 -arch arm64e -dynamiclib -fobjc-arc -fmodules \
@@ -105,6 +134,9 @@
 #define VAYU_HEVC_ID		"com.apple.videotoolbox.videoencoder.hevc.vcp"
 #define VAYU_H264_ID		"com.apple.videotoolbox.videoencoder.h264.vcp"
 #define VAYU_SESSION_SLOTS	64
+#define VAYU_ENABLE_HW_KEY	"EnableHardwareAcceleratedVideoEncoder"
+#define VAYU_REQUIRE_HW_KEY	"RequireHardwareAcceleratedVideoEncoder"
+#define VAYU_ENCODER_ID_MAX	256
 
 /* VTRegisterVideoEncoderWithInfo is SPI: no header declares it, so it is found by name at run time
  * and never linked against (a link would make the library fail to load on an OS without it). */
@@ -127,10 +159,13 @@ static struct vayu_replay_cfg vayu_cfg;
 static int vayu_log_file = -1;
 static int vayu_log_console = -1;
 
+/* The EncoderID VideoToolbox actually listed for our software 'hvc1' encoder after registration
+ * (on iOS 27 this can be "anon-5"). Empty means "use VAYU_HEVC_ID", see vayu_software_encoder_id(). */
+static char vayu_software_id[VAYU_ENCODER_ID_MAX];
+
 static size_t vayu_page_size;
 static uintptr_t vayu_own_image;
 static uint32_t *vayu_island_page;
-static size_t vayu_island_used;
 
 static vayu_compression_create_fn vayu_original_create;
 static vayu_session_set_property_fn vayu_original_set_property;
@@ -340,6 +375,14 @@ vayu_log_encoder_list(void)
 /*
  * Load a codec bundle, take its create function by name, and register it. The bundle is never
  * dlclose'd: the function pointer VideoToolbox now holds points into it.
+ *
+ * The info dictionary deliberately carries all four keys iOS 27 VideoToolbox reads:
+ *   kVTVideoEncoderList_EncoderID            = identifier
+ *   kVTVideoEncoderList_EncoderName          = human-readable name
+ *   kVTVideoEncoderList_IsHardwareAccelerated = kCFBooleanFalse  (explicit software!)
+ *   kVTVideoEncoderList_CodecType            = codec FourCC as CFNumber
+ * Without the explicit IsHardwareAccelerated=false iOS 27 lists the encoder as hardware=? and a
+ * session with no EncoderID keeps choosing the absent AppleH16 hardware path.
  */
 static bool
 vayu_register_encoder(uint32_t codec, const char *bundle, const char *symbol, CFStringRef identifier,
@@ -347,11 +390,13 @@ vayu_register_encoder(uint32_t codec, const char *bundle, const char *symbol, CF
 {
 	void *codec_handle, *video_toolbox, *create;
 	vayu_register_encoder_fn register_encoder;
-	char identifier_text[128], codec_text[8];
+	char identifier_text[128], codec_text[8], name_text[128];
 	CFDictionaryRef info;
+	CFNumberRef codec_number;
+	int32_t codec_value = (int32_t)codec;
 	int32_t status;
-	const void *keys[3];
-	const void *values[3];
+	const void *keys[4];
+	const void *values[4];
 
 	codec_handle = dlopen(bundle, RTLD_NOW | RTLD_LOCAL);
 	if (codec_handle == NULL) {
@@ -368,24 +413,36 @@ vayu_register_encoder(uint32_t codec, const char *bundle, const char *symbol, CF
 		    "VideoToolbox does not export VTRegisterVideoEncoderWithInfo");
 		return false;
 	}
+	codec_number = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &codec_value);
+	if (codec_number == NULL) {
+		vayu_log("%s: no CFNumber for codec '%s'; not registered", what,
+		    vayu_fourcc(codec, codec_text));
+		return false;
+	}
 	keys[0] = kVTVideoEncoderList_EncoderID;
 	keys[1] = kVTVideoEncoderList_EncoderName;
 	keys[2] = kVTVideoEncoderList_IsHardwareAccelerated;
+	keys[3] = kVTVideoEncoderList_CodecType;
 	values[0] = identifier;
 	values[1] = name;
 	values[2] = kCFBooleanFalse;
-	info = CFDictionaryCreate(kCFAllocatorDefault, keys, values, 3, &kCFTypeDictionaryKeyCallBacks,
+	values[3] = codec_number;
+	info = CFDictionaryCreate(kCFAllocatorDefault, keys, values, 4, &kCFTypeDictionaryKeyCallBacks,
 	    &kCFTypeDictionaryValueCallBacks);
 	if (info == NULL) {
+		CFRelease(codec_number);
 		vayu_log("%s: no dictionary for the encoder info", what);
 		return false;
 	}
 	status = register_encoder(codec, info, create);
 	CFRelease(info);
-	vayu_log("%s: VTRegisterVideoEncoderWithInfo('%s', %s, %s) -> %d", what,
+	CFRelease(codec_number);
+	vayu_log("%s: VTRegisterVideoEncoderWithInfo('%s', id=%s, name=\"%s\", "
+	    "IsHardwareAccelerated=false, CodecType='%s', create=%s) -> %d", what,
 	    vayu_fourcc(codec, codec_text),
-	    vayu_cftext((CFTypeRef)identifier, identifier_text, sizeof(identifier_text)), symbol,
-	    (int)status);
+	    vayu_cftext((CFTypeRef)identifier, identifier_text, sizeof(identifier_text)),
+	    vayu_cftext((CFTypeRef)name, name_text, sizeof(name_text)),
+	    codec_text, symbol, (int)status);
 	return status == 0;
 }
 
@@ -405,10 +462,162 @@ vayu_register_hevc(void)
 	}
 	/* f32d: VCPHEVC.videocodec lives inside dyld_shared_cache on iOS 16.5 & iOS 27
 	 * (access()/stat() returns ENOENT while dlopen() loads it cleanly!). Try dlopen() directly. */
-	if (vayu_register_encoder('hvc1', VAYU_HEVC_CODEC, VAYU_HEVC_CREATE, identifier, name, "HEVC")) {
+	if (vayu_register_encoder(VAYU_REPLAY_CODEC_HEVC, VAYU_HEVC_CODEC, VAYU_HEVC_CREATE,
+	    identifier, name, "HEVC")) {
 		vayu_log("HEVC: the software encoder of VCPHEVC.videocodec is registered for 'hvc1', in "
 		    "this process's VideoToolbox registry, so it is visible to the dyld shared cache's "
 		    "AVAssetWriter and to /usr/libexec/replayd alike");
+	}
+}
+
+/* ASCII case-insensitive substring search, for the small encoder-name scoring below. */
+static bool
+vayu_text_contains(const char *haystack, const char *needle)
+{
+	size_t needle_length, i, j;
+
+	if (haystack == NULL || needle == NULL) {
+		return false;
+	}
+	needle_length = strlen(needle);
+	if (needle_length == 0) {
+		return true;
+	}
+	for (i = 0; haystack[i] != '\0'; i++) {
+		for (j = 0; j < needle_length; j++) {
+			char a = haystack[i + j];
+
+			if (a == '\0' ||
+			    vayu_replay_tolower(a) != vayu_replay_tolower(needle[j])) {
+				break;
+			}
+		}
+		if (j == needle_length) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/* The EncoderID to force in kVTVideoEncoderSpecification_EncoderID on a retry. */
+static const char *
+vayu_software_encoder_id(void)
+{
+	return vayu_software_id[0] != '\0' ? vayu_software_id :
+	    VAYU_REPLAY_SOFTWARE_HEVC_ENCODER_ID;
+}
+
+/*
+ * Score one VTCopyVideoEncoderList entry as "our software HEVC encoder". The list contains
+ * Apple's hardware encoders and the dynamically registered VCPHEVC one; on iOS 27 the ID that is
+ * listed can be the anonymous "anon-5" rather than the identifier we passed in, and
+ * IsHardwareAccelerated can be missing ("hardware=?" in f32d). A hardware entry is never chosen.
+ */
+static int
+vayu_software_encoder_score(CFDictionaryRef entry)
+{
+	CFTypeRef codec_value, hardware_value, id_value, name_value;
+	char identifier[128], name[256];
+	int32_t codec = 0;
+	int score = 0;
+
+	if (entry == NULL || CFGetTypeID(entry) != CFDictionaryGetTypeID()) {
+		return -1;
+	}
+	codec_value = CFDictionaryGetValue(entry, kVTVideoEncoderList_CodecType);
+	if (codec_value == NULL || CFGetTypeID(codec_value) != CFNumberGetTypeID() ||
+	    !CFNumberGetValue((CFNumberRef)codec_value, kCFNumberSInt32Type, &codec)) {
+		return -1;
+	}
+	if ((uint32_t)codec != (uint32_t)VAYU_REPLAY_CODEC_HEVC) {
+		return -1;
+	}
+	hardware_value = CFDictionaryGetValue(entry, kVTVideoEncoderList_IsHardwareAccelerated);
+	if (hardware_value != NULL && CFGetTypeID(hardware_value) == CFBooleanGetTypeID()) {
+		if (CFBooleanGetValue((CFBooleanRef)hardware_value)) {
+			return -1;	/* a real hardware encoder: never selected as ours */
+		}
+		score += 50;		/* explicitly hardware=false */
+	}
+	id_value = CFDictionaryGetValue(entry, kVTVideoEncoderList_EncoderID);
+	if (id_value == NULL || CFGetTypeID(id_value) != CFStringGetTypeID() ||
+	    !CFStringGetCString((CFStringRef)id_value, identifier, sizeof(identifier),
+	    kCFStringEncodingUTF8)) {
+		identifier[0] = '\0';
+	}
+	name_value = CFDictionaryGetValue(entry, kVTVideoEncoderList_EncoderName);
+	if (name_value == NULL || CFGetTypeID(name_value) != CFStringGetTypeID() ||
+	    !CFStringGetCString((CFStringRef)name_value, name, sizeof(name),
+	    kCFStringEncodingUTF8)) {
+		name[0] = '\0';
+	}
+	if (strcmp(identifier, VAYU_HEVC_ID) == 0) {
+		score += 500;
+	} else if (strncmp(identifier, "anon-", 5) == 0) {
+		score += 30;
+	}
+	if (vayu_text_contains(name, "VCPHEVC") || vayu_text_contains(name, "software")) {
+		score += 100;
+	}
+	if (vayu_text_contains(name, "Dynamically Registered")) {
+		score += 80;
+	}
+	if (vayu_text_contains(name, "hvc1")) {
+		score += 40;
+	}
+	if (vayu_text_contains(name, "Depth") || vayu_text_contains(name, "Disparity") ||
+	    vayu_text_contains(name, "Muxed") || vayu_text_contains(name, "Alpha")) {
+		score -= 1000;
+	}
+	return score;
+}
+
+/*
+ * After registration, ask VTCopyVideoEncoderList what ID this process actually lists for 'hvc1'
+ * and remember that ID for the explicit-EncoderID retry. On iOS 27 it is often "anon-5".
+ */
+static void
+vayu_capture_software_encoder_id(void)
+{
+	CFArrayRef list = NULL;
+	CFIndex i, count;
+	OSStatus status = VTCopyVideoEncoderList(NULL, &list);
+	int best_score = -1;
+	char best[VAYU_ENCODER_ID_MAX] = "";
+
+	if (status != noErr || list == NULL) {
+		vayu_log("HEVC: VTCopyVideoEncoderList failed (%d); software EncoderID fallback is %s",
+		    (int)status, VAYU_REPLAY_SOFTWARE_HEVC_ENCODER_ID);
+		return;
+	}
+	count = CFArrayGetCount(list);
+	for (i = 0; i < count; i++) {
+		CFDictionaryRef entry = (CFDictionaryRef)CFArrayGetValueAtIndex(list, i);
+		CFTypeRef id_value;
+		char identifier[VAYU_ENCODER_ID_MAX];
+		int score = vayu_software_encoder_score(entry);
+
+		if (score <= best_score || score <= 0) {
+			continue;
+		}
+		id_value = CFDictionaryGetValue(entry, kVTVideoEncoderList_EncoderID);
+		if (id_value == NULL || CFGetTypeID(id_value) != CFStringGetTypeID() ||
+		    !CFStringGetCString((CFStringRef)id_value, identifier,
+		    sizeof(identifier), kCFStringEncodingUTF8) || identifier[0] == '\0') {
+			continue;
+		}
+		best_score = score;
+		snprintf(best, sizeof(best), "%s", identifier);
+	}
+	CFRelease(list);
+	if (best[0] != '\0') {
+		snprintf(vayu_software_id, sizeof(vayu_software_id), "%s", best);
+		vayu_log("HEVC: software EncoderID captured from VTCopyVideoEncoderList: '%s' (score %d); "
+		    "retries will force kVTVideoEncoderSpecification_EncoderID to it", vayu_software_id,
+		    best_score);
+	} else {
+		vayu_log("HEVC: no software 'hvc1' entry matched in VTCopyVideoEncoderList; retries will "
+		    "force EncoderID=%s", VAYU_REPLAY_SOFTWARE_HEVC_ENCODER_ID);
 	}
 }
 
@@ -430,7 +639,10 @@ vayu_scan_video_codecs(void)
 	static const char *const register_symbols[] = {
 		"VCPH264RegisterEncoder",
 	};
-	char bundles[32][256];
+	/* 512 per path, not 256: the directory name plus a NAME_MAX (255) file name is 284, and a
+	 * snprintf() that the compiler cannot prove fits is a -Wformat-truncation warning on the
+	 * real clang build too. 32 bundles x 512 is 16 KB of constructor stack, which is nothing. */
+	char bundles[32][512];
 	unsigned int count = 0, i;
 	size_t j;
 	DIR *directory;
@@ -475,7 +687,8 @@ vayu_scan_video_codecs(void)
 				continue;
 			}
 			vayu_log("H.264: %s presents %s", bundles[i], create_symbols[j]);
-			if (vayu_register_encoder('avc1', bundles[i], create_symbols[j],
+			if (vayu_register_encoder(VAYU_REPLAY_CODEC_H264, bundles[i],
+			    create_symbols[j],
 			    CFSTR(VAYU_H264_ID), CFSTR("H.264 (VCP, software)"), "H.264")) {
 				return;
 			}
@@ -557,59 +770,289 @@ vayu_key_text(CFTypeRef key, char *buffer, size_t size)
 	return buffer;
 }
 
-/*
- * A copy of the encoder specification without the hardware-only keys, or NULL when there is
- * nothing to remove (in which case the caller passes the original through untouched). The keys are
- * selection hints, not stream properties: RequireHardwareAcceleratedVideoEncoder=true is exactly
- * what makes a software-only process fail with -12100 before it ever looks for VCPHEVC.
- */
-static CFMutableDictionaryRef
-vayu_specification_without_hw_only(CFDictionaryRef specification, int *removed)
+/* a CFTypeRef value as readable text for the diagnostic log; never returns NULL */
+static const char *
+vayu_value_text(CFTypeRef value, char *buffer, size_t size)
 {
-	CFMutableDictionaryRef copy = NULL;
-	CFIndex i, count;
-	const void **keys;
-	const void **values;
+	if (value == NULL) {
+		snprintf(buffer, size, "(null)");
+		return buffer;
+	}
+	if (CFGetTypeID(value) == CFBooleanGetTypeID()) {
+		snprintf(buffer, size, "%s", CFBooleanGetValue((CFBooleanRef)value) ? "true" : "false");
+		return buffer;
+	}
+	if (CFGetTypeID(value) == CFStringGetTypeID()) {
+		char text[256];
 
-	*removed = 0;
+		if (CFStringGetCString((CFStringRef)value, text, sizeof(text),
+		    kCFStringEncodingUTF8)) {
+			snprintf(buffer, size, "\"%s\"", text);
+		} else {
+			snprintf(buffer, size, "\"(unprintable string)\"");
+		}
+		return buffer;
+	}
+	if (CFGetTypeID(value) == CFNumberGetTypeID()) {
+		long long number = 0;
+
+		if (CFNumberGetValue((CFNumberRef)value, kCFNumberSInt64Type, &number)) {
+			snprintf(buffer, size, "%lld", number);
+		} else {
+			snprintf(buffer, size, "(unreadable number)");
+		}
+		return buffer;
+	}
+	snprintf(buffer, size, "(CFTypeID %lu)", (unsigned long)CFGetTypeID(value));
+	return buffer;
+}
+
+/* every key/value of an encoder specification, so live debugging shows exactly what is passed */
+static void
+vayu_log_specification(const char *label, CFDictionaryRef specification)
+{
+	CFIndex i, count;
+	const void **keys, **values;
+
 	if (specification == NULL) {
-		return NULL;
+		vayu_log("%s: encoder specification is NULL", label);
+		return;
 	}
 	count = CFDictionaryGetCount(specification);
 	if (count <= 0) {
-		return NULL;
+		vayu_log("%s: encoder specification is empty", label);
+		return;
 	}
 	keys = (const void **)calloc((size_t)count, sizeof(*keys));
 	values = (const void **)calloc((size_t)count, sizeof(*values));
 	if (keys == NULL || values == NULL) {
-		free((void *)keys);	/* the arrays are ours; the const is only for the API */
+		free((void *)keys);
 		free((void *)values);
-		return NULL;
+		vayu_log("%s: encoder specification has %ld key(s) (allocation failed for listing)",
+		    label, (long)count);
+		return;
 	}
 	CFDictionaryGetKeysAndValues(specification, keys, values);
 	for (i = 0; i < count; i++) {
-		char key_text[128];
+		char key_text[128], value_text[320];
 
 		if (keys[i] == NULL || CFGetTypeID(keys[i]) != CFStringGetTypeID()) {
-			continue;
+			snprintf(key_text, sizeof(key_text), "(non-string key)");
+		} else {
+			vayu_key_text(keys[i], key_text, sizeof(key_text));
 		}
-		if (!vayu_replay_is_hw_only_prop(vayu_key_text(keys[i], key_text, sizeof(key_text)))) {
-			continue;
-		}
-		if (copy == NULL) {
-			copy = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, count, specification);
-			if (copy == NULL) {
-				break;
-			}
-		}
-		CFDictionaryRemoveValue(copy, keys[i]);
-		(*removed)++;
-		vayu_log("session: %s removed from the encoder specification (hardware-only, a software "
-		    "encoder cannot answer it)", key_text);
+		vayu_log("%s:   spec[%ld] %s = %s", label, (long)i, key_text,
+		    vayu_value_text(values[i], value_text, sizeof(value_text)));
 	}
 	free((void *)keys);
 	free((void *)values);
+}
+
+/* pixel format from the source-image-buffer attributes, for the attempt log */
+static void
+vayu_pixel_format_text(CFDictionaryRef attributes, char *buffer, size_t size)
+{
+	CFTypeRef format_value;
+	char fourcc[8];
+
+	if (attributes == NULL) {
+		snprintf(buffer, size, "source_attributes=(absent) pixelFormat=(none)");
+		return;
+	}
+	format_value = CFDictionaryGetValue(attributes, kCVPixelBufferPixelFormatTypeKey);
+	if (format_value == NULL || CFGetTypeID(format_value) != CFNumberGetTypeID()) {
+		snprintf(buffer, size, "source_attributes=%ld key(s) pixelFormat=(not set)",
+		    (long)CFDictionaryGetCount(attributes));
+		return;
+	}
+	{
+		int32_t format = 0;
+
+		if (CFNumberGetValue((CFNumberRef)format_value, kCFNumberSInt32Type, &format)) {
+			snprintf(buffer, size, "source_attributes=%ld key(s) pixelFormat=0x%08x '%s'",
+			    (long)CFDictionaryGetCount(attributes), (unsigned int)(uint32_t)format,
+			    vayu_fourcc((uint32_t)format, fourcc));
+		} else {
+			snprintf(buffer, size, "source_attributes=%ld key(s) pixelFormat=(unreadable)",
+			    (long)CFDictionaryGetCount(attributes));
+		}
+	}
+}
+
+/*
+ * f33: build the encoder specification that actually goes to VTCompressionSessionCreate.
+ *
+ *   - EnableHardwareAcceleratedVideoEncoder is ALWAYS present and explicitly kCFBooleanFalse.
+ *     It is never removed: on iOS 27 an absent key makes VideoToolbox attempt the non-existent
+ *     hardware encoder and fail with -12912.  (Old f32 code stripped it -- that was the bug.)
+ *   - RequireHardwareAcceleratedVideoEncoder is stripped (default false; a caller's true must not
+ *     veto the software encoder).  It is counted in *require_removed.
+ *   - every other hardware-only tuning key is stripped and counted in *removed.
+ *   - *old_enable reports what EnableHardwareAcceleratedVideoEncoder was before: 1 true, 0 false,
+ *     -1 absent/unreadable, for the diagnostic log.
+ *
+ * Returns a new mutable dictionary (never NULL on success), or NULL only if CF allocation failed.
+ */
+static CFMutableDictionaryRef
+vayu_specification_sanitized(CFDictionaryRef specification, int *removed, int *require_removed,
+    int *old_enable)
+{
+	CFMutableDictionaryRef copy;
+	CFIndex i, count;
+	const void **keys = NULL, **values = NULL;
+	CFTypeRef previous;
+
+	*removed = 0;
+	*require_removed = 0;
+	*old_enable = -1;
+	count = specification != NULL ? CFDictionaryGetCount(specification) : 0;
+	if (specification != NULL && count > 0) {
+		copy = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, count, specification);
+	} else {
+		copy = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
+		    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	}
+	if (copy == NULL) {
+		return NULL;
+	}
+	previous = CFDictionaryGetValue(copy, CFSTR(VAYU_ENABLE_HW_KEY));
+	if (previous != NULL && CFGetTypeID(previous) == CFBooleanGetTypeID()) {
+		*old_enable = CFBooleanGetValue((CFBooleanRef)previous) ? 1 : 0;
+	}
+	if (specification != NULL && count > 0) {
+		keys = (const void **)calloc((size_t)count, sizeof(*keys));
+		values = (const void **)calloc((size_t)count, sizeof(*values));
+		if (keys == NULL || values == NULL) {
+			free((void *)keys);
+			free((void *)values);
+			vayu_log("session: cannot allocate key list for the encoder specification; "
+			    "only EnableHardwareAcceleratedVideoEncoder=false is applied");
+		} else {
+			CFDictionaryGetKeysAndValues(specification, keys, values);
+			for (i = 0; i < count; i++) {
+				char key_text[128];
+				enum vayu_replay_spec_action action;
+
+				if (keys[i] == NULL ||
+				    CFGetTypeID(keys[i]) != CFStringGetTypeID()) {
+					continue;
+				}
+				vayu_key_text(keys[i], key_text, sizeof(key_text));
+				action = vayu_replay_spec_action_for_key(key_text);
+				if (action == VAYU_REPLAY_SPEC_SET_FALSE) {
+					if (strcmp(key_text, VAYU_ENABLE_HW_KEY) != 0) {
+						/* non-canonical spelling: drop it, the canonical
+						 * key is set to false below */
+						CFDictionaryRemoveValue(copy, keys[i]);
+						(*removed)++;
+						vayu_log("session: %s (non-canonical "
+						    "EnableHardwareAcceleratedVideoEncoder spelling) "
+						    "removed; canonical key forced false", key_text);
+					}
+					continue;
+				}
+				if (action == VAYU_REPLAY_SPEC_REMOVE) {
+					bool is_require = vayu_replay_casecmp(key_text,
+					    VAYU_REQUIRE_HW_KEY) == 0;
+
+					CFDictionaryRemoveValue(copy, keys[i]);
+					(*removed)++;
+					if (is_require) {
+						(*require_removed)++;
+						vayu_log("session: %s removed from the encoder "
+						    "specification (a software encoder must not be "
+						    "required; retry sets it false)", key_text);
+					} else {
+						vayu_log("session: %s removed from the encoder "
+						    "specification (hardware-only, a software "
+						    "encoder cannot answer it)", key_text);
+					}
+				}
+			}
+			free((void *)keys);
+			free((void *)values);
+		}
+	}
+	/* ALWAYS explicit false, inserted if it was absent; never stripped. */
+	CFDictionarySetValue(copy, CFSTR(VAYU_ENABLE_HW_KEY), kCFBooleanFalse);
+	if (*old_enable == 1) {
+		vayu_log("session: EnableHardwareAcceleratedVideoEncoder was true -> forced to false "
+		    "(kept explicitly in the specification, NOT removed)");
+	} else if (*old_enable == 0) {
+		vayu_log("session: EnableHardwareAcceleratedVideoEncoder kept explicitly false "
+		    "(NOT removed)");
+	} else {
+		vayu_log("session: EnableHardwareAcceleratedVideoEncoder inserted explicitly false "
+		    "(was absent; NOT removed, iOS 27 otherwise tries the absent hardware encoder)");
+	}
 	return copy;
+}
+
+/*
+ * f33 retry specification: both hardware flags explicitly false and kVTVideoEncoderSpecification_
+ * EncoderID set to the software encoder ID actually listed by VideoToolbox for our hvc1 encoder.
+ */
+static CFMutableDictionaryRef
+vayu_specification_for_retry(CFDictionaryRef base, const char *encoder_id)
+{
+	CFMutableDictionaryRef retry;
+	CFStringRef identifier;
+
+	if (base == NULL) {
+		retry = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
+		    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	} else {
+		retry = CFDictionaryCreateMutableCopy(kCFAllocatorDefault,
+		    CFDictionaryGetCount(base), base);
+	}
+	if (retry == NULL) {
+		return NULL;
+	}
+	CFDictionarySetValue(retry, CFSTR(VAYU_ENABLE_HW_KEY), kCFBooleanFalse);
+	CFDictionarySetValue(retry, CFSTR(VAYU_REQUIRE_HW_KEY), kCFBooleanFalse);
+	identifier = CFStringCreateWithCString(kCFAllocatorDefault,
+	    encoder_id != NULL ? encoder_id : "", kCFStringEncodingUTF8);
+	if (identifier != NULL) {
+		CFDictionarySetValue(retry, kVTVideoEncoderSpecification_EncoderID, identifier);
+		CFRelease(identifier);
+	} else {
+		vayu_log("session: cannot make CFString for software EncoderID '%s'; retrying with "
+		    "hardware flags false only", encoder_id != NULL ? encoder_id : "(null)");
+	}
+	return retry;
+}
+
+/* one VTCompressionSessionCreate attempt, logged completely before and after the call */
+static OSStatus
+vayu_create_attempt(int attempt, const char *what, CFAllocatorRef allocator, int32_t width,
+    int32_t height, CMVideoCodecType codec_type, CFDictionaryRef specification,
+    CFDictionaryRef source_image_buffer_attributes, CFAllocatorRef compressed_data_allocator,
+    VTCompressionOutputCallback output_callback, void *output_callback_refcon,
+    VTCompressionSessionRef *session_out)
+{
+	char label[96], codec_text[8], pixel_text[192];
+	OSStatus status;
+
+	snprintf(label, sizeof(label), "session: attempt %d (%s)", attempt, what);
+	vayu_pixel_format_text(source_image_buffer_attributes, pixel_text, sizeof(pixel_text));
+	vayu_log("%s: codec='%s' (0x%08x) width=%d height=%d %s encoder_spec=%ld key(s)",
+	    label, vayu_fourcc((uint32_t)codec_type, codec_text), (unsigned int)(uint32_t)codec_type,
+	    (int)width, (int)height, pixel_text,
+	    specification != NULL ? (long)CFDictionaryGetCount(specification) : 0L);
+	vayu_log_specification(label, specification);
+	status = vayu_original_create(allocator, width, height, codec_type, specification,
+	    source_image_buffer_attributes, compressed_data_allocator, output_callback,
+	    output_callback_refcon, session_out);
+	/* *session_out is only read when the call succeeded: on failure the contract does not promise
+	 * VideoToolbox wrote it, and a hook must not read a caller's uninitialised pointer. */
+	if (status == noErr) {
+		vayu_log("%s: VTCompressionSessionCreate -> OSStatus 0 (session=%p)", label,
+		    (void *)(session_out != NULL ? *session_out : NULL));
+	} else {
+		vayu_log("%s: VTCompressionSessionCreate -> OSStatus %d (no session)", label,
+		    (int)status);
+	}
+	return status;
 }
 
 /*
@@ -644,9 +1087,18 @@ vayu_session_set_property(VTSessionRef session, CFStringRef key, CFTypeRef value
 }
 
 /*
- * The create hook. Three things happen here: the hardware-only keys come out of the specification,
- * an 'avc1' request that fails for want of an encoder is retried as 'hvc1', and the session is
- * remembered as software or hardware so that the property hook above can tell.
+ * The create hook (f33).
+ *
+ *  1. Rewrite the encoder specification: EnableHardwareAcceleratedVideoEncoder explicitly false
+ *     (NEVER removed), RequireHardwareAcceleratedVideoEncoder stripped, other hardware-only tuning
+ *     keys stripped.  Log every key/value and the pixel format.
+ *  2. Call VTCompressionSessionCreate; log the exact OSStatus.
+ *  3. On -12912 / -12908 / -12902, ask vayu_replay_retry_plan_for_failure() what to do:
+ *       'hvc1' -> retry 'hvc1' with captured software EncoderID + both flags false;
+ *       'avc1' -> retry 'hvc1' with captured software EncoderID + both flags false (when
+ *       vayu_replay_hevc_fallback=1).
+ *     The retry is logged with its own exact OSStatus.  No second retry is attempted.
+ *  4. Remember the session as software so the property hook above can soften -12100 safely.
  */
 static OSStatus
 vayu_compression_session_create(CFAllocatorRef allocator, int32_t width, int32_t height,
@@ -655,44 +1107,92 @@ vayu_compression_session_create(CFAllocatorRef allocator, int32_t width, int32_t
     VTCompressionOutputCallback output_callback, void *output_callback_refcon,
     VTCompressionSessionRef *session_out)
 {
-	CFMutableDictionaryRef cleaned;
-	CFDictionaryRef specification = encoder_specification;
+	CFMutableDictionaryRef specification;
+	CFMutableDictionaryRef retry_specification = NULL;
 	CFTypeRef hardware = NULL;
-	OSStatus status, retry;
+	OSStatus status;
 	char codec_text[8];
-	int removed = 0, software = 1, fell_back = 0;
+	int removed = 0, require_removed = 0, old_enable = -1;
+	int software = 1, retried = 0, fell_back = 0;
 
 	if (vayu_original_create == NULL) {
 		return -12908;	/* kVTCouldNotFindVideoEncoderErr: no original, no session */
 	}
-	cleaned = vayu_specification_without_hw_only(encoder_specification, &removed);
-	if (cleaned != NULL) {
-		specification = cleaned;
+	specification = vayu_specification_sanitized(encoder_specification, &removed,
+	    &require_removed, &old_enable);
+	if (specification == NULL) {
+		vayu_log("session: no mutable encoder specification (allocation failed); '%s' %dx%d "
+		    "cannot be created", vayu_fourcc((uint32_t)codec_type, codec_text), (int)width,
+		    (int)height);
+		return -12104;	/* kVTAllocationFailedErr */
 	}
-	status = vayu_original_create(allocator, width, height, codec_type, specification,
-	    source_image_buffer_attributes, compressed_data_allocator, output_callback,
-	    output_callback_refcon, session_out);
-	if (vayu_replay_should_fallback_codec((int32_t)status, codec_type == kCMVideoCodecType_H264,
-	    &vayu_cfg)) {
-		vayu_log("session: '%s' %dx%d failed %d; retrying as 'hvc1' (VCPHEVC.videocodec)",
-		    vayu_fourcc(codec_type, codec_text), (int)width, (int)height, (int)status);
-		retry = vayu_original_create(allocator, width, height, kCMVideoCodecType_HEVC, specification,
-		    source_image_buffer_attributes, compressed_data_allocator, output_callback,
-		    output_callback_refcon, session_out);
-		if (retry == noErr) {
-			vayu_log("session: the 'hvc1' retry made the session; the recording can proceed "
-			    "as HEVC");
-			status = retry;
-			fell_back = 1;
-			codec_type = kCMVideoCodecType_HEVC;
+	vayu_fourcc((uint32_t)codec_type, codec_text);
+	vayu_log("session: request codec='%s' %dx%d: spec rewritten (EnableHardware=false%s, "
+	    "Require stripped=%d, total removed=%d, caller spec keys=%ld)", codec_text,
+	    (int)width, (int)height,
+	    old_enable == 1 ? " [was true]" : old_enable == 0 ? " [was false]" : " [was absent]",
+	    require_removed, removed,
+	    encoder_specification != NULL ? (long)CFDictionaryGetCount(encoder_specification) : 0L);
+
+	status = vayu_create_attempt(1, "initial", allocator, width, height, codec_type,
+	    specification, source_image_buffer_attributes, compressed_data_allocator,
+	    output_callback, output_callback_refcon, session_out);
+	if (status == noErr && (session_out == NULL || *session_out == NULL)) {
+		vayu_log("session: attempt 1 returned noErr but session_out is NULL");
+	}
+	if (status != noErr) {
+		struct vayu_replay_retry_plan plan;
+		char failed_codec[8];
+
+		snprintf(failed_codec, sizeof(failed_codec), "%s",
+		    vayu_fourcc((uint32_t)codec_type, codec_text));
+		if (vayu_replay_retry_plan_for_failure(&vayu_cfg, (uint32_t)codec_type,
+		    (int32_t)status, 0, vayu_software_encoder_id(), &plan)) {
+			OSStatus retry;
+
+			vayu_log("session: attempt 1 '%s' failed OSStatus %d; retrying as '%s' with "
+			    "kVTVideoEncoderSpecification_EncoderID='%s', "
+			    "EnableHardwareAcceleratedVideoEncoder=false, "
+			    "RequireHardwareAcceleratedVideoEncoder=false",
+			    failed_codec, (int)status,
+			    vayu_fourcc(plan.codec_type, codec_text), plan.encoder_id);
+			retry_specification = vayu_specification_for_retry(specification,
+			    plan.encoder_id);
+			if (retry_specification == NULL) {
+				vayu_log("session: cannot allocate the retry specification; reporting "
+				    "original OSStatus %d", (int)status);
+			} else {
+				retried = 1;
+				retry = vayu_create_attempt(2, "software-EncoderID retry", allocator,
+				    width, height, (CMVideoCodecType)plan.codec_type,
+				    retry_specification, source_image_buffer_attributes,
+				    compressed_data_allocator, output_callback,
+				    output_callback_refcon, session_out);
+				if (retry == noErr) {
+					status = retry;
+					fell_back = 1;
+					codec_type = (CMVideoCodecType)plan.codec_type;
+					vayu_log("session: attempt 2 succeeded with '%s' and "
+					    "EncoderID='%s'; recording can proceed as HEVC",
+					    vayu_fourcc((uint32_t)codec_type, codec_text),
+					    plan.encoder_id);
+				} else {
+					vayu_log("session: attempt 2 failed OSStatus %d; reporting "
+					    "the original OSStatus %d (codec '%s')", (int)retry,
+					    (int)status, failed_codec);
+					vayu_log_specification("session: failed retry specification",
+					    retry_specification);
+				}
+				CFRelease(retry_specification);
+				retry_specification = NULL;
+			}
 		} else {
-			vayu_log("session: the 'hvc1' retry failed too (%d); reporting the original %d",
-			    (int)retry, (int)status);
+			vayu_log("session: attempt 1 failed OSStatus %d; retry policy says no retry "
+			    "(codec='%s', enc=%d, hevc_fallback=%d)", (int)status, failed_codec,
+			    vayu_cfg.enc, vayu_cfg.hevc_fallback);
 		}
 	}
-	if (cleaned != NULL) {
-		CFRelease(cleaned);
-	}
+	CFRelease(specification);
 	if (status != noErr || session_out == NULL || *session_out == NULL) {
 		return status;
 	}
@@ -704,13 +1204,14 @@ vayu_compression_session_create(CFAllocatorRef allocator, int32_t width, int32_t
 	if (hardware != NULL) {
 		CFRelease(hardware);
 	}
-	if (removed > 0 || fell_back) {
+	if (removed > 0 || retried || fell_back) {
 		software = 1;	/* we changed what was asked for, so the session is ours to soften */
 	}
 	vayu_session_note(*session_out, software);
-	vayu_log("session: '%s' %dx%d created (%s%s)", vayu_fourcc(codec_type, codec_text), (int)width,
-	    (int)height, software ? "software" : "hardware",
-	    removed > 0 ? ", hardware-only keys dropped" : "");
+	vayu_log("session: '%s' %dx%d created (%s%s%s)", vayu_fourcc((uint32_t)codec_type, codec_text),
+	    (int)width, (int)height, software ? "software" : "hardware",
+	    removed > 0 ? ", hardware-only keys dropped" : "",
+	    fell_back ? ", software EncoderID retry succeeded" : "");
 	return status;
 }
 
@@ -738,7 +1239,6 @@ vayu_island_allocate(void)
 		return NULL;
 	}
 	vayu_island_page = (uint32_t *)page;
-	vayu_island_used = VMG_PATCH_BYTES * 2;
 	return (uint32_t *)page;
 }
 
@@ -887,6 +1387,22 @@ vayu_patch_install(const char *symbol, void *hook, void **original)
 	return true;
 }
 
+/* Does this iOS have other VideoToolbox session-create entry points?  Reported, never patched:
+ * their argument lists are not declared by the SDK, and the registry plus the
+ * VTCompressionSessionCreate hook are what fix encoder selection and the software-ID retry. */
+static void
+vayu_probe_alternate_entry_points(void)
+{
+	void *with_options = dlsym(RTLD_DEFAULT, "VTCompressionSessionCreateWithOptions");
+	void *fig_create = dlsym(RTLD_DEFAULT, "FigCompressionSessionCreate");
+
+	vayu_log("probe: VTCompressionSessionCreateWithOptions=%s, FigCompressionSessionCreate=%s; "
+	    "only VTCompressionSessionCreate is prologue-patched (known signature), the software "
+	    "encoder registry is process-wide and covers every entry point",
+	    with_options != NULL ? "present" : "absent",
+	    fig_create != NULL ? "present" : "absent");
+}
+
 /*
  * The hooks are taken through void* and cast to their own types here, so that the engine never has
  * to write through a void** that aliases a function pointer.
@@ -904,7 +1420,7 @@ vayu_install_hooks(void)
 		vayu_original_create = (vayu_compression_create_fn)original;
 	} else {
 		vayu_log("patch: VTCompressionSessionCreate is NOT hooked; the registry alone will have "
-		    "to do (property softening and the 'avc1' retry are off)");
+		    "to do (the explicit-EncoderID retry and property softening are off)");
 	}
 	original = NULL;
 	if (vayu_patch_install("VTSessionSetProperty", (void *)vayu_session_set_property, &original)) {
@@ -950,9 +1466,10 @@ vayu_replay_init(void)
 		return;		/* a process this library does not belong in: not even a log line */
 	}
 	vayu_log_open();
-	vayu_log("armed: %s (pid %d), enc=1 threads=%d hevc_fallback=%d%s%s", program != NULL ?
+	vayu_log("armed: %s (pid %d), enc=1 threads=%d hevc_fallback=%d%s%s; exe=%s", program != NULL ?
 	    program : "?", (int)getpid(), vayu_cfg.threads, vayu_cfg.hevc_fallback,
-	    vayu_cfg.enc_given ? "" : " (default)", vayu_cfg.hevc_fallback_given ? "" : " (default)");
+	    vayu_cfg.enc_given ? "" : " (default)", vayu_cfg.hevc_fallback_given ? "" : " (default)",
+	    program != NULL ? program : "?");
 	if (vayu_cfg.bad_values != 0 || vayu_cfg.unknown != 0) {
 		vayu_log("boot-args: %d value(s) not understood, %d vayu_replay_* key(s) unknown",
 		    vayu_cfg.bad_values, vayu_cfg.unknown);
@@ -963,10 +1480,13 @@ vayu_replay_init(void)
 	}
 	vayu_write_video_processing_preferences(vayu_cfg.threads);
 	vayu_register_hevc();
+	vayu_capture_software_encoder_id();
 	vayu_scan_video_codecs();
+	vayu_probe_alternate_entry_points();
 	vayu_log_encoder_list();
 	vayu_install_hooks();
-	vayu_log("ready: the registry carries the software encoders, and the two patch hooks%s",
+	vayu_log("ready: the registry carries the software encoders (software EncoderID '%s'), and "
+	    "the two patch hooks%s", vayu_software_encoder_id(),
 	    vayu_original_create != NULL && vayu_original_set_property != NULL ? " are in place" :
 	    " are partly or wholly absent (see above)");
 }

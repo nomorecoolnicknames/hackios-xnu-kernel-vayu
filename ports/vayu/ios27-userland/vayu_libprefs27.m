@@ -1,406 +1,374 @@
 /*
- * libhakios-prefs27.dylib (f32) -- Universal arm64+arm64e.v1 Settings shim for iOS 27.
+ * libhakios-prefs27.dylib (f33) -- arm64 / arm64e Settings shim for iOS 27.
  *
- * f32 builds on f31b and changes nothing it proved on vayu. What f31b did on that phone is
- * kept word for word: the ARM64e prologue patch on MGGetBoolAnswer (with its dladdr and own_page
- * guard, vayu_about27_mg_patch=1), the PSSimStatusCache.subscriptionContexts and
- * PSUICoreTelephonySubscriberCache.mobileEquipmentInfoLength swizzles, the
- * PSGAboutDataSource/PSGAboutController @try/@catch, the NSBundle loadAndReturnError:/load/
- * +bundleWithPath: hooks, the unfiltered unique UIViewController.viewDidLoad log and the
- * bootstrap_look_up miss log. It worked: 0 crashes, Cellular gone, Settings and General clean.
+ * WHAT KILLED f32, IN ONE PARAGRAPH
  *
- * What f32 adds is the answer to the one thing that run could not see. Tapping About pushed a
- * blank white SwiftUI page with a back button, AboutSettings.bundle was never loaded, no
- * table-style view controller ever got a viewDidLoad, and the log stopped at "32 of 32"
- * MobileGestalt keys -- three separate blind spots, all of them f31b's:
+ *   The f32f run (vayu_prefs27=1 vayu_about27_fix=1 vayu_about27_native_push=1) stopped logging
+ *   after "mg27-key #4 TouchDelivery120Hz" and Settings went back to the Home Screen.  f32d, the
+ *   same build with vayu_prefs27=0, logged 40 MobileGestalt keys and worked -- and the only
+ *   difference between the two runs is that f32f installed seven ObjC hooks and f32d installed
+ *   none.  So the shim did not die in MobileGestalt: it died in the hook layer, at the first
+ *   bundle load of the launch, which on Preferences happens between the fourth and the fifth MG
+ *   key.
  *
- *  1. Swift's Bundle(url:) and the Settings framework's plugin loading call +[NSBundle
- *     bundleWithURL:], which f31b did not hook. GeneralSettingsUI resolves the About pane through
- *     Settings.PluginLocation ("SS10bundleName______8locationt So8NSBundleC8SettingsE14Plugin
- *     LocationV" in its __swift5_typeref, and the strings "bundleName location" and
- *     "Bundle '%{public}s' in location '%{public}s' does not exist, should apply '%{public}s'
- *     visibility"), so the lookup that decides whether About exists at all walked past us.
- *     f32 logs every Settings/General/About/PreferenceBundles URL it is given.
+ *   Four of those seven hooks were on NSBundle (-load, -loadAndReturnError:, +bundleWithPath:,
+ *   +bundleWithURL:).  Two of them called install_about_hooks() from inside the framework call
+ *   they replaced (f32.m:816, 834), and the UIViewController.viewDidLoad hook called it again on
+ *   every single view controller (f32.m:863) -- and could never finish doing so in Preferences,
+ *   because PSGAboutDataSource and PSGAboutController are not in that process: they arrive with
+ *   AboutSettings.bundle, when About is opened.  install_about_hooks() then took hook_lock and,
+ *   holding it, called class_getInstanceMethod()/class_getClassMethod()/
+ *   method_setImplementation() (f32.m:1495-1549) -- our lock around the objc runtime's global
+ *   lock, taken from *inside* an NSBundle load, i.e. from under CFBundle's own bundle lock, which
+ *   is the lock Foundation's bundle loading holds across the code it calls out to.  It also
+ *   dropped hook_lock around every say_always() (f32.m:1502-1504, 1513-1515, 1524-1526,
+ *   1535-1537), so the "install atomically" it was written to be, it was not.
  *
- *  2. The push itself. SwiftUI's NavigationStack on iOS 27 drives a
- *     _TtGC7SwiftUI32NavigationStackHostingController, and its pushes arrive through
- *     -pushViewController:animated: and -setViewControllers:animated: -- neither of which f31b
- *     hooked, which is why "no new viewDidLoad" was all the run could say about a page that was
- *     definitely being presented. f32 logs the pushed class, its title, its navigationItem's
- *     title, its children and its view's subview/table/label counts, and logs which navigation
- *     controller class did it.
+ *   Preferences loads its PreferenceBundles off the main thread.  One thread inside
+ *   -[NSBundle loadAndReturnError:] -> our hook -> hook_lock -> runtimeLock, the main thread in a
+ *   bundle lookup -> our hook -> hook_lock, and the main thread is also the one that has to answer
+ *   the next MobileGestalt key at that moment.  hook_lock -> runtimeLock on one thread and
+ *   runtimeLock -> hook_lock on the other is a deadlock; the main thread never returns to its run
+ *   loop, the launch watchdog kills Preferences with no crash log and no exception, and the log
+ *   ends exactly where f32f's does: after key #4, before the first viewDidLoad.
  *
- *  3. The MobileGestalt keys asked after the tap. f31b stopped at 32 unique keys and the run had
- *     already used all 32 before General was even drawn, so every key About asked was invisible
- *     (the two "no-service: com.apple.fairplayd..." lines right after GeneralSettingsUI loaded
- *     are libMobileGestalt's own lookup, made while answering a key -- which means a key was
- *     asked at exactly that moment, and f32 will name it). MG_KEYS_MAX is now 64.
+ *   Three more defects in the same layer, all of them fixed here:
+ *    - vayu_about27_measure() called -view on the pushed controller from inside
+ *      -pushViewController:animated: (f32.m:998 via 1044), forcing loadView/viewDidLoad in the
+ *      middle of a navigation transaction.
+ *    - say()/say_always() held state_lock across write(2) (f32.m:199-205, 230-237), so every MG
+ *      answer on every thread queued behind a file write.
+ *    - no orig_* IMP was NULL-checked (f32.m:800, 826, 866, 1385, 1414): a swizzle whose original
+ *      was not captured was a jump to address 0, which is also a silent death with no log line.
  *
- * And then, opt-in and default off, vayu_about27_native_push=1 does something about it: when a
- * push is a blank About hosting controller -- GeneralSettingsUI loaded, AboutSettings.bundle not
- * loaded, a stack at least General -> About deep, a title that says About or a SwiftUI host whose
- * view holds no table, no scroll view and no text -- it loads
- * /System/Library/PreferenceBundles/AboutSettings.bundle, instantiates PSGAboutController (the
- * bundle's own NSPrincipalClass), gives it the rootController/parentController/specifier a
- * Preferences.framework PSListController expects, and replaces the blank controller on the stack
- * with it. Every step of that is inside @try/@catch and every decision it makes is in
- * vayu_prefs27_f32_logic.h, which test_f32_prefs_bt.c exercises on the host: the one thing this
- * file must never do is crash Settings.
+ * WHAT f33 IS
  *
- * BOOT ARGUMENTS -- all default off, read once from kern.bootargs into char args[8192]:
+ *   * Three hooks, not seven, and none of them on NSBundle: -[UIViewController viewDidLoad],
+ *     -[UINavigationController pushViewController:animated:] and -setViewControllers:animated:.
+ *   * The hooks never install anything.  The installer runs once, in the constructor, before any
+ *     hook can be entered, and every original is captured with method_getImplementation() and
+ *     checked for NULL (and for being ours) before anything is replaced.
+ *   * A hook body holds no lock another thread can want while it calls into a framework: the log
+ *     is one write(2) of a stack buffer with no lock at all, and the only mutex in the file (the
+ *     dedup table) is entered with pthread_mutex_trylock() around pure memory work.
+ *   * Each hook has its own _Thread_local re-entrancy guard; a nested entry forwards to the
+ *     original and returns without logging, installing or allocating.
+ *   * Every hook body is wrapped in @try/@catch, and every UIKit object it touches is checked.
+ *   * A push only logs and arms a 600 ms recheck (dispatch_after_f: no blocks, nothing captured).
+ *     Nothing touches UIKit while a UIKit call is on the stack.
+ *   * At 600 ms, if an About pane was pushed and is still blank: native first -- load
+ *     /System/Library/PreferenceBundles/AboutSettings.bundle and place its PSGAboutController --
+ *     and if that does not produce a filled pane, draw a UITableViewStyleInsetGrouped inside the
+ *     pushed About view controller with facts read from the running kernel (sysctlbyname, uname,
+ *     UIDevice, statfs("/"), getifaddrs en0).  No placeholders, no fake strings: a fact that
+ *     cannot be read is not a row.
+ *
+ * BOOT ARGUMENTS -- all default off, read once from kern.bootargs into char bootargs[8192]:
  *
  *   vayu_prefs27=1                  the shim itself; nothing below happens without it
- *   vayu_about27_fix=1              the About panes' exceptions and the f32 diagnostics. Needs
- *                                   the gate; when the gate is set and this is absent it stays
- *                                   on, which is exactly what f31b ran as about=1. =0 turns it
- *                                   off.
+ *   vayu_about27_fix=1              the About diagnostics and the 600 ms fill.  Needs the gate;
+ *                                   absent (with the gate on) means on; =0 turns it off.
  *   vayu_about27_mg_patch=1         the MGGetBoolAnswer prologue patch, independent of the gate
- *                                   (it answers a different question, and a run with only this
- *                                   one is what told f31 that the interpose was not being called)
- *   vayu_about27_native_push=1      replace a blank About host with PSGAboutController; needs the
- *                                   about fix on as well
+ *                                   (f31's argument, kept: it answers a different question, and a
+ *                                   run with only this one is how we know the interpose never ran)
+ *   vayu_about27_native_push=1      the PSGAboutController-then-table fill; needs the about fix
  *   vayu_cell27=1                   pretend this phone has a line
- *   vayu_prefs27_backoff=1          sleep in the bootstrap_look_up hook on a repeated miss
  *   vayu_bool_<MGGetBoolAnswer key>=0|1   answer one key from the boot arguments
  *
- * The f31b run's own line, for comparison (com.vayu.prefs27=... vayu_prefs27=1
- * vayu_about27_fix=1 vayu_about27_mg_patch=1, no cell27):
- *   ctor: prefs27: f32 sysctl_rc=0 errno=0 len=3859 on=1 about=1 cell27=0 native=0 keys=64 ...
+ * Gone from f33, on purpose: the __DATA,__interpose over MGCopyAnswer and bootstrap_look_up
+ * (self-interposition, and a 5 ms usleep() in the launch path for diagnostics nobody needs), the
+ * four NSBundle swizzles, and the NSNotificationCenter block observer (a block captured in a
+ * constructor and called back on whatever thread loaded a bundle).
  *
  * SPDX-License-Identifier: MIT
  */
 #include "vayu_mg27_prologue.h"
-/* f32: the successor of f31b's vayu_prefs27_logic.h -- the same vp27_* API, plus vp32_* */
-#include "vayu_prefs27_f32_logic.h"
+#include "vayu_prefs27_f33_logic.h"
 
-#import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
+#import <CoreFoundation/CoreFoundation.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
 #include <libkern/OSCacheControl.h>
 #include <mach/mach.h>
 #include <mach/thread_act.h>
+#include <net/if.h>
+#include <net/if_dl.h>
 #include <pthread.h>
-#include <ptrauth.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/types.h>
+#include <sys/utsname.h>
+#include <time.h>
 #include <unistd.h>
 
+#if defined(__has_feature)
+#if __has_feature(ptrauth_calls)
+#include <ptrauth.h>
+#define VAYU_PTRAUTH 1
+#endif
+#endif
+
 /*
- * (Nothing here imports UIKit. f31b did not, and neither does f32: every view controller and view
- * is an id, every private selector goes through objc_msgSend, and the library keeps no link
- * dependency on a framework it only ever talks to dynamically -- which matters because this dylib
- * also lands in processes that have no UIKit at all.)
+ * (Nothing here imports UIKit: every view controller, table and cell is an id, every private
+ * selector goes through objc_msgSend, and the library keeps no link dependency on a framework it
+ * only talks to dynamically.  The one exception is the CGRect-shaped struct below, declared
+ * locally because a dylib that also lands in processes without UIKit must not link UIKit to find
+ * it.)
  */
-extern CFTypeRef MGCopyAnswer(CFStringRef key);
-extern bool MGGetBoolAnswer(CFStringRef key);
-/*
- * (the lookup both MGCopyAnswer and MGGetBoolAnswer are made of -- 24B119: the key in the global
- * cache, MGGetBoolAnswer's answer being whether that is kCFBooleanTrue. Weak: a process without
- * MobileGestalt leaves the patch alone rather than dying in it.)
- */
+typedef struct {
+	double x;
+	double y;
+} vayu_cgpoint;
+typedef struct {
+	double width;
+	double height;
+} vayu_cgsize;
+typedef struct {
+	vayu_cgpoint origin;
+	vayu_cgsize size;
+} vayu_cgrect;
+
+/* (CGRect is a CGPoint and a CGSize of CGFloat, and CGFloat is double on every arm64 target) */
+_Static_assert(sizeof(double) == 8, "CGFloat must be 8 bytes");
+_Static_assert(sizeof(vayu_cgrect) == 32, "CGRect must be two CGFloat pairs");
+
 extern CFTypeRef MGCopyAnswerWithError(CFStringRef key, void *unused, int *error)
     __attribute__((weak_import));
-extern kern_return_t bootstrap_look_up(mach_port_t bootstrap, const char *service,
-    mach_port_t *port);
-extern kern_return_t bootstrap_look_up2(mach_port_t bootstrap, const char *service,
-    mach_port_t *port, pid_t target_pid, uint8_t flags);
 extern const char *getprogname(void);
 
-static pthread_mutex_t state_lock = PTHREAD_MUTEX_INITIALIZER;
-static int decided;
-static int on;
-static int backoff_on;
-static int about_fix_on;
-static int cell27_on;
-static char cached_bootargs[VP27_BOOTARGS_MAX];
-static int log_fd = -1;
-static char log_path_used[256];
-static struct vp27_seen seen_keys;
-static struct vp27_seen seen_services;
-static struct vp27_seen seen_uivc;
-static struct vp27_seen seen_bundles;
-static struct vp27_seen seen_navcls;
-static char tag[64];
-/* f31: the prologue patch and the keys it saw (f32: 64 of them, not 32) */
-static int mg_patch_on;
-static int mg_patched;
-#define MG_KEYS_MAX	VP27_MG_KEYS_MAX
-_Static_assert(MG_KEYS_MAX == 64, "f32 logs the first 64 MGGetBoolAnswer keys");
-static struct vp32_keystore mg_keystore;
-/* f32: the About push */
-static int native_push_on;
+#define VAYU_ROW_MAX		16
+#define VAYU_LABEL_MAX		48
+#define VAYU_VALUE_MAX		192
+#define VAYU_WALK_DEPTH		6u
+#define VAYU_WALK_MAX		400u
+#define VAYU_REARM_MAX		8
 
-static void
-try_open_log_path(const char *path)
+/* UITableViewStyleInsetGrouped (iOS 13+): the style every Settings pane uses */
+#define VAYU_TABLE_STYLE_INSET_GROUPED	2L
+/* UITableViewCellStyleValue1: the label on the left, the value on the right */
+#define VAYU_CELL_STYLE_VALUE1		1L
+/* UITableViewCellSelectionStyleNone */
+#define VAYU_CELL_SELECTION_NONE	0L
+/* UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight */
+#define VAYU_AUTORESIZE_FLEX		18UL
+
+/* =========================================================================
+ * 1. The log: one write(2) per line, no lock, never a blocking wait
+ *
+ * f32 held state_lock across write().  Everything here is the opposite: the fd is opened once in
+ * the constructor (before any other thread exists), a line is built in a stack buffer and written
+ * with a single write(2) -- O_APPEND, one buffer, so two threads writing at once produce two whole
+ * lines and never a mixed one.  The dedup table is entered with trylock and holds no syscall:
+ * under contention a line is logged twice rather than lost, or waited for.
+ * ========================================================================= */
+
+static int vayu_log_fd = -1;
+static int vayu_console_fd = -1;
+static char vayu_tag[64];
+static struct vp33_rate_limit vayu_console_rl;
+static struct vp33_seen vayu_seen;
+static pthread_mutex_t vayu_seen_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int64_t
+vayu_now_ms(void)
 {
-	if (log_fd >= 0 || path == NULL || *path == 0) {
-		return;
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+		return 0;
 	}
-	int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
-	if (fd >= 0) {
-		log_fd = fd;
-		snprintf(log_path_used, sizeof(log_path_used), "%s", path);
-	}
+	return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
 }
 
+/* (ctor only: one thread, before dyld has started anything else) */
 static void
-open_log(void)
+vayu_log_init(void)
 {
 	const char *name = getprogname();
-	snprintf(tag, sizeof(tag), "%s[%d]", name != NULL ? name : "prefs", (int)getpid());
-	try_open_log_path("/private/var/mobile/Library/Preferences/vayu-prefs27.log");
-	try_open_log_path("/private/var/mobile/Library/Logs/vayu-prefs27.log");
-	try_open_log_path("/tmp/vayu-prefs27.log");
-	try_open_log_path("/private/var/tmp/vayu-prefs27.log");
-	const char *tmp = getenv("TMPDIR");
-	if (log_fd < 0 && tmp != NULL && *tmp != 0) {
-		char buf[256];
-		snprintf(buf, sizeof(buf), "%s/vayu-prefs27.log", tmp);
-		try_open_log_path(buf);
-	}
-	const char *home = getenv("HOME");
-	if (log_fd < 0 && home != NULL && *home != 0) {
-		char buf[256];
-		snprintf(buf, sizeof(buf), "%s/tmp/vayu-prefs27.log", home);
-		try_open_log_path(buf);
-		snprintf(buf, sizeof(buf), "%s/Library/Preferences/vayu-prefs27.log", home);
-		try_open_log_path(buf);
-	}
-}
+	const char *tmp;
 
-static void
-write_line_raw(const char *line, int len)
-{
-	if (len <= 0) {
-		return;
+	snprintf(vayu_tag, sizeof(vayu_tag), "%s[%d]", name != NULL ? name : "prefs",
+	    (int)getpid());
+	vayu_log_fd = open("/private/var/mobile/Library/Preferences/vayu-prefs27.log",
+	    O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+	if (vayu_log_fd < 0) {
+		vayu_log_fd = open("/private/var/mobile/Library/Logs/vayu-prefs27.log",
+		    O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
 	}
-	if (log_fd >= 0) {
-		(void)write(log_fd, line, (size_t)len);
-	}
-	(void)write(STDERR_FILENO, line, (size_t)len);
-}
+	if (vayu_log_fd < 0) {
+		tmp = getenv("TMPDIR");
+		if (tmp != NULL && *tmp != 0) {
+			char path[256];
 
-static void
-say_always(const char *event, const char *key, const char *detail)
-{
-	char line[VP27_LINE_MAX];
-	int length;
-
-	pthread_mutex_lock(&state_lock);
-	if (log_fd < 0) {
-		open_log();
-	}
-	length = vp27_line(line, sizeof(line), tag[0] ? tag : "prefs", event, key, detail);
-	write_line_raw(line, length);
-	pthread_mutex_unlock(&state_lock);
-}
-
-static void
-say(const char *event, const char *key, const char *detail)
-{
-	struct vp27_seen *table = NULL;
-	char line[VP27_LINE_MAX];
-	int length;
-
-	if (strcmp(event, "no-service") == 0) {
-		table = &seen_services;
-	} else if (strcmp(event, "uivc") == 0) {
-		table = &seen_uivc;
-	} else if (strcmp(event, "bundle-path") == 0 || strcmp(event, "bundle-url") == 0) {
-		table = &seen_bundles;
-	} else if (strcmp(event, "nav-class") == 0) {
-		table = &seen_navcls;
-	} else if (strcmp(event, "absent-boolean") == 0 || strcmp(event, "present-boolean") == 0 ||
-	    strcmp(event, "missing-key") == 0 || strcmp(event, "missing-identity") == 0 ||
-	    strcmp(event, "bool-override") == 0 || strcmp(event, "objc-swizzle") == 0 ||
-	    strcmp(event, "mg27-answer") == 0) {
-		table = &seen_keys;
-	}
-
-	pthread_mutex_lock(&state_lock);
-	if (table != NULL && !vp27_seen_take(table, key)) {
-		pthread_mutex_unlock(&state_lock);
-		return;
-	}
-	length = vp27_line(line, sizeof(line), tag[0] ? tag : "prefs", event, key, detail);
-	write_line_raw(line, length);
-	pthread_mutex_unlock(&state_lock);
-}
-
-static int
-enabled(void)
-{
-	char args[8192];	/* (the boot arguments: 8192, as every version of this shim has used) */
-	size_t size = sizeof(args);
-	int rc;
-	int saved_errno = 0;
-
-	if (__atomic_load_n(&decided, __ATOMIC_ACQUIRE)) {
-		return on;
-	}
-	_Static_assert(sizeof(args) == VP27_BOOTARGS_MAX, "the boot arguments buffer is 8192");
-	pthread_mutex_lock(&state_lock);
-	if (decided) {
-		pthread_mutex_unlock(&state_lock);
-		return on;
-	}
-	open_log();
-	memset(args, 0, sizeof(args));
-	rc = sysctlbyname("kern.bootargs", args, &size, NULL, 0);
-	if (rc != 0) {
-		saved_errno = errno;
-	} else if (size > 0) {
-		args[sizeof(args) - 1] = 0;
-		memcpy(cached_bootargs, args, sizeof(cached_bootargs));
-		on = vp27_gate(args);
-		if (on) {
-			backoff_on = vp27_backoff_on(args);
-			about_fix_on = vp27_about_fix_on(args);
-			cell27_on = vp27_cell27_on(args);
-			native_push_on = vp32_native_push_on(args);
+			snprintf(path, sizeof(path), "%s/vayu-prefs27.log", tmp);
+			vayu_log_fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC,
+			    0644);
 		}
 	}
-	__atomic_store_n(&decided, 1, __ATOMIC_RELEASE);
-	pthread_mutex_unlock(&state_lock);
-
-	char msg[300];
-	snprintf(msg, sizeof(msg),
-	    "f32 sysctl_rc=%d errno=%d len=%zu on=%d about=%d cell27=%d native=%d keys=%d log=%s",
-	    rc, saved_errno, size, on, about_fix_on, cell27_on, native_push_on, MG_KEYS_MAX,
-	    log_path_used[0] ? log_path_used : "none");
-	say_always("ctor", "prefs27", msg);
-	return on;
+	if (vayu_log_fd < 0) {
+		vayu_log_fd = open("/tmp/vayu-prefs27.log",
+		    O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+	}
+	vayu_console_fd = open("/dev/console", O_WRONLY | O_CLOEXEC);
+	vp33_rate_limit_init(&vayu_console_rl);
 }
 
 static void
-vayu_lookup_backoff(const char *service)
+vayu_write_line(const char *line, int len)
 {
-	static __thread char last[128];
-	static __thread unsigned streak;
-
-	if (!backoff_on || service == NULL || *service == 0) {
+	if (line == NULL || len <= 0) {
 		return;
 	}
-	if (strcmp(last, service) != 0) {
-		snprintf(last, sizeof(last), "%s", service);
-		streak = 1;
-		return;
+	if (vayu_log_fd >= 0) {
+		(void)write(vayu_log_fd, line, (size_t)len);
 	}
-	if (++streak <= 8 || pthread_main_np()) {
-		return;
+	if (vayu_console_fd >= 0 &&
+	    vp33_rate_limit_allow(&vayu_console_rl, vayu_now_ms(), 30, 1000)) {
+		(void)write(vayu_console_fd, line, (size_t)len);
 	}
-	usleep(5000);
 }
 
+/* 1 = this (event, key) is new; never blocks, never allocates, never calls out */
 static int
-key_text(CFStringRef key, char *out, size_t size)
+vayu_dedup_take(const char *event, const char *key)
 {
-	return key != NULL && size > 0 &&
-	    CFStringGetCString(key, out, (CFIndex)size, kCFStringEncodingUTF8);
+	char dkey[VP33_KEY_MAX];
+	int fresh;
+
+	snprintf(dkey, sizeof(dkey), "%.32s|%.92s", event != NULL ? event : "?",
+	    key != NULL ? key : "?");
+	if (pthread_mutex_trylock(&vayu_seen_lock) != 0) {
+		return 1;	/* (someone else is logging: log too, rather than wait for them) */
+	}
+	fresh = vp33_seen_take(&vayu_seen, dkey);
+	pthread_mutex_unlock(&vayu_seen_lock);
+	return fresh;
 }
 
-/* the keys the patched function has seen so far, for a log line (state_lock, briefly) */
-static int
-mg_key_count(void)
+static void
+vayu_emit(const char *event, const char *key, const char *detail, int dedup)
 {
-	int n;
+	char line[VP33_LINE_MAX];
+	int length;
 
-	pthread_mutex_lock(&state_lock);
-	n = vp32_keystore_count(&mg_keystore);
-	pthread_mutex_unlock(&state_lock);
-	return n;
+	if (dedup && !vayu_dedup_take(event, key)) {
+		return;
+	}
+	length = vp33_line(line, sizeof(line), vayu_tag[0] != 0 ? vayu_tag : "prefs", event,
+	    key, detail);
+	vayu_write_line(line, length);
 }
 
-static CFTypeRef
-vayu_copy_answer(CFStringRef key)
+/* once per (event, key) for the life of the process */
+static void
+vayu_say(const char *event, const char *key, const char *detail)
 {
-	char name[VP27_KEY_MAX];
-	CFTypeRef value;
-	const char *why = NULL;
-
-	value = MGCopyAnswer(key);
-	if (value != NULL || !enabled()) {
-		return value;
-	}
-	if (!key_text(key, name, sizeof(name))) {
-		return value;
-	}
-	/* (f32: the "has a line" state is passed in, not read from a static here) */
-	enum vp27_answer ans = vp27_answer_for(name, cell27_on != 0, &why);
-	if (ans == VP27_ANSWER_FALSE) {
-		say("absent-boolean", name, why);
-		return CFRetain(kCFBooleanFalse);
-	}
-	if (ans == VP27_ANSWER_TRUE) {
-		say("present-boolean", name, why);
-		return CFRetain(kCFBooleanTrue);
-	}
-	return value;
+	vayu_emit(event, key, detail, 1);
 }
 
-/*
- * f30's interposed answer, kept although nothing calls it any more: f31b moved the answer to the
- * prologue patch (the interpose never ran in the shared cache), and this is what a rollback to
- * __DATA,__interpose would put back. Marked unused so that a -Wall build stays quiet about it.
- */
-__attribute__((unused)) static bool
-vayu_get_bool_answer(CFStringRef key)
+/* every time: state changes, exceptions, and the lines a diagnosis is read from */
+static void
+vayu_say_always(const char *event, const char *key, const char *detail)
 {
-	char name[VP27_KEY_MAX];
-	int over = 0;
-	const char *why = NULL;
+	vayu_emit(event, key, detail, 0);
+}
 
-	if (enabled() && key_text(key, name, sizeof(name)) &&
-	    vp27_bool_override(cached_bootargs, name, &over, &why)) {
-		say("bool-override", name, why);
-		return over != 0;
+static void
+vayu_log_exception(const char *where, NSException *ex)
+{
+	const char *name = NULL;
+	const char *reason = NULL;
+
+	if (ex != nil) {
+		@try {
+			name = [[ex name] UTF8String];
+			reason = [[ex reason] UTF8String];
+		} @catch (NSException *inner) {
+			(void)inner;
+			name = NULL;
+			reason = NULL;
+		}
 	}
-	return MGGetBoolAnswer(key);
+	vayu_say_always("objc-exception", where != NULL ? where : "?",
+	    reason != NULL ? reason : (name != NULL ? name : "no exception object"));
+}
+
+static void
+vayu_uncaught(NSException *ex)
+{
+	vayu_log_exception("uncaught", ex);
 }
 
 /* =========================================================================
- * f31: the ARM64/arm64e prologue patch on MGGetBoolAnswer (vayu_about27_mg_patch=1)
+ * 2. Boot arguments and the two gates, read once, in the constructor
+ *
+ * No hook reads kern.bootargs and no hook takes a lock to learn whether it is on: every flag
+ * below is written once, before the first hook exists, and read afterwards as a plain int.
  * ========================================================================= */
 
-/*
- * Why a patch at all. About's questions to MobileGestalt come from code in the dyld shared cache,
- * bound to libMobileGestalt directly, where __DATA,__interpose never reaches -- the interposed
- * MGGetBoolAnswer above was never called in the f29 run (105706). What is left is the function's own
- * entry: its first 16 bytes are made to branch here (vayu_mg27_prologue.h encodes the branch and
- * decides whether those words are a prologue a compiler makes, keeping them for the rollback).
- *
- * The answers. What About needs to draw a battery is yes; on this phone, which has no line, the two
- * keys that would have a pane draw a cellular one are no; and everything else goes to
- * MGCopyAnswerWithError(key, NULL, NULL) -- the lookup MGGetBoolAnswer itself is made of, its answer
- * being whether that is kCFBooleanTrue -- so a key this file does not know is answered exactly as
- * MobileGestalt answers it, and the first 64 of them are logged once each.
- *
- * The write. The page is made writable with VM_PROT_COPY: a private copy of the shared cache's page
- * for this process alone, nothing of another process's. The other threads are stopped across it --
- * 16 bytes of instructions are not written atomically, and a thread in the middle of them would run
- * half a prologue -- then the page is executable again and the instruction cache invalidated. A page
- * that will not turn writable, a prologue that is not one of the shapes the decoder knows, or a
- * re-protect that fails, and the four words are back as they were: the function is left alone, and
- * the log says which.
- */
+static char vayu_bootargs[VP33_BOOTARGS_MAX];
+static int vayu_gate;
+static int vayu_about_fix;
+static int vayu_native_push;
+static int vayu_cell27;
 
-static int mg_wanted(void);
-static void mg_install(void);
-static bool our_MGGetBoolAnswer(CFStringRef key);
-
-/* the first 64 unique keys asked of the patched function, each logged once (f32: was 32) */
 static void
-mg_note_key(const char *name)
+vayu_read_bootargs(void)
+{
+	size_t size = sizeof(vayu_bootargs);
+
+	memset(vayu_bootargs, 0, sizeof(vayu_bootargs));
+	if (sysctlbyname("kern.bootargs", vayu_bootargs, &size, NULL, 0) != 0) {
+		vayu_bootargs[0] = 0;
+	}
+	vayu_bootargs[sizeof(vayu_bootargs) - 1] = 0;
+	vayu_gate = vp33_gate(vayu_bootargs);
+	vayu_about_fix = vayu_gate ? vp33_about_fix_on(vayu_bootargs) : 0;
+	vayu_native_push = vayu_gate ? vp33_native_push_on(vayu_bootargs) : 0;
+	vayu_cell27 = vayu_gate ? vp33_cell27_on(vayu_bootargs) : 0;
+}
+
+/* =========================================================================
+ * 3. The MGGetBoolAnswer prologue patch (f31's, kept: it is the only thing that reaches the
+ *    shared cache's callers, and it is the one part of f32 that f32d proved harmless)
+ * ========================================================================= */
+
+static struct vp33_keystore vayu_mg_keys;
+static int vayu_mg_patched;
+
+static bool
+vayu_mg_forward(CFStringRef key)
+{
+	CFTypeRef value;
+	bool yes;
+
+	if (MGCopyAnswerWithError == NULL) {
+		return false;
+	}
+	value = MGCopyAnswerWithError(key, NULL, NULL);
+	yes = (value == kCFBooleanTrue);
+	if (value != NULL) {
+		CFRelease(value);
+	}
+	return yes;
+}
+
+/* the first 64 unique keys, each logged once (trylock: a contended log is dropped, not waited on) */
+static void
+vayu_mg_note(const char *name)
 {
 	char detail[96];
 	int fresh;
@@ -409,504 +377,210 @@ mg_note_key(const char *name)
 	if (name == NULL || *name == 0) {
 		return;
 	}
-	pthread_mutex_lock(&state_lock);
-	fresh = vp32_keystore_note(&mg_keystore, name);
-	n = vp32_keystore_count(&mg_keystore);
-	pthread_mutex_unlock(&state_lock);
+	if (pthread_mutex_trylock(&vayu_seen_lock) != 0) {
+		return;
+	}
+	fresh = vp33_keystore_note(&vayu_mg_keys, name);
+	n = vp33_keystore_count(&vayu_mg_keys);
+	pthread_mutex_unlock(&vayu_seen_lock);
 	if (fresh) {
 		snprintf(detail, sizeof(detail), "asked, answered by MobileGestalt (%d of %d)", n,
-		    MG_KEYS_MAX);
-		say("mg27-key", name, detail);
+		    VP33_MG_KEYS_MAX);
+		vayu_say("mg27-key", name, detail);
 	}
 }
 
 /*
- * What MGGetBoolAnswer is made to be. The boot arguments' own overrides (vp27_bool_override(), f30's
- * way of answering a key by name) are honoured first, so that a run can put any key's answer in the
- * arguments and see what About does with it; then the two keys above; then the lookup itself.
+ * What MGGetBoolAnswer is made to be.  Three things it must never do, and does not: take a lock
+ * another thread can want while MobileGestalt is running, call anything ObjC, or re-enter itself
+ * (the _Thread_local guard: a query MobileGestalt makes while answering one of ours is forwarded,
+ * unlogged and unoverridden).
  */
 static bool
-our_MGGetBoolAnswer(CFStringRef key)
+vayu_mg_answer(CFStringRef key)
 {
-	char name[VP27_KEY_MAX];
-	CFTypeRef value;
+	static _Thread_local int in_mg;
+	char name[VP33_KEY_MAX];
+	bool answer = false;
 	const char *why = NULL;
-	enum vp27_answer ans;
-	bool yes;
 
-	if (key != NULL && CFGetTypeID(key) == CFStringGetTypeID() && key_text(key, name, sizeof(name))) {
-		int answer = 0;
-
-		if (vp27_bool_override(cached_bootargs, name, &answer, &why)) {
-			say("mg27-answer", name, why != NULL ? why : "boot argument");
-			return answer != 0;
-		}
-		ans = vp27_answer_for(name, cell27_on != 0, &why);
-		if (ans == VP27_ANSWER_TRUE || ans == VP27_ANSWER_FALSE) {
-			say("mg27-answer", name, why != NULL ? why : "safe answer");
-			return ans == VP27_ANSWER_TRUE;
-		}
-		mg_note_key(name);
+	if (key == NULL || CFGetTypeID(key) != CFStringGetTypeID()) {
+		return vayu_mg_forward(key);
 	}
-	value = MGCopyAnswerWithError != NULL ? MGCopyAnswerWithError(key, NULL, NULL) : NULL;
-	yes = value != NULL && value == kCFBooleanTrue;
-	if (value != NULL) {
-		CFRelease(value);
+	if (in_mg) {
+		return vayu_mg_forward(key);
 	}
-	return yes;
+	name[0] = 0;
+	if (!CFStringGetCString(key, name, (CFIndex)sizeof(name), kCFStringEncodingUTF8)) {
+		return vayu_mg_forward(key);
+	}
+	if (name[0] == 0) {
+		return vayu_mg_forward(key);
+	}
+	in_mg = 1;
+	if (vp33_mg_resolve(vayu_bootargs, name, vayu_cell27, &answer, &why)) {
+		in_mg = 0;
+		vayu_say("mg27-answer", name, why != NULL ? why : "safe answer");
+		return answer;
+	}
+	in_mg = 0;
+	vayu_mg_note(name);
+	return vayu_mg_forward(key);
 }
 
-/*
- * The other threads of this process, stopped for the write and started again: only the ones this
- * stopped are resumed (a thread someone else had suspended stays suspended), and none of the work
- * between the two calls may take a lock a stopped thread could hold -- nothing there but vm_protect,
- * the memcpy and the instruction cache's invalidation.
- */
-#define MG_THREADS_MAX  4096
+/* the other threads, stopped for the write and started again (only the ones this stopped) */
+#define VAYU_THREADS_MAX	4096
 
-struct mg_threads {
-	thread_act_array_t      list;
-	mach_msg_type_number_t  count;
-	mach_port_t             self;
+struct vayu_threads {
+	thread_act_array_t	list;
+	mach_msg_type_number_t	count;
+	mach_port_t		self;
+	char			mine[VAYU_THREADS_MAX];
 };
 
-static char mg_mine[MG_THREADS_MAX];
-
 static void
-mg_threads_stop(struct mg_threads *t)
+vayu_threads_stop(struct vayu_threads *t)
 {
-	mach_msg_type_number_t n;
-
-	t->list = NULL;
-	t->count = 0;
-	t->self = MACH_PORT_NULL;
-	if (task_threads(mach_task_self(), &t->list, &t->count) != KERN_SUCCESS || t->list == NULL) {
+	if (task_threads(mach_task_self(), &t->list, &t->count) != KERN_SUCCESS ||
+	    t->list == NULL) {
 		t->count = 0;
 		return;
 	}
 	t->self = mach_thread_self();
-	n = t->count < MG_THREADS_MAX ? t->count : MG_THREADS_MAX;
-	for (mach_msg_type_number_t i = 0; i < n; i++) {
-		mg_mine[i] = 0;
-	}
-	if (t->count > MG_THREADS_MAX) {
-		return;                 /* (too many to stop: patched with them running, as oosex does) */
+	memset(t->mine, 0, sizeof(t->mine));
+	if (t->count > VAYU_THREADS_MAX) {
+		return;		/* (too many to stop: written with them running) */
 	}
 	for (mach_msg_type_number_t i = 0; i < t->count; i++) {
 		if (t->list[i] != t->self && thread_suspend(t->list[i]) == KERN_SUCCESS) {
-			mg_mine[i] = 1;
+			t->mine[i] = 1;
 		}
 	}
 }
 
 static void
-mg_threads_go(struct mg_threads *t)
+vayu_threads_go(struct vayu_threads *t)
 {
 	if (t->list != NULL) {
 		for (mach_msg_type_number_t i = 0; i < t->count; i++) {
-			if (i < MG_THREADS_MAX && mg_mine[i]) {
-				thread_resume(t->list[i]);
+			if (i < VAYU_THREADS_MAX && t->mine[i]) {
+				(void)thread_resume(t->list[i]);
 			}
-			mach_port_deallocate(mach_task_self(), t->list[i]);
+			(void)mach_port_deallocate(mach_task_self(), t->list[i]);
 		}
-		vm_deallocate(mach_task_self(), (vm_address_t)t->list, t->count * sizeof(thread_t));
+		(void)vm_deallocate(mach_task_self(), (vm_address_t)t->list,
+		    t->count * sizeof(thread_t));
 		t->list = NULL;
 	}
 	if (t->self != MACH_PORT_NULL) {
-		mach_port_deallocate(mach_task_self(), t->self);
+		(void)mach_port_deallocate(mach_task_self(), t->self);
 		t->self = MACH_PORT_NULL;
 	}
 }
 
-/* the 16 bytes over the four at WHERE, or nothing of ours left there and false */
+/* the 16 bytes over the four at WHERE, or nothing of ours left there and 0 */
 static int
-mg_write(uintptr_t where, const struct vmg_prologue *pro, const uint32_t words[VMG_PATCH_WORDS])
+vayu_mg_write(uintptr_t where, const struct vmg_prologue *pro,
+    const uint32_t words[VMG_PATCH_WORDS])
 {
 	vm_address_t page = (vm_address_t)(where & ~(uintptr_t)(vm_page_size - 1));
 	vm_size_t len = (vm_size_t)(((where + VMG_PATCH_BYTES + (uintptr_t)vm_page_size - 1) &
 	    ~(uintptr_t)(vm_page_size - 1)) - page);
-	struct mg_threads threads;
+	struct vayu_threads threads;
 	kern_return_t kr;
 
-	mg_threads_stop(&threads);
-	kr = vm_protect(mach_task_self(), page, len, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+	vayu_threads_stop(&threads);
+	kr = vm_protect(mach_task_self(), page, len, 0,
+	    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
 	if (kr != KERN_SUCCESS) {
-		mg_threads_go(&threads);
-		say_always("mg27", "MGGetBoolAnswer", "the page will not turn writable: left alone");
+		vayu_threads_go(&threads);
+		vayu_say_always("mg27", "MGGetBoolAnswer",
+		    "the page will not turn writable: left alone");
 		return 0;
 	}
 	memcpy((void *)where, words, VMG_PATCH_BYTES);
 	kr = vm_protect(mach_task_self(), page, len, 0, VM_PROT_READ | VM_PROT_EXECUTE);
 	if (kr != KERN_SUCCESS) {
-		/* (nothing of ours may be left in code that is no longer executable: the words go back) */
 		memcpy((void *)where, pro->saved, VMG_PATCH_BYTES);
 		(void)vm_protect(mach_task_self(), page, len, 0, VM_PROT_READ | VM_PROT_EXECUTE);
 		sys_icache_invalidate((void *)where, VMG_PATCH_BYTES);
-		mg_threads_go(&threads);
-		say_always("mg27", "MGGetBoolAnswer", "the page will not turn executable again: left alone");
+		vayu_threads_go(&threads);
+		vayu_say_always("mg27", "MGGetBoolAnswer",
+		    "the page will not turn executable again: left alone");
 		return 0;
 	}
 	sys_icache_invalidate((void *)where, VMG_PATCH_BYTES);
-	mg_threads_go(&threads);
+	vayu_threads_go(&threads);
 	return 1;
 }
 
-/* vayu_about27_mg_patch=1 (anything else, and its absence, is off) */
-static int
-mg_wanted(void)
-{
-	char val[32];
-
-	if (cached_bootargs[0] == 0) {
-		return 0;
-	}
-	if (!vp27_arg(cached_bootargs, "vayu_about27_mg_patch", val, sizeof(val))) {
-		return 0;
-	}
-	return atoi(val) != 0;
-}
-
-/* the patch, once, and everything about it logged */
 static void
-mg_install(void)
+vayu_mg_install(void)
 {
 	struct vmg_prologue pro;
 	const char *why = NULL;
 	uint32_t words[VMG_PATCH_WORDS];
 	uintptr_t where;
 	void *at;
+	void *target;
 	char line[192];
 
-	if (mg_patched) {
+	if (vayu_mg_patched) {
 		return;
 	}
 	if (MGCopyAnswerWithError == NULL) {
-		say_always("mg27", "MGGetBoolAnswer", "no MGCopyAnswerWithError: left alone");
+		vayu_say_always("mg27", "MGGetBoolAnswer",
+		    "no MGCopyAnswerWithError: left alone");
 		return;
 	}
 	at = dlsym(RTLD_DEFAULT, "MGGetBoolAnswer");
 	if (at == NULL) {
-		say_always("mg27", "MGGetBoolAnswer", "not in this process: left alone");
+		vayu_say_always("mg27", "MGGetBoolAnswer", "not in this process: left alone");
 		return;
 	}
+#if defined(VAYU_PTRAUTH)
 	where = (uintptr_t)ptrauth_strip(at, ptrauth_key_function_pointer);
+	target = ptrauth_strip((void *)&vayu_mg_answer, ptrauth_key_function_pointer);
+#else
+	where = (uintptr_t)at;
+	target = (void *)&vayu_mg_answer;
+#endif
 	{
-		uintptr_t own_page = (uintptr_t)ptrauth_strip((const void *)&mg_write, ptrauth_key_function_pointer) & ~(uintptr_t)(vm_page_size - 1);
+		uintptr_t own_page = (uintptr_t)target & ~(uintptr_t)(vm_page_size - 1);
 		uintptr_t tgt_page = where & ~(uintptr_t)(vm_page_size - 1);
 		Dl_info di;
+
 		memset(&di, 0, sizeof(di));
 		(void)dladdr((const void *)where, &di);
-		snprintf(line, sizeof(line), "f31b resolved where=0x%lx img=%s (own_page=0x%lx)",
-		    (unsigned long)where, di.dli_fname ? di.dli_fname : "?", (unsigned long)own_page);
-		say_always("mg27", "MGGetBoolAnswer", line);
+		snprintf(line, sizeof(line), "f33 resolved where=0x%lx img=%s (own_page=0x%lx)",
+		    (unsigned long)where, di.dli_fname ? di.dli_fname : "?",
+		    (unsigned long)own_page);
+		vayu_say_always("mg27", "MGGetBoolAnswer", line);
 		if (tgt_page == own_page) {
-			say_always("mg27", "MGGetBoolAnswer", "f31b GUARD: target is on own __TEXT page, refusing vm_protect!");
+			vayu_say_always("mg27", "MGGetBoolAnswer",
+			    "GUARD: target is on our own __TEXT page, refusing vm_protect");
 			return;
 		}
 	}
 	if (!vmg_decode((const uint32_t *)where, &pro, &why)) {
 		snprintf(line, sizeof(line), "not patched: %s", why != NULL ? why : "?");
-		say_always("mg27", "MGGetBoolAnswer", line);
+		vayu_say_always("mg27", "MGGetBoolAnswer", line);
 		return;
 	}
-	vmg_encode_branch((uint64_t)(uintptr_t)ptrauth_strip((const void *)our_MGGetBoolAnswer,
-	    ptrauth_key_function_pointer), words);
-	if (!mg_write(where, &pro, words)) {
-		return;                 /* (mg_write said why) */
+	vmg_encode_branch((uint64_t)(uintptr_t)target, words);
+	if (!vayu_mg_write(where, &pro, words)) {
+		return;		/* (vayu_mg_write said why) */
 	}
-	mg_patched = 1;
-	snprintf(line, sizeof(line), "patched over %s%s: %s answered here", vmg_kind_name(pro.kind),
-	    pro.pac ? " (arm64e, PAC stripped)" : "", "MobileGestalt");
-	say_always("mg27", "MGGetBoolAnswer", line);
-}
-
-static kern_return_t
-vayu_look_up(mach_port_t bootstrap, const char *service, mach_port_t *port)
-{
-	kern_return_t result = bootstrap_look_up(bootstrap, service, port);
-	if (result != KERN_SUCCESS && enabled() && service != NULL) {
-		say("no-service", service, "lookup miss");
-		vayu_lookup_backoff(service);
-	}
-	return result;
-}
-
-static kern_return_t
-vayu_look_up2(mach_port_t bootstrap, const char *service, mach_port_t *port, pid_t target_pid,
-    uint8_t flags)
-{
-	kern_return_t result = bootstrap_look_up2(bootstrap, service, port, target_pid, flags);
-	if (result != KERN_SUCCESS && enabled() && service != NULL) {
-		say("no-service", service, "lookup2 miss");
-		vayu_lookup_backoff(service);
-	}
-	return result;
+	vayu_mg_patched = 1;
+	snprintf(line, sizeof(line), "patched over %s%s: MobileGestalt answered here",
+	    vmg_kind_name(pro.kind), pro.pac ? " (arm64e, PAC stripped)" : "");
+	vayu_say_always("mg27", "MGGetBoolAnswer", line);
 }
 
 /* =========================================================================
- * f30/f31 ObjC swizzles: VC + NSBundle + AboutSettings / PreferencesExtended (kept)
- * ========================================================================= */
-static pthread_mutex_t hook_lock = PTHREAD_MUTEX_INITIALIZER;
-static int hooked_sim_ctx, hooked_mei_len, hooked_about_load, hooked_about_values, hooked_about_vdl;
-static int hooked_uivc, hooked_bundle_load_err, hooked_bundle_load, hooked_bundle_with_path;
-static IMP orig_sim_ctx, orig_mei_len, orig_about_load, orig_about_values, orig_about_vdl;
-static IMP orig_uivc_vdl, orig_bundle_load_err, orig_bundle_load, orig_bundle_with_path;
-static int about_load_is_void;
-
-static void install_about_hooks(const char *why);
-
-/* f32: the f30/f31 swizzles are kept as they were; these are the additions */
-static void install_deep_hooks(const char *why);
-static void vayu_about27_note_loaded_path(const char *path);
-
-static int
-about_no_cell(void)
-{
-	return enabled() && about_fix_on && !cell27_on;
-}
-
-static int
-is_interesting_bundle(const char *s)
-{
-	if (s == NULL) return 0;
-	return strstr(s, "About") != NULL || strstr(s, "General") != NULL ||
-	       strstr(s, "PreferenceBundles") != NULL || strstr(s, "PreferencesExtended") != NULL ||
-	       strstr(s, "Settings") != NULL;
-}
-
-static void
-log_exception(const char *where, NSException *ex)
-{
-	char detail[320];
-	const char *ename = [[ex name] UTF8String];
-	const char *ereason = [[ex reason] UTF8String];
-	snprintf(detail, sizeof(detail), "name=%s reason=%s",
-	    ename ? ename : "?", ereason ? ereason : "?");
-	say_always("objc-exception", where, detail);
-	NSArray *syms = [ex callStackSymbols];
-	NSUInteger n = [syms count];
-	if (n > 8) n = 8;
-	for (NSUInteger i = 0; i < n; i++) {
-		const char *s = [[syms objectAtIndex:i] UTF8String];
-		if (s) say_always("objc-bt", where, s);
-	}
-}
-
-static void
-vayu_uncaught_handler(NSException *ex)
-{
-	log_exception("uncaught", ex);
-}
-
-static id
-swizzled_subscriptionContexts(id self, SEL _cmd)
-{
-	typedef id (*Fn)(id, SEL);
-	id res = ((Fn)orig_sim_ctx)(self, _cmd);
-	if (about_no_cell() && res != nil && [res respondsToSelector:@selector(count)]) {
-		if ([(NSArray *)res count] == 0) {
-			say("objc-swizzle", "PSSimStatusCache.subscriptionContexts", "empty @[] -> nil");
-			return nil;
-		}
-	}
-	return res;
-}
-
-static NSUInteger
-swizzled_mobileEquipmentInfoLength(id self, SEL _cmd)
-{
-	typedef NSUInteger (*Fn)(id, SEL);
-	NSUInteger len = ((Fn)orig_mei_len)(self, _cmd);
-	if (about_no_cell() && len <= 1) {
-		Class simCls = objc_lookUpClass("PSSimStatusCache");
-		NSUInteger ctxCount = 0;
-		if (simCls != Nil) {
-			id cache = ((id (*)(id, SEL))objc_msgSend)((id)simCls, @selector(sharedInstance));
-			if (cache != nil) {
-				id ctxs = ((id (*)(id, SEL))objc_msgSend)(cache, @selector(subscriptionContexts));
-				if (ctxs != nil && [ctxs respondsToSelector:@selector(count)]) {
-					ctxCount = [(NSArray *)ctxs count];
-				}
-			}
-		}
-		if (ctxCount == 0) {
-			say("objc-swizzle", "PSUICoreTelephonySubscriberCache.mobileEquipmentInfoLength", "<=1 with 0 ctx -> 2");
-			return 2;
-		}
-	}
-	return len;
-}
-
-static void
-swizzled_about_loadSpecifiers_void(id self, SEL _cmd)
-{
-	typedef void (*Fn)(id, SEL);
-	say_always("objc-trace", "PSGAboutDataSource.loadSpecifiers", "enter(void)");
-	@try {
-		((Fn)orig_about_load)(self, _cmd);
-		say_always("objc-trace", "PSGAboutDataSource.loadSpecifiers", "ok");
-	} @catch (NSException *ex) {
-		log_exception("PSGAboutDataSource.loadSpecifiers", ex);
-	}
-}
-
-static id
-swizzled_about_loadSpecifiers_id(id self, SEL _cmd)
-{
-	typedef id (*Fn)(id, SEL);
-	say_always("objc-trace", "PSGAboutDataSource.loadSpecifiers", "enter(id)");
-	@try {
-		id r = ((Fn)orig_about_load)(self, _cmd);
-		say_always("objc-trace", "PSGAboutDataSource.loadSpecifiers", "ok");
-		return r;
-	} @catch (NSException *ex) {
-		log_exception("PSGAboutDataSource.loadSpecifiers", ex);
-		return nil;
-	}
-}
-
-static void
-swizzled_about_loadValues(id self, SEL _cmd)
-{
-	typedef void (*Fn)(id, SEL);
-	say_always("objc-trace", "PSGAboutDataSource._loadValues", "enter");
-	@try {
-		((Fn)orig_about_values)(self, _cmd);
-		say_always("objc-trace", "PSGAboutDataSource._loadValues", "ok");
-	} @catch (NSException *ex) {
-		log_exception("PSGAboutDataSource._loadValues", ex);
-	}
-}
-
-static void
-swizzled_about_viewDidLoad(id self, SEL _cmd)
-{
-	typedef void (*Fn)(id, SEL);
-	say_always("objc-trace", "PSGAboutController.viewDidLoad", "enter");
-	@try {
-		((Fn)orig_about_vdl)(self, _cmd);
-		say_always("objc-trace", "PSGAboutController.viewDidLoad", "ok");
-	} @catch (NSException *ex) {
-		log_exception("PSGAboutController.viewDidLoad", ex);
-	}
-}
-
-static BOOL
-swizzled_bundle_loadAndReturnError(id self, SEL _cmd, NSError * __autoreleasing *errPtr)
-{
-	typedef BOOL (*Fn)(id, SEL, NSError * __autoreleasing *);
-	NSError * __autoreleasing localErr = nil;
-	NSError * __autoreleasing *usePtr = (errPtr != NULL) ? errPtr : &localErr;
-	BOOL ok = ((Fn)orig_bundle_load_err)(self, _cmd, usePtr);
-	const char *bpath = [[(NSBundle *)self bundlePath] UTF8String];
-	if (is_interesting_bundle(bpath)) {
-		char det[240];
-		NSError *e = (usePtr != NULL) ? *usePtr : nil;
-		if (!ok && e != nil) {
-			const char *desc = [[e localizedDescription] UTF8String];
-			snprintf(det, sizeof(det), "ok=%d err=%s", (int)ok, desc ? desc : "?");
-		} else {
-			snprintf(det, sizeof(det), "ok=%d", (int)ok);
-		}
-		say_always("bundle-loadErr", bpath ? bpath : "?", det);
-		if (ok) {
-			vayu_about27_note_loaded_path(bpath);	/* f32: a loaded bundle is a fact the push reads */
-		}
-	}
-	if (ok && (!hooked_about_load || !hooked_about_vdl)) {
-		install_about_hooks("bundle-loadErr");
-	}
-	return ok;
-}
-
-static BOOL
-swizzled_bundle_load(id self, SEL _cmd)
-{
-	typedef BOOL (*Fn)(id, SEL);
-	BOOL ok = ((Fn)orig_bundle_load)(self, _cmd);
-	const char *bpath = [[(NSBundle *)self bundlePath] UTF8String];
-	if (is_interesting_bundle(bpath)) {
-		say_always("bundle-load", bpath ? bpath : "?", ok ? "ok=1" : "ok=0");
-		if (ok) {
-			vayu_about27_note_loaded_path(bpath);	/* f32: as above, for -load */
-		}
-	}
-	if (ok && (!hooked_about_load || !hooked_about_vdl)) {
-		install_about_hooks("bundle-load");
-	}
-	return ok;
-}
-
-static id
-swizzled_bundle_withPath(id self, SEL _cmd, NSString *path)
-{
-	typedef id (*Fn)(id, SEL, NSString *);
-	id b = ((Fn)orig_bundle_with_path)(self, _cmd, path);
-	const char *p = [path UTF8String];
-	if (p != NULL && (strstr(p, "About") != NULL || strstr(p, "PreferenceBundles") != NULL)) {
-		say("bundle-path", p, b != nil ? "found" : "nil");
-	}
-	return b;
-}
-
-static void
-swizzled_uivc_viewDidLoad(id self, SEL _cmd)
-{
-	typedef void (*Fn)(id, SEL);
-	const char *cname = object_getClassName(self);
-	if (cname != NULL && *cname != 0) {
-		/* Log EVERY unique VC class name (catches PreferencesControllerErrorHostingController, etc.) */
-		char short_name[128];
-		snprintf(short_name, sizeof(short_name), "%.127s", cname);
-		say("uivc", short_name, "viewDidLoad");
-	}
-	if (!hooked_about_load || !hooked_about_vdl || !hooked_sim_ctx || !hooked_mei_len) {
-		install_about_hooks("uivc");
-	}
-	((Fn)orig_uivc_vdl)(self, _cmd);
-}
-
-/* =========================================================================
- * f32: the About push -- +bundleWithURL:, -pushViewController:, -setViewControllers:
+ * 4. ObjC plumbing: no UIKit methods declared anywhere, every call through objc_msgSend
  * ========================================================================= */
 
-/*
- * Why this section exists, in one line each:
- *
- *  +bundleWithURL: is what Swift's Bundle(url:) and Settings.framework's plugin loading use, and
- *  f31b only hooked the *path* and *load* spellings -- so the one call that asks "is there an
- *  AboutSettings bundle at this location" was invisible, and so was its answer.
- *
- *  -pushViewController:animated: and -setViewControllers:animated: are what actually puts the
- *  About page on screen (SwiftUI's NavigationStack drives a UIKitNavigationController, and which
- *  of the two it uses is exactly what nobody knew). f31b saw no viewDidLoad at all after General,
- *  which is not the same thing as nothing happening.
- *
- * The three flags below are what the observation is built from; all of them are written on the
- * main thread from UIKit callbacks, so they are plain ints rather than lock-protected state.
- */
-static int hooked_bundle_with_url, hooked_nav_push, hooked_nav_set;
-static IMP orig_bundle_with_url, orig_nav_push, orig_nav_set;
-static int general_loaded;		/* GeneralSettingsUI.framework: loaded */
-static int about_bundle_loaded;		/* AboutSettings.bundle: loaded */
-static int about_controller_seen;	/* PSGAboutController: a class, so the bundle is in */
-static int native_push_busy;		/* (our own setViewControllers: is not watched) */
-static int native_push_attempts;	/* (one replacement per process: never fight the UI) */
-
-#define VP32_WALK_DEPTH	8u
-#define VP32_WALK_MAX	1024u
-
-/*
- * The private selectors, reached through objc_msgSend.
- *
- * f31b already did this for +sharedInstance and -subscriptionContexts, and f32 needs it for every
- * UIViewController/UINavigationController/PSListController getter it reads: this file imports
- * neither UIKit nor a Preferences header, and ARC will not let a message to an id whose selector
- * has no visible declaration through -- it cannot know what the call owns. Three small senders
- * keep the call sites readable without pulling a framework into the link (and without declaring
- * -title or -view on NSObject, which would collide with the real ones the moment anything does
- * import UIKit).
- */
 static id
 vayu_get(id obj, SEL sel)
 {
@@ -916,739 +590,1189 @@ vayu_get(id obj, SEL sel)
 	return ((id (*)(id, SEL))objc_msgSend)(obj, sel);
 }
 
+/* the count of a collection, without asking it for another collection first */
+static unsigned long
+vayu_array_count(id list)
+{
+	if (list == nil) {
+		return 0;
+	}
+	return (unsigned long)((unsigned long (*)(id, SEL))objc_msgSend)(list,
+	    @selector(count));
+}
+
+/* the collection returned by obj's selector, counted */
 static unsigned long
 vayu_count(id obj, SEL sel)
 {
-	id list = vayu_get(obj, sel);
-
-	return list != nil ? (unsigned long)[(NSArray *)list count] : 0;
+	return obj != nil ? vayu_array_count(vayu_get(obj, sel)) : 0;
 }
 
-/* an NSString-returning getter as a C string, or NULL */
 static const char *
 vayu_utf8(id obj, SEL sel)
 {
-	id s = vayu_get(obj, sel);
+	id s;
 
-	return s != nil ? [(NSString *)s UTF8String] : NULL;
+	if (obj == nil) {
+		return NULL;
+	}
+	s = ((id (*)(id, SEL))objc_msgSend)(obj, sel);
+	if (s == nil) {
+		return NULL;
+	}
+	return ((const char *(*)(id, SEL))objc_msgSend)(s, @selector(UTF8String));
 }
 
-/* the About pane's bundle, the one f31b's log proves was never asked for */
-static NSString *const about_bundle_path =
-    @"/System/Library/PreferenceBundles/AboutSettings.bundle";
+static BOOL
+vayu_flag(id obj, SEL sel)
+{
+	if (obj == nil) {
+		return NO;
+	}
+	return ((BOOL (*)(id, SEL))objc_msgSend)(obj, sel);
+}
 
-/* a bundle that has actually loaded, by path: the two facts the push decision needs */
+static BOOL
+vayu_responds(id obj, SEL sel)
+{
+	if (obj == nil) {
+		return NO;
+	}
+	return ((BOOL (*)(id, SEL, SEL))objc_msgSend)(obj, @selector(respondsToSelector:), sel);
+}
+
+static int
+vayu_is_main(void)
+{
+	@try {
+		id thread_class = (id)objc_getClass("NSThread");
+
+		if (thread_class == nil) {
+			return 0;
+		}
+		return ((BOOL (*)(id, SEL))objc_msgSend)(thread_class,
+		    @selector(isMainThread)) ? 1 : 0;
+	} @catch (NSException *ex) {
+		(void)ex;
+		return 0;
+	}
+}
+
+/* the image a class lives in: no ObjC, no allocation, and it is the bundle a VC came from */
+static const char *
+vayu_image_path(Class cls)
+{
+	if (cls == Nil) {
+		return NULL;
+	}
+	return class_getImageName(cls);
+}
+
+/* the walkers, declared here because the log and the decisions both use them */
+static void vayu_walk_content(id view, unsigned depth, unsigned *nodes, unsigned *list,
+    unsigned *text);
+static unsigned long vayu_table_rows(id view, unsigned depth, unsigned *nodes);
+static unsigned long vayu_pane_rows(id view);
+static void vayu_log_vc(const char *event, id vc);
+static int vayu_populate(id vc);
+static int vayu_try_native_about(id nav, id blank);
+static void vayu_arm_recheck(id nav, id vc);
+static enum vp33_push_action vayu_observe(id nav, id vc, unsigned depth_after, int at_push);
+
+/* main thread only: set while this file itself changes a navigation stack */
+static int vayu_suppress_nav;
+
+/* =========================================================================
+ * 5. Every pushed / loaded view controller, in one line
+ * ========================================================================= */
+
 static void
-vayu_about27_note_loaded_path(const char *path)
+vayu_log_vc(const char *event, id vc)
 {
-	if (path == NULL || *path == 0) {
-		return;
-	}
-	if (strstr(path, "GeneralSettingsUI") != NULL) {
-		general_loaded = 1;
-	}
-	if (strstr(path, "AboutSettings") != NULL) {
-		about_bundle_loaded = 1;
-	}
-}
-
-/*
- * How much content a view holds, by class name: lists (tables, collections, scroll views, web
- * views) and text (labels, text views, text fields). vp32_view_kind_for_class() makes the call,
- * so the "is this page blank" rule is the tested one, not a second copy of it.
- */
-static void
-vayu_about27_walk(id view, unsigned depth, unsigned *list, unsigned *text, unsigned *total)
-{
-	NSArray *kids;
-	NSUInteger n;
-
-	if (view == nil || depth > VP32_WALK_DEPTH || *total >= VP32_WALK_MAX) {
-		return;
-	}
-	(*total)++;
-	switch (vp32_view_kind_for_class(object_getClassName(view))) {
-	case VP32_VIEW_LIST:
-		(*list)++;
-		break;
-	case VP32_VIEW_TEXT:
-		(*text)++;
-		break;
-	case VP32_VIEW_OTHER:
-	default:
-		break;
-	}
-	kids = (NSArray *)vayu_get(view, @selector(subviews));
-	n = kids != nil ? [kids count] : 0;
-	for (NSUInteger i = 0; i < n; i++) {
-		vayu_about27_walk([kids objectAtIndex:i], depth + 1, list, text, total);
-	}
-}
-
-/* the pushed view's numbers: subviews, and how much of it is content (forces the view load) */
-static void
-vayu_about27_measure(id vc, struct vp32_push_observation *o)
-{
-	id view;
-	unsigned total = 0;
-
-	if (vc == nil || o == NULL) {
-		return;
-	}
-	view = vayu_get(vc, @selector(view));
-	if (view == nil) {
-		return;
-	}
-	o->subviews = (unsigned)vayu_count(view, @selector(subviews));
-	vayu_about27_walk(view, 0, &o->list_like, &o->labels, &total);
-}
-
-static int vayu_about27_push_body(id nav, id blank, const char *why);
-
-/*
- * One observation, one log line, one decision. The class name is the key (so a stack of pushes
- * reads as a list of classes) and everything the f31b run could not say is the detail.
- */
-static enum vp32_push_action
-vayu_about27_observe(id nav, id vc, const char *event, unsigned depth_after)
-{
-	struct vp32_push_observation o;
-	enum vp32_push_action action = VP32_PUSH_LEAVE;
-	char key[VP27_KEY_MAX];
-	char detail[VP27_DETAIL_MAX];
-	const char *cls = "?";
+	char key[VP33_KEY_MAX];
+	char detail[VP33_DETAIL_MAX];
+	const char *cls;
 	const char *title = NULL;
 	const char *ntitle = NULL;
-	unsigned kids = 0;
+	const char *image = NULL;
+	unsigned children = 0;
+	unsigned nodes = 0;
+	unsigned subs = 0;
+	unsigned list = 0;
+	unsigned text = 0;
+	unsigned long rows = 0;
+	int loaded = 0;
+	int main_thread = vayu_is_main();
 
-	(void)nav;
-	if (vc == nil || !about_fix_on) {
-		return VP32_PUSH_LEAVE;
+	if (vc == nil) {
+		return;
 	}
-	memset(&o, 0, sizeof(o));
-	@try {
-		cls = object_getClassName(vc);
-		if (cls == NULL || *cls == 0) {
-			cls = "?";
+	cls = object_getClassName(vc);
+	if (cls == NULL || *cls == 0) {
+		cls = "?";
+	}
+	image = vayu_image_path(object_getClass(vc));
+	if (main_thread) {
+		@try {
+			id view = nil;
+
+			title = vayu_utf8(vc, @selector(title));
+			ntitle = vayu_utf8(vayu_get(vc, @selector(navigationItem)),
+			    @selector(title));
+			loaded = vayu_flag(vc, @selector(isViewLoaded)) ? 1 : 0;
+			children = (unsigned)vayu_count(vc, @selector(children));
+			if (loaded) {
+				/* (never forces a view load: the pane's own load is its own) */
+				view = vayu_get(vc, @selector(view));
+			}
+			if (view != nil) {
+				subs = (unsigned)vayu_count(view, @selector(subviews));
+				vayu_walk_content(view, 0, &nodes, &list, &text);
+				rows = vayu_pane_rows(view);
+			}
+		} @catch (NSException *ex) {
+			vayu_log_exception(event, ex);
 		}
-		title = vayu_utf8(vc, @selector(title));
-		ntitle = vayu_utf8(vayu_get(vc, @selector(navigationItem)), @selector(title));
-		kids = (unsigned)vayu_count(vc, @selector(children));
-		o.native_push_on = native_push_on;
-		o.is_hosting = vp32_class_is_swiftui_hosting(cls);
-		o.is_nav_hosting = vp32_class_is_swiftui_nav_hosting(cls);
-		o.title_is_about = vp32_title_is_about(title) || vp32_title_is_about(ntitle);
-		o.general_loaded = general_loaded;
-		o.about_loaded = about_controller_seen || about_bundle_loaded;
-		o.depth_after = depth_after;
-		vayu_about27_measure(vc, &o);
-		action = vp32_push_decide(&o);
-	} @catch (NSException *ex) {
-		log_exception("about-push", ex);
-		return VP32_PUSH_LEAVE;
 	}
 	snprintf(key, sizeof(key), "%s", cls);
 	snprintf(detail, sizeof(detail),
-	    "event=%s title=%s navtitle=%s children=%u depth=%u subviews=%u list=%u text=%u "
-	    "general=%d about=%d native=%d keys=%d decide=%s",
-	    event != NULL ? event : "?", title != NULL ? title : "-",
-	    ntitle != NULL ? ntitle : "-", kids, depth_after, o.subviews, o.list_like, o.labels,
-	    o.general_loaded, o.about_loaded, o.native_push_on, mg_key_count(),
-	    vp32_push_action_name(action));
-	say_always("about-push", key, detail);
-	return action;
+	    "title=%s navtitle=%s bundle=%s loaded=%d subviews=%u list=%u text=%u rows=%lu "
+	    "children=%u",
+	    title != NULL && *title != 0 ? title : "-",
+	    ntitle != NULL && *ntitle != 0 ? ntitle : "-",
+	    image != NULL ? image : "-", loaded, subs, list, text, rows, children);
+	vayu_say(event, key, detail);
 }
 
-/*
- * The bundle, asked for through f31b's own +bundleWithPath: original (so the lookup is logged
- * exactly like Settings' own would be, and this swizzle cannot re-enter itself). One attempt per
- * process: a bundle that is not there is not going to appear.
- */
-static NSBundle *
-vayu_about27_about_bundle(void)
+/* =========================================================================
+ * 6. Real device facts
+ *
+ * Every row is read from the running kernel at the moment the pane is drawn.  A helper that
+ * cannot answer returns 0 and its row is not added: there is no default string anywhere in this
+ * section.
+ * ========================================================================= */
+
+struct vayu_row {
+	char label[VAYU_LABEL_MAX];
+	char value[VAYU_VALUE_MAX];
+};
+
+static struct vayu_row vayu_rows[VAYU_ROW_MAX];
+static int vayu_row_count;
+
+static void
+vayu_row_reset(void)
 {
-	static NSBundle *bundle;
-	static int tried;
-	id result = nil;
-
-	if (tried) {
-		return bundle;
-	}
-	tried = 1;
-	if (hooked_bundle_with_path && orig_bundle_with_path != NULL) {
-		result = ((id (*)(id, SEL, id))orig_bundle_with_path)(
-		    (id)objc_lookUpClass("NSBundle"), @selector(bundleWithPath:), about_bundle_path);
-	} else {
-		@try {
-			result = [NSBundle bundleWithPath:about_bundle_path];
-		} @catch (NSException *ex) {
-			log_exception("about-native.bundleWithPath", ex);
-			result = nil;
-		}
-	}
-	bundle = (NSBundle *)result;
-	say_always("about-native", "bundle",
-	    bundle != nil ? "AboutSettings.bundle: found" : "AboutSettings.bundle: nil (not there?)");
-	return bundle;
+	memset(vayu_rows, 0, sizeof(vayu_rows));
+	vayu_row_count = 0;
 }
 
-/*
- * The replacement. Everything that could throw is inside the caller's @try/@catch (so the answer
- * to "can this crash Settings" is no, whatever PSGAboutController does), and the one thing it will
- * not do is touch a view controller that is no longer the top of the stack.
- */
+static void
+vayu_row_add(const char *label, const char *value)
+{
+	if (label == NULL || *label == 0 || value == NULL || *value == 0) {
+		return;
+	}
+	if (vayu_row_count >= VAYU_ROW_MAX) {
+		return;
+	}
+	snprintf(vayu_rows[vayu_row_count].label, VAYU_LABEL_MAX, "%s", label);
+	snprintf(vayu_rows[vayu_row_count].value, VAYU_VALUE_MAX, "%s", value);
+	vayu_row_count++;
+}
+
 static int
-vayu_about27_push_body(id nav, id blank, const char *why)
+vayu_sysctl_string(const char *name, char *out, size_t size)
 {
-	NSBundle *bundle;
-	NSError *err = nil;
-	BOOL loaded;
-	Class cls;
-	Class spec_cls;
-	id vc;
-	id stack;
-	id next;
-	id parent = nil;
-	id spec = nil;
-	int n;
+	size_t len = size;
 
-	if (nav == nil) {
-		say_always("about-native", why != NULL ? why : "?", "no navigation controller");
+	if (name == NULL || out == NULL || size == 0) {
 		return 0;
 	}
-	if (blank != nil && vayu_get(nav, @selector(topViewController)) != blank) {
-		say_always("about-native", why != NULL ? why : "?",
-		    "the top view controller is no longer the blank one: left alone");
+	out[0] = 0;
+	if (sysctlbyname(name, out, &len, NULL, 0) != 0 || len == 0) {
+		out[0] = 0;
 		return 0;
 	}
-	bundle = vayu_about27_about_bundle();
-	if (bundle == nil) {
+	out[size - 1] = 0;
+	return (int)strlen(out);
+}
+
+static int
+vayu_sysctl_u64(const char *name, uint64_t *out)
+{
+	uint64_t value = 0;
+	size_t len = sizeof(value);
+
+	if (name == NULL || out == NULL) {
 		return 0;
 	}
-	loaded = [bundle isLoaded] ? YES : [bundle loadAndReturnError:&err];
-	if (!loaded) {
-		char detail[400];
-		const char *desc = err != nil ? (const char *)[[err localizedDescription] UTF8String] : NULL;
-		snprintf(detail, sizeof(detail), "loadAndReturnError: failed: %s",
-		    desc != NULL ? desc : "?");
-		say_always("about-native", "load", detail);
+	if (sysctlbyname(name, &value, &len, NULL, 0) != 0 || len != sizeof(value)) {
 		return 0;
 	}
-	about_bundle_loaded = 1;
-	/* the bundle's own NSPrincipalClass is PSGAboutController; the name is the fallback */
-	cls = [bundle principalClass];
-	if (cls == Nil) {
-		cls = objc_lookUpClass("PSGAboutController");
-	}
-	if (cls == Nil) {
-		say_always("about-native", "PSGAboutController", "the bundle loaded without one");
+	*out = value;
+	return 1;
+}
+
+/* one string property of +[UIDevice currentDevice] */
+static int
+vayu_device_string(const char *selector_name, char *out, size_t size)
+{
+	id device;
+	const char *value = NULL;
+
+	if (out == NULL || size == 0 || selector_name == NULL) {
 		return 0;
 	}
-	about_controller_seen = 1;
-	vc = [[cls alloc] init];
+	out[0] = 0;
+	@try {
+		device = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("UIDevice"),
+		    @selector(currentDevice));
+		if (device != nil) {
+			value = vayu_utf8(device, sel_registerName(selector_name));
+		}
+	} @catch (NSException *ex) {
+		(void)ex;
+		value = NULL;
+	}
+	if (value == NULL || *value == 0) {
+		return 0;
+	}
+	snprintf(out, size, "%s", value);
+	return (int)strlen(out);
+}
+
+static int
+vayu_kernel_release(char *out, size_t size)
+{
+	struct utsname u;
+
+	if (out == NULL || size == 0) {
+		return 0;
+	}
+	out[0] = 0;
+	if (uname(&u) != 0 || u.release[0] == 0) {
+		return 0;
+	}
+	snprintf(out, size, "%s", u.release);
+	return (int)strlen(out);
+}
+
+static int
+vayu_disk(uint64_t *total, uint64_t *available)
+{
+	struct statfs fs;
+
+	if (total == NULL || available == NULL) {
+		return 0;
+	}
+	memset(&fs, 0, sizeof(fs));
+	if (statfs("/", &fs) != 0 || fs.f_bsize == 0) {
+		return 0;
+	}
+	*total = (uint64_t)fs.f_blocks * (uint64_t)fs.f_bsize;
+	*available = (uint64_t)fs.f_bavail * (uint64_t)fs.f_bsize;
+	return *total > 0 ? 1 : 0;
+}
+
+/* the real en0 hardware address, from the interface list (six bytes, nothing else) */
+static int
+vayu_wifi_mac(uint8_t mac[6])
+{
+	struct ifaddrs *list = NULL;
+	struct ifaddrs *ifa;
+	int found = 0;
+
+	if (mac == NULL) {
+		return 0;
+	}
+	memset(mac, 0, 6);
+	if (getifaddrs(&list) != 0 || list == NULL) {
+		return 0;
+	}
+	for (ifa = list; ifa != NULL && !found; ifa = ifa->ifa_next) {
+		const struct sockaddr_dl *sdl;
+
+		if (ifa->ifa_name == NULL || strcmp(ifa->ifa_name, "en0") != 0 ||
+		    ifa->ifa_addr == NULL || ifa->ifa_addr->sa_family != AF_LINK) {
+			continue;
+		}
+		sdl = (const struct sockaddr_dl *)(const void *)ifa->ifa_addr;
+		if (sdl->sdl_alen == 6) {
+			memcpy(mac, LLADDR(sdl), 6);
+			found = 1;
+		}
+	}
+	freeifaddrs(list);
+	return found;
+}
+
+static void
+vayu_collect_rows(void)
+{
+	char value[VAYU_VALUE_MAX];
+	char product[64];
+	char build[64];
+	uint64_t number = 0;
+	uint64_t total = 0;
+	uint64_t available = 0;
+	uint8_t mac[6];
+
+	vayu_row_reset();
+	if (vayu_device_string("name", value, sizeof(value)) > 0) {
+		vayu_row_add("Name", value);
+	}
+	product[0] = 0;
+	build[0] = 0;
+	(void)vayu_device_string("systemVersion", product, sizeof(product));
+	(void)vayu_sysctl_string("kern.osversion", build, sizeof(build));
+	if (vp33_format_software_version(product[0] != 0 ? product : NULL,
+	    build[0] != 0 ? build : NULL, value, sizeof(value)) > 0) {
+		vayu_row_add("iOS Version", value);
+	}
+	if (vayu_sysctl_string("hw.machine", value, sizeof(value)) > 0) {
+		vayu_row_add("Model", value);
+	}
+	if (vayu_sysctl_u64("hw.ncpu", &number) && number > 0) {
+		snprintf(value, sizeof(value), "%llu", (unsigned long long)number);
+		vayu_row_add("CPU Cores", value);
+	}
+	if (vayu_sysctl_u64("hw.memsize", &number) && number > 0 &&
+	    vp33_format_gib(number, value, sizeof(value)) > 0) {
+		vayu_row_add("Memory", value);
+	}
+	if (vayu_disk(&total, &available)) {
+		if (vp33_format_capacity(total, value, sizeof(value)) > 0) {
+			vayu_row_add("Capacity", value);
+		}
+		if (vp33_format_available(available, value, sizeof(value)) > 0) {
+			vayu_row_add("Available", value);
+		}
+	}
+	if (vayu_wifi_mac(mac) && vp33_mac_is_usable(mac) &&
+	    vp33_format_mac(mac, value, sizeof(value)) > 0) {
+		vayu_row_add("Wi-Fi Address", value);
+	}
+	if (vayu_kernel_release(value, sizeof(value)) > 0) {
+		vayu_row_add("Kernel", value);
+	}
+}
+
+/* =========================================================================
+ * 7. The table an empty About pane gets: a real UITableView, inset grouped, with a data source
+ *    built at runtime (no UIKit in the link, no block, no reuse queue to get wrong)
+ * ========================================================================= */
+
+static void *
+vayu_about_source(void);
+
+static long
+vayu_src_sections(id self, SEL _cmd, id table)
+{
+	(void)self;
+	(void)_cmd;
+	(void)table;
+	return 1;	/* every row of this pane is in section 0 */
+}
+
+static unsigned long
+vayu_src_rows(id self, SEL _cmd, id table)
+{
+	(void)self;
+	(void)_cmd;
+	(void)table;
+	return (unsigned long)vayu_row_count;
+}
+
+static id
+vayu_src_cell(id self, SEL _cmd, id table, id indexPath)
+{
+	long row = 0;
+	id cell = nil;
+	id label;
+	id detail;
+
+	(void)self;
+	(void)_cmd;
+	(void)table;
+	@try {
+		row = ((long (*)(id, SEL))objc_msgSend)(indexPath, @selector(row));
+		if (row < 0 || row >= (long)vayu_row_count) {
+			row = 0;
+		}
+		cell = ((id (*)(id, SEL, long, id))objc_msgSend)(
+		    ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("UITableViewCell"),
+			@selector(alloc)),
+		    @selector(initWithStyle:reuseIdentifier:), VAYU_CELL_STYLE_VALUE1, nil);
+		if (cell == nil) {
+			return nil;
+		}
+		label = vayu_get(cell, @selector(textLabel));
+		if (label != nil) {
+			id text = ((id (*)(id, SEL, const char *))objc_msgSend)(
+			    (id)objc_getClass("NSString"),
+			    @selector(stringWithUTF8String:), vayu_rows[row].label);
+
+			if (text != nil) {
+				((void (*)(id, SEL, id))objc_msgSend)(label, @selector(setText:),
+				    text);
+			}
+		}
+		detail = vayu_get(cell, @selector(detailTextLabel));
+		if (detail != nil) {
+			id text = ((id (*)(id, SEL, const char *))objc_msgSend)(
+			    (id)objc_getClass("NSString"),
+			    @selector(stringWithUTF8String:), vayu_rows[row].value);
+
+			if (text != nil) {
+				((void (*)(id, SEL, id))objc_msgSend)(detail,
+				    @selector(setText:), text);
+			}
+		}
+		((void (*)(id, SEL, long))objc_msgSend)(cell, @selector(setSelectionStyle:),
+		    VAYU_CELL_SELECTION_NONE);
+	} @catch (NSException *ex) {
+		vayu_log_exception("about-cell", ex);
+		return nil;
+	}
+	return cell;
+}
+
+/* the data source: one object, made once, kept for the life of the process */
+static void *
+vayu_about_source(void)
+{
+	static void *kept;
+
+	if (kept != NULL) {
+		return kept;
+	}
+	@try {
+		Class cls = (Class)objc_getClass("VayuPrefs27AboutSource");
+
+		if (cls == Nil) {
+			cls = objc_allocateClassPair((Class)objc_getClass("NSObject"),
+			    "VayuPrefs27AboutSource", 0);
+			if (cls == Nil) {
+				return NULL;
+			}
+			/* ("q@:@" / "Q@:@@q" / "@@:@@" -- NSInteger out, id out, id out) */
+			class_addMethod(cls, @selector(numberOfSectionsInTableView:),
+			    (IMP)vayu_src_sections, "q@:@");
+			class_addMethod(cls, @selector(tableView:numberOfRowsInSection:),
+			    (IMP)vayu_src_rows, "Q@:@@q");
+			class_addMethod(cls, @selector(tableView:cellForRowAtIndexPath:),
+			    (IMP)vayu_src_cell, "@@:@@");
+			objc_registerClassPair(cls);
+		}
+		{
+			id obj = ((id (*)(id, SEL))objc_msgSend)((id)cls, @selector(alloc));
+
+			obj = ((id (*)(id, SEL))objc_msgSend)(obj, @selector(init));
+			if (obj == nil) {
+				return NULL;
+			}
+			kept = (__bridge_retained void *)obj;
+		}
+	} @catch (NSException *ex) {
+		vayu_log_exception("about-source", ex);
+		return NULL;
+	}
+	return kept;
+}
+
+static char vayu_table_key;
+
+static int
+vayu_build_table(id vc)
+{
+	Class table_class;
+	id view;
+	void *source;
+	id table;
+	vayu_cgrect frame;
+
 	if (vc == nil) {
-		say_always("about-native", "PSGAboutController", "alloc/init returned nil");
 		return 0;
 	}
+	table_class = (Class)objc_getClass("UITableView");
+	if (table_class == Nil || objc_getClass("UITableViewCell") == Nil) {
+		vayu_say_always("about-fill", "UITableView", "not in this process: nothing drawn");
+		return 0;
+	}
+	source = vayu_about_source();
+	if (source == NULL) {
+		vayu_say_always("about-fill", "dataSource", "the data source could not be made");
+		return 0;
+	}
+	view = vayu_get(vc, @selector(view));
+	if (view == nil) {
+		vayu_say_always("about-fill", "view", "no view (not loaded): nothing drawn");
+		return 0;
+	}
+	frame = ((vayu_cgrect (*)(id, SEL))objc_msgSend)(view, @selector(bounds));
+	table = ((id (*)(id, SEL, vayu_cgrect, long))objc_msgSend)(
+	    ((id (*)(id, SEL))objc_msgSend)((id)table_class, @selector(alloc)),
+	    @selector(initWithFrame:style:), frame, VAYU_TABLE_STYLE_INSET_GROUPED);
+	if (table == nil) {
+		vayu_say_always("about-fill", "initWithFrame:style:", "returned nil");
+		return 0;
+	}
+	((void (*)(id, SEL, id))objc_msgSend)(table, @selector(setDataSource:),
+	    (__bridge id)source);
+	((void (*)(id, SEL, id))objc_msgSend)(table, @selector(setDelegate:),
+	    (__bridge id)source);
+	((void (*)(id, SEL, unsigned long))objc_msgSend)(table,
+	    @selector(setAutoresizingMask:), VAYU_AUTORESIZE_FLEX);
+	((void (*)(id, SEL))objc_msgSend)(table, @selector(reloadData));
+	((void (*)(id, SEL, id))objc_msgSend)(view, @selector(addSubview:), table);
+	objc_setAssociatedObject(vc, &vayu_table_key, table,
+	    OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+	return 1;
+}
 
-	/*
-	 * The Preferences.framework conventions a PSListController needs to be a pane: the navigation
-	 * controller it lives in (rootController), the pane that pushed it (parentController) and a
-	 * specifier. Each one is asked for with respondsToSelector: and set in its own @try, because a
-	 * build that moved one of them must not cost us the pane.
-	 */
-	stack = (NSArray *)vayu_get(nav, @selector(viewControllers));
-	n = stack != nil ? (int)[stack count] : 0;
-	parent = n >= 2 ? [stack objectAtIndex:(NSUInteger)(n - 2)] : nil;
+/* the walkers: bounded in depth and in nodes, no view load, no allocation */
+
+static unsigned long
+vayu_table_rows(id view, unsigned depth, unsigned *nodes)
+{
+	unsigned long rows = 0;
+	id kids;
+	unsigned long n;
+	unsigned long i;
+
+	if (view == nil || nodes == NULL || depth > VAYU_WALK_DEPTH ||
+	    *nodes >= VAYU_WALK_MAX) {
+		return 0;
+	}
+	(*nodes)++;
 	@try {
-		if ([vc respondsToSelector:@selector(setRootController:)]) {
-			((void (*)(id, SEL, id))objc_msgSend)(vc, @selector(setRootController:), nav);
-		}
-	} @catch (NSException *ex) {
-		log_exception("about-native.setRootController", ex);
-	}
-	@try {
-		if (parent != nil && parent != blank && parent != vc &&
-		    [vc respondsToSelector:@selector(setParentController:)]) {
-			((void (*)(id, SEL, id))objc_msgSend)(vc, @selector(setParentController:), parent);
-		}
-	} @catch (NSException *ex) {
-		log_exception("about-native.setParentController", ex);
-	}
-	spec_cls = objc_lookUpClass("PSSpecifier");
-	if (spec_cls != Nil && [spec_cls respondsToSelector:
-	    @selector(preferenceSpecifierNamed:target:set:get:detail:cell:edit:)]) {
-		@try {
-			/* (cell 0 is PSGroupCell: the pane's own data source fills the table) */
-			spec = ((id (*)(id, SEL, id, id, SEL, SEL, Class, int, Class))objc_msgSend)(
-			    (id)spec_cls,
-			    @selector(preferenceSpecifierNamed:target:set:get:detail:cell:edit:),
-			    @"About", nil, (SEL)NULL, (SEL)NULL, Nil, 0, Nil);
-		} @catch (NSException *ex) {
-			log_exception("about-native.specifier", ex);
-			spec = nil;
-		}
-	}
-	if (spec != nil) {
-		@try {
-			if ([spec respondsToSelector:@selector(setProperty:forKey:)]) {
-				((void (*)(id, SEL, id, id))objc_msgSend)(spec,
-				    @selector(setProperty:forKey:), @"PSGAboutDataSource",
-				    @"PSDataSourceClassKey");
+		Class table_class = (Class)objc_getClass("UITableView");
+
+		if (table_class != Nil &&
+		    ((BOOL (*)(id, SEL, Class))objc_msgSend)(view, @selector(isKindOfClass:),
+			table_class)) {
+			long sections = 0;
+			long section;
+
+			if (vayu_responds(view, @selector(numberOfSections))) {
+				sections = ((long (*)(id, SEL))objc_msgSend)(view,
+				    @selector(numberOfSections));
 			}
-		} @catch (NSException *ex) {
-			log_exception("about-native.setProperty", ex);
-		}
-		@try {
-			if ([vc respondsToSelector:@selector(setSpecifier:)]) {
-				((void (*)(id, SEL, id))objc_msgSend)(vc, @selector(setSpecifier:), spec);
+			if (sections > 4) {
+				sections = 4;
 			}
-		} @catch (NSException *ex) {
-			log_exception("about-native.setSpecifier", ex);
-		}
-	}
-	@try {
-		if ([vc respondsToSelector:@selector(reloadSpecifiers)]) {
-			((void (*)(id, SEL))objc_msgSend)(vc, @selector(reloadSpecifiers));
+			for (section = 0; section < sections; section++) {
+				rows += (unsigned long)((long (*)(id, SEL, long))objc_msgSend)(
+				    view, @selector(numberOfRowsInSection:), section);
+			}
 		}
 	} @catch (NSException *ex) {
-		log_exception("about-native.reloadSpecifiers", ex);
+		(void)ex;
 	}
-	@try {
-		id t = vayu_get(vc, @selector(title));
-		if (t == nil || [(NSString *)t length] == 0) {
-			((void (*)(id, SEL, id))objc_msgSend)(vc, @selector(setTitle:), @"About");
-		}
-	} @catch (NSException *ex) {
-		log_exception("about-native.setTitle", ex);
-	}
+	kids = vayu_get(view, @selector(subviews));
+	n = vayu_array_count(kids);
+	for (i = 0; i < n; i++) {
+		id kid = nil;
 
-	/* the stack, with the blank controller swapped for this one */
-	stack = (NSArray *)vayu_get(nav, @selector(viewControllers));
-	if (stack == nil || [stack count] == 0) {
-		say_always("about-native", why != NULL ? why : "?", "empty stack: nothing to replace");
+		@try {
+			kid = ((id (*)(id, SEL, unsigned long))objc_msgSend)(kids,
+			    @selector(objectAtIndex:), i);
+		} @catch (NSException *ex) {
+			(void)ex;
+			kid = nil;
+		}
+		rows += vayu_table_rows(kid, depth + 1, nodes);
+	}
+	return rows;
+}
+
+static void
+vayu_walk_content(id view, unsigned depth, unsigned *nodes, unsigned *list, unsigned *text)
+{
+	id kids;
+	unsigned long n;
+	unsigned long i;
+
+	if (view == nil || nodes == NULL || list == NULL || text == NULL ||
+	    depth > VAYU_WALK_DEPTH || *nodes >= VAYU_WALK_MAX) {
+		return;
+	}
+	(*nodes)++;
+	switch (vp33_view_kind_for_class(object_getClassName(view))) {
+	case VP33_VIEW_LIST:
+		(*list)++;
+		break;
+	case VP33_VIEW_TEXT:
+		(*text)++;
+		break;
+	case VP33_VIEW_OTHER:
+	default:
+		break;
+	}
+	kids = vayu_get(view, @selector(subviews));
+	n = vayu_array_count(kids);
+	for (i = 0; i < n; i++) {
+		id kid = nil;
+
+		@try {
+			kid = ((id (*)(id, SEL, unsigned long))objc_msgSend)(kids,
+			    @selector(objectAtIndex:), i);
+		} @catch (NSException *ex) {
+			(void)ex;
+			kid = nil;
+		}
+		vayu_walk_content(kid, depth + 1, nodes, list, text);
+	}
+}
+
+static unsigned long
+vayu_pane_rows(id view)
+{
+	unsigned nodes = 0;
+
+	return vayu_table_rows(view, 0, &nodes);
+}
+
+/* =========================================================================
+ * 8. Fill the pushed About pane, if and only if it is still blank
+ * ========================================================================= */
+
+static int
+vayu_populate(id vc)
+{
+	unsigned long pane_rows;
+	int already;
+	char line[VP33_DETAIL_MAX];
+	char detail[VAYU_VALUE_MAX];
+	int i;
+
+	if (vc == nil) {
 		return 0;
 	}
-	next = (id)[NSMutableArray arrayWithArray:stack];
-	if (next == nil) {
+	if (!vayu_flag(vc, @selector(isViewLoaded))) {
+		vayu_say_always("about-fill", "skipped",
+		    "the pane has not loaded its view: not forcing it");
 		return 0;
 	}
-	if (blank != nil && [next lastObject] == blank) {
-		[next removeLastObject];
+	already = objc_getAssociatedObject(vc, &vayu_table_key) != nil ? 1 : 0;
+	pane_rows = vayu_pane_rows(vayu_get(vc, @selector(view)));
+	vayu_collect_rows();
+	if (!vp33_table_population_ok(vayu_row_count, already, pane_rows)) {
+		snprintf(line, sizeof(line), "not filled: rows=%d already=%d pane_rows=%lu",
+		    vayu_row_count, already, pane_rows);
+		vayu_say_always("about-fill", "skipped", line);
+		return 0;
 	}
-	[next addObject:vc];
-	if (orig_nav_set != NULL) {
-		((void (*)(id, SEL, id, BOOL))orig_nav_set)(nav,
-		    @selector(setViewControllers:animated:), next, NO);
-	} else {
-		@try {
-			((void (*)(id, SEL, id, BOOL))objc_msgSend)(nav,
-			    @selector(setViewControllers:animated:), next, NO);
-		} @catch (NSException *ex) {
-			log_exception("about-native.setViewControllers", ex);
-			return 0;
-		}
+	if (!vayu_build_table(vc)) {
+		return 0;
 	}
-
-	/* and what it turned out to be: the next run's log answers the rest */
-	{
-		char detail[400];
-		unsigned long specs = 0;
-		const char *scls;
-
-		(void)vayu_get(vc, @selector(view));
-		@try {
-			specs = vayu_count(vc, @selector(specifiers));
-		} @catch (NSException *ex) {
-			log_exception("about-native.specifiers", ex);
-		}
-		scls = object_getClassName(vc);
-		snprintf(detail, sizeof(detail),
-		    "%s: %s placed (stack=%lu specifiers=%lu pluginLoader=%d)",
-		    why != NULL ? why : "?", scls != NULL ? scls : "?",
-		    (unsigned long)[next count], specs,
-		    objc_lookUpClass("_TtC13AboutSettings25AboutSettingsPluginLoader") != Nil ? 1 : 0);
-		say_always("about-native", "PSGAboutController", detail);
+	snprintf(line, sizeof(line), "filled: style=insetGrouped rows=%d", vayu_row_count);
+	vayu_say_always("about-fill", object_getClassName(vc), line);
+	for (i = 0; i < vayu_row_count && i < 3; i++) {
+		snprintf(detail, sizeof(detail), "%s = %s", vayu_rows[i].label,
+		    vayu_rows[i].value);
+		vayu_say_always("about-fact", vayu_rows[i].label, detail);
 	}
 	return 1;
 }
 
-static void
-vayu_about27_native_push(id nav, id blank, const char *why)
-{
-	int ok = 0;
+/* =========================================================================
+ * 9. Native first: AboutSettings.bundle's own PSGAboutController
+ *
+ * Deliberately not called from a hooked UIKit frame: it runs from the 600 ms block, on the main
+ * queue, with nothing on the stack that holds a bundle lock -- which is exactly the position f32
+ * was not in when it called -[NSBundle loadAndReturnError:] from its own hook.
+ * ========================================================================= */
 
-	if (!native_push_on || nav == nil) {
-		return;
+static int vayu_native_tried;
+
+static int
+vayu_try_native_about(id nav, id blank)
+{
+	NSBundle *bundle = nil;
+	NSError *error = nil;
+	Class cls = Nil;
+	id vc = nil;
+	id stack;
+	id next;
+	id parent = nil;
+	unsigned long count;
+	unsigned long i;
+
+	if (nav == nil) {
+		return 0;
 	}
-	if (native_push_busy) {
-		return;
+	if (vayu_native_tried) {
+		vayu_say_always("about-native", "skipped", "already tried once in this process");
+		return 0;
 	}
-	if (native_push_attempts >= 1) {
-		say_always("about-native", why != NULL ? why : "?", "already tried once: left alone");
-		return;
-	}
-	native_push_attempts = 1;
-	native_push_busy = 1;
+	vayu_native_tried = 1;
 	@try {
-		ok = vayu_about27_push_body(nav, blank, why);
-	} @catch (NSException *ex) {
-		log_exception("about-native", ex);
-		ok = 0;
-	}
-	native_push_busy = 0;
-	if (!ok) {
-		say_always("about-native", why != NULL ? why : "?",
-		    "the blank view controller is untouched");
-	}
-}
-
-/*
- * The 0.8 s look. The block holds the navigation controller it was armed from; the alternative --
- * finding "the current stack" through UIApplication -- is a guess about which window Settings is
- * using, and a guess is worse than 0.8 s of a controller the user is looking at.
- */
-static void
-vayu_about27_recheck(id nav)
-{
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)VP32_RECHECK_MS * NSEC_PER_MSEC),
-	    dispatch_get_main_queue(), ^{
-		struct vp32_push_observation o;
-		enum vp32_push_action action = VP32_PUSH_LEAVE;
-		const char *cls = "?";
-		const char *title = NULL;
-		const char *ntitle = NULL;
-		char detail[VP27_DETAIL_MAX];
-		id top;
-
-		if (!native_push_on || native_push_busy || nav == nil) {
-			return;
-		}
-		top = vayu_get(nav, @selector(topViewController));
-		if (top == nil) {
-			return;
-		}
-		memset(&o, 0, sizeof(o));
-		@try {
-			cls = object_getClassName(top);
-			if (cls == NULL || *cls == 0) {
-				cls = "?";
+		cls = (Class)objc_getClass("PSGAboutController");
+		if (cls == Nil) {
+			bundle = [NSBundle bundleWithPath:
+			    @"/System/Library/PreferenceBundles/AboutSettings.bundle"];
+			if (bundle == nil) {
+				vayu_say_always("about-native", "bundle",
+				    "AboutSettings.bundle not found");
+				return 0;
 			}
-			title = vayu_utf8(top, @selector(title));
-			ntitle = vayu_utf8(vayu_get(top, @selector(navigationItem)), @selector(title));
-			o.native_push_on = native_push_on;
-			o.is_hosting = vp32_class_is_swiftui_hosting(cls);
-			o.is_nav_hosting = vp32_class_is_swiftui_nav_hosting(cls);
-			o.title_is_about = vp32_title_is_about(title) || vp32_title_is_about(ntitle);
-			o.general_loaded = general_loaded;
-			o.about_loaded = about_controller_seen || about_bundle_loaded;
-			o.depth_after = (unsigned)vayu_count(nav, @selector(viewControllers));
-			vayu_about27_measure(top, &o);
-			action = vp32_recheck_decide(&o);
-		} @catch (NSException *ex) {
-			log_exception("about-push.recheck", ex);
-			return;
+			if (![bundle isLoaded] && ![bundle loadAndReturnError:&error]) {
+				vayu_say_always("about-native", "load",
+				    error != nil
+				        ? (const char *)[[error localizedDescription] UTF8String]
+				        : "loadAndReturnError: failed");
+				return 0;
+			}
+			cls = [bundle principalClass];
+			if (cls == Nil) {
+				cls = (Class)objc_getClass("PSGAboutController");
+			}
 		}
-		snprintf(detail, sizeof(detail),
-		    "recheck=%dms title=%s navtitle=%s depth=%u subviews=%u list=%u text=%u "
-		    "general=%d about=%d decide=%s",
-		    VP32_RECHECK_MS, title != NULL ? title : "-", ntitle != NULL ? ntitle : "-",
-		    o.depth_after, o.subviews, o.list_like, o.labels, o.general_loaded, o.about_loaded,
-		    vp32_push_action_name(action));
-		say_always("about-push-recheck", cls, detail);
-		if (action == VP32_PUSH_REPLACE) {
-			vayu_about27_native_push(nav, top, "deferred");
+		if (cls == Nil) {
+			vayu_say_always("about-native", "PSGAboutController",
+			    "the bundle loaded without one");
+			return 0;
 		}
-	});
+		vc = ((id (*)(id, SEL))objc_msgSend)(
+		    ((id (*)(id, SEL))objc_msgSend)((id)cls, @selector(alloc)),
+		    @selector(init));
+		if (vc == nil) {
+			vayu_say_always("about-native", "PSGAboutController",
+			    "alloc/init returned nil");
+			return 0;
+		}
+		if (vayu_responds(vc, @selector(setRootController:))) {
+			((void (*)(id, SEL, id))objc_msgSend)(vc,
+			    @selector(setRootController:), nav);
+		}
+		stack = vayu_get(nav, @selector(viewControllers));
+		count = vayu_array_count(stack);
+		if (count >= 2) {
+			parent = ((id (*)(id, SEL, unsigned long))objc_msgSend)(stack,
+			    @selector(objectAtIndex:), count - 2);
+		}
+		if (parent != nil && parent != blank &&
+		    vayu_responds(vc, @selector(setParentController:))) {
+			((void (*)(id, SEL, id))objc_msgSend)(vc,
+			    @selector(setParentController:), parent);
+		}
+		if (vayu_responds(vc, @selector(reloadSpecifiers))) {
+			((void (*)(id, SEL))objc_msgSend)(vc, @selector(reloadSpecifiers));
+		}
+		/* the same stack, with this pane where the blank one was */
+		next = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("NSMutableArray"),
+		    @selector(alloc));
+		next = ((id (*)(id, SEL))objc_msgSend)(next, @selector(init));
+		if (next == nil) {
+			return 0;
+		}
+		for (i = 0; i < count; i++) {
+			id member = ((id (*)(id, SEL, unsigned long))objc_msgSend)(stack,
+			    @selector(objectAtIndex:), i);
+
+			if (member != blank) {
+				((void (*)(id, SEL, id))objc_msgSend)(next,
+				    @selector(addObject:), member);
+			}
+		}
+		((void (*)(id, SEL, id))objc_msgSend)(next, @selector(addObject:), vc);
+		vayu_suppress_nav = 1;
+		((void (*)(id, SEL, id, BOOL))objc_msgSend)(nav,
+		    @selector(setViewControllers:animated:), next, NO);
+		vayu_suppress_nav = 0;
+		(void)vayu_get(vc, @selector(view));
+		vayu_say_always("about-native", "PSGAboutController",
+		    "placed in the About stack (native first)");
+		vayu_arm_recheck(nav, vc);	/* (and fill it too, if it drew nothing) */
+		return 1;
+	} @catch (NSException *ex) {
+		vayu_suppress_nav = 0;
+		vayu_log_exception("about-native", ex);
+		return 0;
+	}
 }
 
-/* the two entries into the push, kept identical in shape: observe, forward, then act */
-static void
-swizzled_nav_pushViewController(id self, SEL _cmd, id vc, BOOL animated)
-{
-	typedef void (*Fn)(id, SEL, id, BOOL);
-	enum vp32_push_action action = VP32_PUSH_LEAVE;
-	unsigned depth_after = 0;
-	const char *navcls = object_getClassName(self);
+/* =========================================================================
+ * 10. The 600 ms look, on the main queue, through dispatch_after_f (no blocks)
+ * ========================================================================= */
 
-	if (enabled() && about_fix_on && !native_push_busy) {
-		say("nav-class", navcls != NULL ? navcls : "?", "drove a push");
+struct vayu_after {
+	void	*nav;
+	void	*vc;
+	int	attempt;
+};
+
+static int vayu_armed;
+
+static void
+vayu_after_fire(void *context)
+{
+	struct vayu_after *a = (struct vayu_after *)context;
+	id nav;
+	id vc;
+	enum vp33_push_action action = VP33_ACT_LEAVE;
+
+	if (a == NULL) {
+		return;
+	}
+	nav = (__bridge id)a->nav;
+	vc = (__bridge id)a->vc;
+	@try {
+		id top = nav != nil ? vayu_get(nav, @selector(topViewController)) : nil;
+
+		if (top != nil && top != vc) {
+			vayu_say_always("about-recheck", "stale",
+			    "the pane is no longer on top: left alone");
+		} else if (vc != nil) {
+			action = vayu_observe(nav, vc,
+			    (unsigned)vayu_count(nav, @selector(viewControllers)), 0);
+			if (action == VP33_ACT_NATIVE_FIRST && !vayu_try_native_about(nav, vc)) {
+				action = VP33_ACT_POPULATE;
+			}
+			if (action == VP33_ACT_POPULATE) {
+				(void)vayu_populate(vc);
+			}
+		}
+	} @catch (NSException *ex) {
+		vayu_log_exception("about-recheck", ex);
+	}
+	if (a->nav != NULL) {
+		CFRelease(a->nav);
+	}
+	if (a->vc != NULL) {
+		CFRelease(a->vc);
+	}
+	free(a);
+}
+
+static void
+vayu_arm_recheck(id nav, id vc)
+{
+	struct vayu_after *a;
+
+	if (nav == nil || vc == nil) {
+		return;
+	}
+	if (!vayu_is_main()) {
+		return;		/* (nav pushes are main-thread; a background one is not ours) */
+	}
+	if (vayu_armed >= VAYU_REARM_MAX) {
+		return;
+	}
+	a = (struct vayu_after *)calloc(1, sizeof(*a));
+	if (a == NULL) {
+		return;
+	}
+	a->nav = (void *)(__bridge_retained CFTypeRef)nav;
+	a->vc = (void *)(__bridge_retained CFTypeRef)vc;
+	a->attempt = 1;
+	vayu_armed++;
+	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,
+	    (int64_t)VP33_RECHECK_MS * NSEC_PER_MSEC), dispatch_get_main_queue(), a,
+	    vayu_after_fire);
+}
+
+/* =========================================================================
+ * 11. The observation and its decision (one log line, one answer, no UIKit mutation)
+ * ========================================================================= */
+
+static enum vp33_push_action
+vayu_observe(id nav, id vc, unsigned depth_after, int at_push)
+{
+	struct vp33_observation o;
+	enum vp33_push_action action = VP33_ACT_LEAVE;
+	char key[VP33_KEY_MAX];
+	char detail[VP33_DETAIL_MAX];
+	const char *cls;
+	const char *title = NULL;
+	const char *ntitle = NULL;
+	unsigned nodes = 0;
+
+	(void)nav;
+	if (vc == nil) {
+		return VP33_ACT_LEAVE;
+	}
+	cls = object_getClassName(vc);
+	if (cls == NULL || *cls == 0) {
+		cls = "?";
+	}
+	memset(&o, 0, sizeof(o));
+	o.native_push_on = vayu_native_push;
+	o.is_about_class = vp33_class_is_about_like(cls);
+	o.is_hosting = vp33_class_is_swiftui_hosting(cls);
+	o.is_nav_hosting = vp33_class_is_swiftui_nav_hosting(cls);
+	o.is_exhost = vp33_class_is_exhost(cls);
+	o.depth_after = depth_after;
+	o.about_loaded = objc_getClass("PSGAboutController") != Nil ? 1 : 0;
+	if (vayu_is_main()) {
 		@try {
-			depth_after = (unsigned)vayu_count(self, @selector(viewControllers)) + 1u;
+			id view = nil;
+
+			title = vayu_utf8(vc, @selector(title));
+			ntitle = vayu_utf8(vayu_get(vc, @selector(navigationItem)),
+			    @selector(title));
+			o.title_is_about = vp33_title_is_about(title) ||
+			    vp33_title_is_about(ntitle);
+			if (vayu_flag(vc, @selector(isViewLoaded))) {
+				view = vayu_get(vc, @selector(view));
+			}
+			if (view != nil) {
+				o.subviews = (unsigned)vayu_count(view, @selector(subviews));
+				vayu_walk_content(view, 0, &nodes, &o.list_like, &o.labels);
+				o.table_rows = (unsigned)vayu_pane_rows(view);
+			}
+			action = at_push ? vp33_push_decide(&o) : vp33_recheck_decide(&o);
 		} @catch (NSException *ex) {
-			log_exception("about-push.viewControllers", ex);
-			depth_after = 0;
+			vayu_log_exception("about-observe", ex);
+			return VP33_ACT_LEAVE;
 		}
-		action = vayu_about27_observe(self, vc, "push", depth_after);
 	}
-	((Fn)orig_nav_push)(self, _cmd, vc, animated);
-	if (action == VP32_PUSH_REPLACE) {
-		vayu_about27_native_push(self, vc, "push");
-	} else if (action == VP32_PUSH_WATCH) {
-		vayu_about27_recheck(self);
+	snprintf(key, sizeof(key), "%s", cls);
+	snprintf(detail, sizeof(detail),
+	    "%s title=%s navtitle=%s depth=%u subviews=%u list=%u text=%u rows=%u about=%d "
+	    "native=%d decide=%s",
+	    at_push ? "push" : "recheck", title != NULL && *title != 0 ? title : "-",
+	    ntitle != NULL && *ntitle != 0 ? ntitle : "-", depth_after, o.subviews,
+	    o.list_like, o.labels, o.table_rows, o.about_loaded, o.native_push_on,
+	    vp33_push_action_name(action));
+	vayu_say_always(at_push ? "about-push" : "about-recheck", key, detail);
+	return action;
+}
+
+/* =========================================================================
+ * 12. The three hooks
+ *
+ * Each one: its own _Thread_local guard, no lock, no allocation in the common path, the original
+ * forwarded untouched, and every line this file adds wrapped in @try/@catch.
+ * ========================================================================= */
+
+static IMP vayu_orig_vdl;
+static IMP vayu_orig_push;
+static IMP vayu_orig_set;
+static int vayu_hooked;
+static _Thread_local int vayu_in_vdl;
+static _Thread_local int vayu_in_push;
+static _Thread_local int vayu_in_set;
+
+static void
+vayu_vdl(id self, SEL _cmd)
+{
+	int outer;
+
+	if (vayu_orig_vdl == NULL) {
+		return;
 	}
+	outer = vp33_reentry_enter(&vayu_in_vdl);
+	if (outer && vayu_about_fix) {
+		@try {
+			vayu_say("nav-vdl", object_getClassName(self), "viewDidLoad");
+		} @catch (NSException *ex) {
+			vayu_log_exception("nav-vdl", ex);
+		}
+	}
+	((void (*)(id, SEL))vayu_orig_vdl)(self, _cmd);
+	if (outer && vayu_about_fix) {
+		@try {
+			vayu_log_vc("uivc", self);
+		} @catch (NSException *ex) {
+			vayu_log_exception("uivc", ex);
+		}
+	}
+	vp33_reentry_leave(&vayu_in_vdl);
 }
 
 static void
-swizzled_nav_setViewControllers(id self, SEL _cmd, id list, BOOL animated)
+vayu_push(id self, SEL _cmd, id vc, BOOL animated)
 {
-	typedef void (*Fn)(id, SEL, id, BOOL);
-	enum vp32_push_action action = VP32_PUSH_LEAVE;
+	enum vp33_push_action action = VP33_ACT_LEAVE;
+	unsigned depth = 0;
+	int outer;
+
+	if (vayu_orig_push == NULL) {
+		return;
+	}
+	if (vayu_suppress_nav) {
+		((void (*)(id, SEL, id, BOOL))vayu_orig_push)(self, _cmd, vc, animated);
+		return;
+	}
+	outer = vp33_reentry_enter(&vayu_in_push);
+	if (outer && vayu_about_fix) {
+		@try {
+			depth = (unsigned)vayu_count(self, @selector(viewControllers)) + 1u;
+			vayu_say("nav-class", object_getClassName(self), "pushed a controller");
+		} @catch (NSException *ex) {
+			vayu_log_exception("nav-class", ex);
+		}
+		action = vayu_observe(self, vc, depth, 1);
+	}
+	((void (*)(id, SEL, id, BOOL))vayu_orig_push)(self, _cmd, vc, animated);
+	if (outer) {
+		if (vayu_about_fix) {
+			@try {
+				vayu_log_vc("about-pushed", vc);
+			} @catch (NSException *ex) {
+				vayu_log_exception("about-pushed", ex);
+			}
+		}
+		if (action == VP33_ACT_WATCH) {
+			vayu_arm_recheck(self, vc);
+		}
+	}
+	vp33_reentry_leave(&vayu_in_push);
+}
+
+static void
+vayu_set_stack(id self, SEL _cmd, id list, BOOL animated)
+{
+	enum vp33_push_action action = VP33_ACT_LEAVE;
 	id last = nil;
-	unsigned depth_after = 0;
-	const char *navcls = object_getClassName(self);
+	unsigned depth = 0;
+	int outer;
 
-	if (enabled() && about_fix_on && !native_push_busy && list != nil) {
-		say("nav-class", navcls != NULL ? navcls : "?", "set the stack");
+	if (vayu_orig_set == NULL) {
+		return;
+	}
+	if (vayu_suppress_nav) {
+		((void (*)(id, SEL, id, BOOL))vayu_orig_set)(self, _cmd, list, animated);
+		return;
+	}
+	outer = vp33_reentry_enter(&vayu_in_set);
+	if (outer && vayu_about_fix) {
 		@try {
-			depth_after = (unsigned)[(NSArray *)list count];
-			last = depth_after > 0 ? [(NSArray *)list lastObject] : nil;
+			depth = (unsigned)vayu_array_count(list);
+			if (depth > 0) {
+				last = ((id (*)(id, SEL))objc_msgSend)(list,
+				    @selector(lastObject));
+			}
 		} @catch (NSException *ex) {
-			log_exception("about-set.viewControllers", ex);
+			vayu_log_exception("nav-set", ex);
 			last = nil;
 		}
 		if (last != nil) {
-			action = vayu_about27_observe(self, last, "set", depth_after);
+			action = vayu_observe(self, last, depth, 1);
 		}
 	}
-	((Fn)orig_nav_set)(self, _cmd, list, animated);
-	if (action == VP32_PUSH_REPLACE) {
-		vayu_about27_native_push(self, last, "set");
-	} else if (action == VP32_PUSH_WATCH) {
-		vayu_about27_recheck(self);
-	}
-}
-
-/* the URL the About pane's bundle is actually asked for with (Swift's Bundle(url:)) */
-static id
-swizzled_bundle_withURL(id self, SEL _cmd, id url)
-{
-	typedef id (*Fn)(id, SEL, id);
-	id b = ((Fn)orig_bundle_with_url)(self, _cmd, url);
-
-	if (enabled() && about_fix_on && url != nil) {
-		@try {
-			const char *p = (const char *)[(NSString *)[url path] UTF8String];
-			if (vp32_bundle_url_interesting(p)) {
-				char name[VP27_KEY_MAX];
-
-				if (vp32_bundle_basename(p, name, sizeof(name)) > 0) {
-					say("bundle-url", p, b != nil ? "found" : "nil");
-				}
+	((void (*)(id, SEL, id, BOOL))vayu_orig_set)(self, _cmd, list, animated);
+	if (outer) {
+		if (last != nil && vayu_about_fix) {
+			@try {
+				vayu_log_vc("about-pushed", last);
+			} @catch (NSException *ex) {
+				vayu_log_exception("about-pushed", ex);
 			}
-		} @catch (NSException *ex) {
-			log_exception("bundle-url", ex);
+		}
+		if (action == VP33_ACT_WATCH) {
+			vayu_arm_recheck(self, last);
 		}
 	}
-	return b;
+	vp33_reentry_leave(&vayu_in_set);
+}
+
+/*
+ * One install, in the constructor, and never again.  The original IMP is read first and checked:
+ * a method that is not there is left alone, a method whose IMP is NULL is left alone, and a method
+ * already carrying our own IMP is not wrapped twice (f32 could do none of the three).
+ */
+static int
+vayu_hook_one(const char *cls_name, const char *sel_name, IMP replacement, IMP *original,
+    int is_class_method)
+{
+	char detail[192];
+
+	if (original == NULL || replacement == NULL || cls_name == NULL || sel_name == NULL) {
+		return 0;
+	}
+	@try {
+		Class cls = (Class)objc_getClass(cls_name);
+		SEL sel = sel_registerName(sel_name);
+		Method method;
+		IMP old;
+
+		if (cls == Nil) {
+			snprintf(detail, sizeof(detail), "%-34s class not in this process",
+			    sel_name);
+			vayu_say_always("objc-hook", cls_name, detail);
+			return 0;
+		}
+		method = is_class_method ? class_getClassMethod(cls, sel)
+		                         : class_getInstanceMethod(cls, sel);
+		if (method == NULL) {
+			snprintf(detail, sizeof(detail), "%-34s no such method", sel_name);
+			vayu_say_always("objc-hook", cls_name, detail);
+			return 0;
+		}
+		old = method_getImplementation(method);
+		if (old == NULL) {
+			snprintf(detail, sizeof(detail), "%-34s the IMP is NULL: not replaced",
+			    sel_name);
+			vayu_say_always("objc-hook", cls_name, detail);
+			return 0;
+		}
+		if (old == replacement) {
+			snprintf(detail, sizeof(detail), "%-34s already ours", sel_name);
+			vayu_say_always("objc-hook", cls_name, detail);
+			return 0;
+		}
+		*original = old;
+		(void)method_setImplementation(method, replacement);
+		snprintf(detail, sizeof(detail), "%-34s in", sel_name);
+		vayu_say_always("objc-hook", cls_name, detail);
+		return 1;
+	} @catch (NSException *ex) {
+		vayu_log_exception(cls_name, ex);
+		return 0;
+	}
 }
 
 static void
-install_deep_hooks(const char *why)
+vayu_install_hooks(void)
 {
-	if (!enabled() || !about_fix_on) {
+	if (vayu_hooked) {
 		return;
 	}
-	pthread_mutex_lock(&hook_lock);
-	if (!hooked_bundle_with_url) {
-		Class c = objc_lookUpClass("NSBundle");
-		Method m = c ? class_getClassMethod(c, @selector(bundleWithURL:)) : NULL;
-		if (m != NULL) {
-			orig_bundle_with_url = method_setImplementation(m, (IMP)swizzled_bundle_withURL);
-			hooked_bundle_with_url = 1;
-			pthread_mutex_unlock(&hook_lock);
-			say_always("objc-hook", "NSBundle.+bundleWithURL:", why);
-			pthread_mutex_lock(&hook_lock);
-		}
-	}
-	if (!hooked_nav_push) {
-		Class c = objc_lookUpClass("UINavigationController");
-		Method m = c ? class_getInstanceMethod(c, @selector(pushViewController:animated:)) : NULL;
-		if (m != NULL) {
-			orig_nav_push = method_setImplementation(m, (IMP)swizzled_nav_pushViewController);
-			hooked_nav_push = 1;
-			pthread_mutex_unlock(&hook_lock);
-			say_always("objc-hook", "UINavigationController.-pushViewController:animated:", why);
-			pthread_mutex_lock(&hook_lock);
-		}
-	}
-	if (!hooked_nav_set) {
-		Class c = objc_lookUpClass("UINavigationController");
-		Method m = c ? class_getInstanceMethod(c, @selector(setViewControllers:animated:)) : NULL;
-		if (m != NULL) {
-			orig_nav_set = method_setImplementation(m, (IMP)swizzled_nav_setViewControllers);
-			hooked_nav_set = 1;
-			pthread_mutex_unlock(&hook_lock);
-			say_always("objc-hook", "UINavigationController.-setViewControllers:animated:", why);
-			pthread_mutex_lock(&hook_lock);
-		}
-	}
-	pthread_mutex_unlock(&hook_lock);
+	vayu_hooked = 1;	/* (this only ever runs from the constructor) */
+	vayu_hook_one("UIViewController", "viewDidLoad", (IMP)vayu_vdl, &vayu_orig_vdl, 0);
+	vayu_hook_one("UINavigationController", "pushViewController:animated:", (IMP)vayu_push,
+	    &vayu_orig_push, 0);
+	vayu_hook_one("UINavigationController", "setViewControllers:animated:",
+	    (IMP)vayu_set_stack, &vayu_orig_set, 0);
 }
 
-static void
-install_about_hooks(const char *why)
-{
-	if (!enabled() || !about_fix_on) {
-		return;
-	}
-	pthread_mutex_lock(&hook_lock);
-	if (!hooked_uivc) {
-		Class c = objc_lookUpClass("UIViewController");
-		Method m = c ? class_getInstanceMethod(c, @selector(viewDidLoad)) : NULL;
-		if (m != NULL) {
-			orig_uivc_vdl = method_setImplementation(m, (IMP)swizzled_uivc_viewDidLoad);
-			hooked_uivc = 1;
-			pthread_mutex_unlock(&hook_lock);
-			say_always("objc-hook", "UIViewController.viewDidLoad", why);
-			pthread_mutex_lock(&hook_lock);
-		}
-	}
-	if (!hooked_bundle_load_err) {
-		Class c = objc_lookUpClass("NSBundle");
-		Method m = c ? class_getInstanceMethod(c, @selector(loadAndReturnError:)) : NULL;
-		if (m != NULL) {
-			orig_bundle_load_err = method_setImplementation(m, (IMP)swizzled_bundle_loadAndReturnError);
-			hooked_bundle_load_err = 1;
-			pthread_mutex_unlock(&hook_lock);
-			say_always("objc-hook", "NSBundle.loadAndReturnError:", why);
-			pthread_mutex_lock(&hook_lock);
-		}
-	}
-	if (!hooked_bundle_load) {
-		Class c = objc_lookUpClass("NSBundle");
-		Method m = c ? class_getInstanceMethod(c, @selector(load)) : NULL;
-		if (m != NULL) {
-			orig_bundle_load = method_setImplementation(m, (IMP)swizzled_bundle_load);
-			hooked_bundle_load = 1;
-			pthread_mutex_unlock(&hook_lock);
-			say_always("objc-hook", "NSBundle.load", why);
-			pthread_mutex_lock(&hook_lock);
-		}
-	}
-	if (!hooked_bundle_with_path) {
-		Class c = objc_lookUpClass("NSBundle");
-		Method m = c ? class_getClassMethod(c, @selector(bundleWithPath:)) : NULL;
-		if (m != NULL) {
-			orig_bundle_with_path = method_setImplementation(m, (IMP)swizzled_bundle_withPath);
-			hooked_bundle_with_path = 1;
-			pthread_mutex_unlock(&hook_lock);
-			say_always("objc-hook", "NSBundle.+bundleWithPath:", why);
-			pthread_mutex_lock(&hook_lock);
-		}
-	}
-	if (!hooked_sim_ctx) {
-		Class c = objc_lookUpClass("PSSimStatusCache");
-		Method m = c ? class_getInstanceMethod(c, @selector(subscriptionContexts)) : NULL;
-		if (m != NULL) {
-			orig_sim_ctx = method_setImplementation(m, (IMP)swizzled_subscriptionContexts);
-			hooked_sim_ctx = 1;
-			pthread_mutex_unlock(&hook_lock);
-			say_always("objc-hook", "PSSimStatusCache.subscriptionContexts", why);
-			pthread_mutex_lock(&hook_lock);
-		}
-	}
-	if (!hooked_mei_len) {
-		Class c = objc_lookUpClass("PSUICoreTelephonySubscriberCache");
-		Method m = c ? class_getInstanceMethod(c, @selector(mobileEquipmentInfoLength)) : NULL;
-		if (m != NULL) {
-			orig_mei_len = method_setImplementation(m, (IMP)swizzled_mobileEquipmentInfoLength);
-			hooked_mei_len = 1;
-			pthread_mutex_unlock(&hook_lock);
-			say_always("objc-hook", "PSUICoreTelephonySubscriberCache.mobileEquipmentInfoLength", why);
-			pthread_mutex_lock(&hook_lock);
-		}
-	}
-	if (!hooked_about_load) {
-		Class c = objc_lookUpClass("PSGAboutDataSource");
-		Method m = c ? class_getInstanceMethod(c, @selector(loadSpecifiers)) : NULL;
-		if (m != NULL) {
-			const char *enc = method_getTypeEncoding(m);
-			about_load_is_void = (enc != NULL && enc[0] == 'v');
-			orig_about_load = method_setImplementation(m,
-			    about_load_is_void ? (IMP)swizzled_about_loadSpecifiers_void
-			                       : (IMP)swizzled_about_loadSpecifiers_id);
-			hooked_about_load = 1;
-			pthread_mutex_unlock(&hook_lock);
-			say_always("objc-hook", "PSGAboutDataSource.loadSpecifiers", enc ? enc : "?");
-			pthread_mutex_lock(&hook_lock);
-		}
-	}
-	if (!hooked_about_values) {
-		Class c = objc_lookUpClass("PSGAboutDataSource");
-		Method m = c ? class_getInstanceMethod(c, @selector(_loadValues)) : NULL;
-		if (m != NULL) {
-			orig_about_values = method_setImplementation(m, (IMP)swizzled_about_loadValues);
-			hooked_about_values = 1;
-			pthread_mutex_unlock(&hook_lock);
-			say_always("objc-hook", "PSGAboutDataSource._loadValues", why);
-			pthread_mutex_lock(&hook_lock);
-		}
-	}
-	if (!hooked_about_vdl) {
-		Class c = objc_lookUpClass("PSGAboutController");
-		Method m = c ? class_getInstanceMethod(c, @selector(viewDidLoad)) : NULL;
-		if (m != NULL) {
-			orig_about_vdl = method_setImplementation(m, (IMP)swizzled_about_viewDidLoad);
-			hooked_about_vdl = 1;
-			/* f32: the class exists, so its bundle is in -- the push decision's "about_loaded" */
-			about_controller_seen = 1;
-			pthread_mutex_unlock(&hook_lock);
-			say_always("objc-hook", "PSGAboutController.viewDidLoad", why);
-			pthread_mutex_lock(&hook_lock);
-		}
-	}
-	pthread_mutex_unlock(&hook_lock);
-	/* f32: and the three hooks that watch the push (idempotent, no-op when already in) */
-	install_deep_hooks(why);
-}
-
-#define VAYU_PREFS27_INTERPOSE(replacement, replacee)                                      \
-	__attribute__((used)) static struct { const void *replacement; const void *replacee; } \
-	vayu_prefs27_interpose_##replacee __attribute__((section("__DATA,__interpose"))) =      \
-	    { (const void *)(uintptr_t)&replacement, (const void *)(uintptr_t)&replacee }
-
-VAYU_PREFS27_INTERPOSE(vayu_copy_answer, MGCopyAnswer);
-/* f31b: removed MGGetBoolAnswer __DATA,__interpose so dlsym resolves real libMobileGestalt in dyld_shared_cache */
-VAYU_PREFS27_INTERPOSE(vayu_look_up, bootstrap_look_up);
-VAYU_PREFS27_INTERPOSE(vayu_look_up2, bootstrap_look_up2);
+/* =========================================================================
+ * 13. The constructor
+ * ========================================================================= */
 
 __attribute__((constructor)) static void
 vayu_prefs27_start(void)
 {
-	int shim = enabled();   /* (the boot arguments are read once, in enabled(), for both gates) */
+	char detail[320];
 
+	vayu_log_init();
+	vayu_read_bootargs();
+	snprintf(detail, sizeof(detail),
+	    "f33 on=%d about=%d native=%d cell27=%d keys=%d log=%s", vayu_gate, vayu_about_fix,
+	    vayu_native_push, vayu_cell27, VP33_MG_KEYS_MAX,
+	    vayu_log_fd >= 0 ? "open" : "none");
+	vayu_say_always("ctor", "prefs27", detail);
 	/*
-	 * f31: the prologue patch has its own boot argument (vayu_about27_mg_patch=1, default 0) and does
-	 * not need f30's gate: About's MobileGestalt answers are a different problem from the panes'
-	 * exceptions, and a run with only this one is what tells the two apart. It goes first, so that a
-	 * pane which asks MobileGestalt while it loads already gets the answers.
+	 * The prologue patch has its own boot argument and does not need the gate (f31's argument,
+	 * kept): a pane that asks MobileGestalt while it loads already gets the answers.
 	 */
-	mg_patch_on = mg_wanted();
-	if (mg_patch_on) {
-		mg_install();
+	if (vp33_mg_patch_on(vayu_bootargs)) {
+		vayu_mg_install();
 	}
-	if (!shim) {
+	if (!vayu_gate) {
 		return;
 	}
-	if (about_fix_on) {
-		NSSetUncaughtExceptionHandler(vayu_uncaught_handler);
-		install_about_hooks("ctor");       /* (installs the f32 deep hooks too) */
-		install_deep_hooks("ctor");
-		[[NSNotificationCenter defaultCenter]
-		    addObserverForName:NSBundleDidLoadNotification
-		                object:nil
-		                 queue:nil
-		            usingBlock:^(NSNotification *note) {
-		                NSBundle *b = (NSBundle *)[note object];
-		                const char *bp = b ? [[b bundlePath] UTF8String] : NULL;
-		                if (is_interesting_bundle(bp)) {
-		                    say_always("bundle-didLoad", bp ? bp : "?", "notif");
-		                }
-		                /* f32: a bundle that loaded is a fact the push decision reads */
-		                vayu_about27_note_loaded_path(bp);
-		                install_about_hooks("NSBundleDidLoad");
-		                install_deep_hooks("NSBundleDidLoad");
-		            }];
+	if (vayu_about_fix) {
+		NSSetUncaughtExceptionHandler(vayu_uncaught);
+		/*
+		 * The one install.  No hook below can install, replace or uninstall anything, which
+		 * is the structural fix for f32: its installers ran from inside the very framework
+		 * calls they had replaced, holding their own lock across the objc runtime's.
+		 */
+		vayu_install_hooks();
 	}
 }
