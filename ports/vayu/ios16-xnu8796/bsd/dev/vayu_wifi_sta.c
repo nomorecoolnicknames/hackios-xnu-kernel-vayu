@@ -120,6 +120,10 @@
 #include <sys/vayu_wifi_awdl.h>
 #include <sys/vayu_wifi_sta.h>
 #include <sys/vayu_wifi_smmu.h>
+#include <sys/vayu_cell_net.h>
+#include <sys/vayu_street_net_power_logic.h>
+
+extern bool vayu_cpufreq_display_is_off(void);
 
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
 extern uint64_t kvtophys(vm_offset_t va);
@@ -132,6 +136,9 @@ extern uint32_t vayu_net_keep_secs(void);
 #define EV_PEER_STA_KICKOUT     0x6001U
 #define EV_MGMT_RX              0x7001U
 #define EV_MGMT_TX_COMPL        0x7006U
+#define EV_ROAM                 0xb001U
+#define ROAM_REASON_BEACON_MISS 2U
+#define RECONN_SCREEN_OFF_WAIT_MS 180000U
 #define CMD_VDEV_START          0x5003U
 #define CMD_VDEV_STOP           0x5006U
 #define CMD_VDEV_UP             0x5005U
@@ -213,6 +220,9 @@ target_name_for_log(char *out, size_t out_size)
 
 /* ---- i16-06: the boot arguments of what may be joined and at what rate (each read in vayu_sta_reset) */
 static bool roam_fix;                   /* vayu_wifi_roam_fix=1: another BSSID of the same network */
+static bool wifi_out_save;              /* f37 (vayu_wifi_out_save=1): outdoor screen-off scan backoff */
+static bool wifi_linkloss_f41;          /* f41-04 (vayu_wifi_linkloss=1): strict BMISS/disconnect & flush */
+static bool rc_was_disp_off;
 static bool band24;                     /* vayu_wifi_band24=1: 2.4 GHz channels 1..14 as well */
 static bool ht_on;                      /* vayu_wifi_ht=1: 802.11n/ac elements, rates, channel width */
 static bool ps_on;                      /* vayu_wifi_ps=1: static SM power save, no PS "off" on a join */
@@ -456,6 +466,14 @@ vayu_sta_reset(int (*log)(const char *format, ...))
 	 * ask for a join, and en0 and the station must exist for it to ask) */
 	vayu_rsn_reset(log);
 	vayu_net_reset(log);
+	{
+		uint32_t f37 = 0, ll = 0;
+		if (PE_parse_boot_argn("vayu_f37", &f37, sizeof(f37)) && f37 != 0) mode = 1;
+		if (PE_parse_boot_argn("vayu_wifi_linkloss", &ll, sizeof(ll)) && ll != 0) {
+			mode = 1;
+			wifi_linkloss_f41 = true;
+		}
+	}
 	PE_parse_boot_argn("vayu_wifi_reconn", &mode, sizeof(mode));
 	rc.on = mode != 0 || vayu_wifi_native();
 	if (rc.on) {
@@ -470,9 +488,19 @@ vayu_sta_reset(int (*log)(const char *format, ...))
 		}
 	}
 	/* i16-06: what may be joined and at what rate, each behind its own argument (all default 0) */
-	mode = 0;
-	PE_parse_boot_argn("vayu_wifi_roam_fix", &mode, sizeof(mode));
-	roam_fix = mode != 0 || vayu_wifi_native();
+	{
+		/* f41-04: wire roam_fix & out_save to vayu_wifi_linkloss / vayu_i16_power_save */
+		uint32_t f37 = 0, pwr = 0;
+		(void)PE_parse_boot_argn("vayu_f37", &f37, sizeof(f37));
+		(void)PE_parse_boot_argn("vayu_i16_power_save", &pwr, sizeof(pwr));
+		mode = (f37 != 0 || wifi_linkloss_f41) ? 1 : 0;
+		PE_parse_boot_argn("vayu_wifi_roam_fix", &mode, sizeof(mode));
+		roam_fix = mode != 0 || vayu_wifi_native();
+		mode = (f37 != 0 || pwr != 0) ? 1 : 0;
+		PE_parse_boot_argn("vayu_wifi_out_save", &mode, sizeof(mode));
+		wifi_out_save = mode != 0;
+	}
+	rc_was_disp_off = false;
 	if (roam_fix) {
 		tlog("vayu-wifi: W25r roam_fix=1: a rejoin may take another BSSID of the name, a join of the "
 		    "same name keeps the cached PMK and sends its PMKID, and only the new AP's EAPOL is taken\n");
@@ -507,7 +535,13 @@ vayu_sta_reset(int (*log)(const char *format, ...))
 		    "image has none (a regular file of 64 hex digits, 0600; a wake re-reads it and asks "
 		    "for the network back)\n");
 	}
-	mode = 0;
+	{
+		/* f41-04: vayu_i16_power_save enables vayu_wifi_ps unless explicitly =0 */
+		uint32_t f37 = 0, pwr = 0;
+		(void)PE_parse_boot_argn("vayu_f37", &f37, sizeof(f37));
+		(void)PE_parse_boot_argn("vayu_i16_power_save", &pwr, sizeof(pwr));
+		mode = (f37 != 0 || pwr != 0) ? 1 : 0;
+	}
 	PE_parse_boot_argn("vayu_wifi_ps", &mode, sizeof(mode));
 	ps_on = mode != 0;
 	if (ps_on) {
@@ -763,8 +797,22 @@ vayu_sta_wmi_rx(uint32_t id, const uint8_t *p, uint32_t len)
 		break;
 	case EV_VDEV_STOPPED:
 		(void)first_tlv(p, len, v, 1);
-		st.stopped = true;
-		tlog("vayu-wifi: w23: VDEV_STOPPED vdev %u\n", v[0]);
+		if (!wifi_linkloss_f41 || v[0] == 0U) {
+			st.stopped = true;
+		}
+		if (st.state == ST_WINDOW) {
+			uint32_t dreason = 0;
+			if (wifi_linkloss_f41) {
+				if (vayu_f41_wmi_event_is_sta_disconnect(EV_VDEV_STOPPED, v[0], 0, NULL, st.bssid, &dreason)) {
+					st.ap_left = true;
+					st.ap_reason = dreason;
+				}
+			} else if (roam_fix) {
+				st.ap_left = true;
+				st.ap_reason = 3;
+			}
+		}
+		tlog("vayu-wifi: w23: VDEV_STOPPED vdev %u (state %u)\n", v[0], st.state);
 		break;
 	case EV_MGMT_TX_COMPL:        /* {desc_id, status, pdev_id, ppdu_id, ack_rssi} */
 		(void)first_tlv(p, len, v, 5);
@@ -784,9 +832,43 @@ vayu_sta_wmi_rx(uint32_t id, const uint8_t *p, uint32_t len)
 		}
 		break;
 	}
-	case EV_PEER_STA_KICKOUT:
+	case EV_PEER_STA_KICKOUT: {
+		/* f41-04: peer MAC & expanded ROAM reasons filtered strictly to STA vdev 0 */
+		const uint8_t *pmac = (len >= 10U && rd16(p) >= 6U) ? (p + 4) : NULL;
+		uint32_t dreason = 0;
 		st.w_kickout++;
-		tlog("vayu-wifi: w23: PEER_STA_KICKOUT (state %u)\n", st.state);
+		if (st.state == ST_WINDOW) {
+			if (wifi_linkloss_f41) {
+				if (vayu_f41_wmi_event_is_sta_disconnect(EV_PEER_STA_KICKOUT, 0, 0, pmac, st.bssid, &dreason)) {
+					st.ap_left = true;
+					st.ap_reason = dreason;
+				}
+			} else if (roam_fix) {
+				st.ap_left = true;
+				st.ap_reason = 4;
+			}
+		}
+		tlog("vayu-wifi: w23: PEER_STA_KICKOUT (state %u%s)\n", st.state,
+		    st.ap_left ? ", link lost" : "");
+		break;
+	}
+	case EV_ROAM:
+		l = first_tlv(p, len, v, 2);
+		if (l >= 8) {
+			uint32_t dreason = 0;
+			tlog("vayu-wifi: w23: ROAM_EVENT vdev %u reason %u (state %u)\n", v[0], v[1], st.state);
+			if (st.state == ST_WINDOW) {
+				if (wifi_linkloss_f41) {
+					if (vayu_f41_wmi_event_is_sta_disconnect(EV_ROAM, v[0], v[1], NULL, st.bssid, &dreason)) {
+						st.ap_left = true;
+						st.ap_reason = dreason;
+					}
+				} else if (roam_fix && v[0] == 0 && v[1] == ROAM_REASON_BEACON_MISS) {
+					st.ap_left = true;
+					st.ap_reason = 4;
+				}
+			}
+		}
 		break;
 	default:
 		break;
@@ -1786,10 +1868,19 @@ rc_alive(uint64_t now)
 
 /* The link is up: what a rejoin needs, and the clock its silence is measured with.  The key is not
  * kept here (bsd/dev/vayu_wifi_rsn.c still holds the PMK and makes a new PTK for the next 4-way). */
+void
+vayu_sta_note_tx_ok(void)
+{
+	if (roam_fix && sta_active && st.state == ST_WINDOW) {
+		rc_heard();
+	}
+}
+
 static void
 rc_link_up(void)
 {
 	rc.last_ms = now_ms();
+	vayu_scan_tx_consec_fail_reset();
 	rc.proven = false;
 	rc.tries = 0;
 	rc.silence_ms = rc_silence_ms(st.bintval);
@@ -1833,9 +1924,10 @@ rc_lost(void)
 static void
 link_lost(const struct vayu_scan_ops *o)
 {
-	if (!rc.on) {
+	if (!rc.on && !roam_fix) {
 		vayu_net_stop();
 		join_finish(o, true, true, true, true);
+		st.ap_left = false;
 		return;
 	}
 	vayu_net_lease_drop();          /* (before the stop: that one forgets which lease was ours) */
@@ -1843,7 +1935,13 @@ link_lost(const struct vayu_scan_ops *o)
 	join_finish(o, true, true, true, true);
 	hakios_sta_lost(0);             /* bsd/dev/hakios.sta.c: "the network joined is gone by itself" */
 	st.ap_left = false;
-	rc_lost();
+	vayu_scan_tx_consec_fail_reset();
+	if (roam_fix) {
+		vayu_cell_net_reassert_default();
+	}
+	if (rc.on) {
+		rc_lost();
+	}
 }
 
 /* ------------------------------------------------------------------------------------------------
@@ -2100,6 +2198,16 @@ sta_join_do(const struct vayu_scan_ops *o)
 		o->log("vayu-wifi: W25 S2 join: ERROR VDEV_UP not sent\n");
 		goto teardown;
 	}
+	if (wifi_linkloss_f41) {
+		uint8_t bm[VAYU_F41_WMI_VDEV_SET_PARAM_LEN];
+		uint32_t blen;
+		blen = vayu_f41_wifi_build_vdev_set_param(bm, sizeof(bm), 0U,
+		    VAYU_F41_VDEV_PARAM_BMISS_FIRST_BCNT, VAYU_F41_WIFI_BMISS_FIRST_DEFAULT);
+		if (blen != 0U) (void)o->wmi_send(bm, blen, CREDIT_WAIT_MS);
+		blen = vayu_f41_wifi_build_vdev_set_param(bm, sizeof(bm), 0U,
+		    VAYU_F41_VDEV_PARAM_BMISS_FINAL_BCNT, VAYU_F41_WIFI_BMISS_FINAL_DEFAULT);
+		if (blen != 0U) (void)o->wmi_send(bm, blen, CREDIT_WAIT_MS);
+	}
 	o->log("vayu-wifi: W25 S2 join: OK PEER_ASSOC (%s) + VDEV_UP sent\n", st.rsn ? "rsn, 4way" : "open");
 
 	/* W25 S3: the 4-way handshake, driven by the EAPOL frames the HTT rx path hands to vayu_wifi_rsn.c */
@@ -2246,12 +2354,19 @@ static int
 sta_leave_request(const struct vayu_scan_ops *o)
 {
 	if (vayu_net_linked()) {
+		if (roam_fix) {
+			vayu_net_lease_drop();
+		}
 		vayu_net_stop_asked();  /* i16-06: vayu_wifi_quietjoin=1 keeps the link-down from wifid */
 	}
 	join_finish(o, st.state >= ST_START && st.state != ST_DONE,
 	    st.state >= ST_AUTH && st.state != ST_DONE, st.state >= ST_AUTH && st.state != ST_DONE,
 	    st.state >= ST_ASSOC && st.state != ST_DONE);
 	vayu_rsn_forget();
+	vayu_scan_tx_consec_fail_reset();
+	if (roam_fix) {
+		vayu_cell_net_reassert_default();
+	}
 	o->log("vayu-wifi: W25r leave: OK the network is left\n");
 	return 0;
 }
@@ -2342,11 +2457,13 @@ rc_step(const struct vayu_scan_ops *o, uint64_t now)
 		 * the flash does). So the attempts start over, spaced out, until a join of iOS's own or
 		 * its leave settles the matter: nothing else here forgets the network.
 		 */
+		uint32_t next_wait = (wifi_out_save && vayu_cpufreq_display_is_off()) ?
+		    RECONN_SCREEN_OFF_WAIT_MS : RECONN_MOST_WAIT_MS;
 		o->log("vayu-wifi: W25r reconn: no link after %u attempts (%u loss(es), %u rejoin(s) this "
 		    "run); the next attempt is in %u ms and the attempts go on while "
-		    "vayu_wifi_var_persist=1\n", rc.tries, rc.losses, rc.rejoins, RECONN_MOST_WAIT_MS);
+		    "vayu_wifi_var_persist=1\n", rc.tries, rc.losses, rc.rejoins, next_wait);
 		rc.tries = 0;
-		rc.next_ms = now + RECONN_MOST_WAIT_MS;
+		rc.next_ms = now + next_wait;
 		return;
 	}
 	rc.tries++;
@@ -2452,8 +2569,21 @@ vayu_sta_run(const struct vayu_scan_ops *o)
 			wake_seen(o, now);
 		}
 		last_tick_ms = now;
+		if (wifi_out_save) {
+			bool disp_off = vayu_cpufreq_display_is_off();
+			if (!disp_off && rc_was_disp_off && rc.on && rc.known && !vayu_net_linked() && rc.next_ms > now) {
+				rc.next_ms = now;
+			}
+			rc_was_disp_off = disp_off;
+		}
 		if (vayu_net_linked() && st.ap_left) {
 			o->log("vayu-wifi: W25r station: the AP is gone (reason %u), the link is down\n", st.ap_reason);
+			link_lost(o);
+		} else if (vayu_net_linked() && roam_fix && vayu_scan_tx_consec_fail() >= 8 &&
+		    now >= rc.last_ms + 3000ULL) {
+			o->log("vayu-wifi: W25r station: %u consecutive HTT TX failures with no RX in %u ms, "
+			    "AP unreachable -> link down (roam_fix)\n", vayu_scan_tx_consec_fail(),
+			    (uint32_t)(now - rc.last_ms));
 			link_lost(o);
 		} else if (vayu_net_linked() && rc.on && !rc_alive(now)) {
 			/* i16-04: the loss nothing announces -- out of range, a dead AP, a long sleep.  The base

@@ -186,21 +186,103 @@ vayu_plist_remove_dict_key(const char *in, size_t in_len, const char *key_name,
 }
 
 /*
+ * f39 M08 Fix 7: Locate `<key>key_name</key>` strictly at root `<dict>` depth (dict_depth == 1),
+ * ignoring nested `<dict>` elements (dict_depth >= 2) and XML comments, and report root `</dict>`.
+ */
+static inline bool
+vayu_pl_find_root_key(const char *s, size_t len, const char *key_name,
+    size_t *entry_from, size_t *val_from, size_t *val_to, size_t *root_close_out)
+{
+	size_t klen = strlen(key_name);
+	size_t i = 0U;
+	int dict_depth = 0;
+	bool found_root = false;
+
+	if (root_close_out != NULL) *root_close_out = 0U;
+	while (i < len) {
+		if (s[i] != '<') {
+			i++;
+			continue;
+		}
+		if (i + 4U <= len && memcmp(s + i, "<!--", 4) == 0) {
+			size_t cend = vayu_pl_elem_end(s, len, i);
+			if (cend == 0U) return false;
+			i = cend;
+			continue;
+		}
+		if (vayu_pl_tag_at(s, len, i, "dict", 4U, false)) {
+			size_t gt = i + 5U;
+			while (gt < len && s[gt] != '>') gt++;
+			if (gt >= len) return false;
+			if (s[gt - 1U] != '/') {
+				dict_depth++;
+				found_root = true;
+			}
+			i = gt + 1U;
+			continue;
+		}
+		if (vayu_pl_tag_at(s, len, i, "dict", 4U, true)) {
+			size_t gt = i + 6U;
+			while (gt < len && s[gt] != '>') gt++;
+			if (gt >= len) return false;
+			if (dict_depth == 1) {
+				if (root_close_out != NULL) *root_close_out = i;
+				return false;
+			}
+			if (dict_depth > 1) dict_depth--;
+			i = gt + 1U;
+			continue;
+		}
+		if (found_root && dict_depth == 1 && vayu_pl_tag_at(s, len, i, "key", 3U, false)) {
+			size_t gt = i + 4U;
+			while (gt < len && s[gt] != '>') gt++;
+			if (gt >= len) return false;
+			size_t text_start = gt + 1U;
+			size_t close = text_start + klen;
+			if (close + 6U <= len &&
+			    memcmp(s + text_start, key_name, klen) == 0 &&
+			    memcmp(s + close, "</key>", 6) == 0) {
+				size_t after = close + 6U;
+				while (after < len && vayu_pl_is_space(s[after])) after++;
+				size_t vend = vayu_pl_elem_end(s, len, after);
+				if (vend == 0U || vend > len) return false;
+				size_t line_start = i;
+				while (line_start > 0U && (s[line_start - 1U] == ' ' || s[line_start - 1U] == '\t')) {
+					line_start--;
+				}
+				size_t entry_end = vend;
+				if (entry_end < len && s[entry_end] == '\r') entry_end++;
+				if (entry_end < len && s[entry_end] == '\n') entry_end++;
+				if (entry_from != NULL) *entry_from = line_start;
+				if (val_from != NULL) *val_from = after;
+				if (val_to != NULL) *val_to = entry_end;
+				return true;
+			}
+			i = gt + 1U;
+			continue;
+		}
+		i++;
+	}
+	return false;
+}
+
+/*
  * Replace or insert a top-level `<key>key_name</key>\n\t<value_xml>` inside the root `<dict>`.
+ * Tracks `<dict>` nesting depth so nested keys with identical names are never clobbered.
  * Returns new length, or 0 on error/overflow.
  */
 static inline size_t
 vayu_plist_set_root_key(const char *in, size_t in_len, const char *key_name, const char *value_xml,
     char *out, size_t out_cap, bool *changed_out)
 {
-	size_t from = 0U, vfrom = 0U, to = 0U;
+	size_t from = 0U, vfrom = 0U, to = 0U, close_dict = 0U;
 	size_t klen = strlen(key_name), vlen = strlen(value_xml);
 
 	if (changed_out != NULL) *changed_out = false;
 	if (!vayu_pl_is_xml(in, in_len) || out == NULL || in_len >= out_cap) {
 		return 0U;
 	}
-	if (vayu_pl_find_key_in(in, 0U, in_len, key_name, &from, &vfrom, &to)) {
+	if (vayu_pl_find_root_key(in, in_len, key_name, &from, &vfrom, &to, &close_dict)) {
 		size_t vend = vayu_pl_elem_end(in, in_len, vfrom);
 		if (vend == 0U) return 0U;
 		if (vend - vfrom == vlen && memcmp(in + vfrom, value_xml, vlen) == 0) {
@@ -218,14 +300,6 @@ vayu_plist_set_root_key(const char *in, size_t in_len, const char *key_name, con
 		return new_len;
 	}
 
-	/* Insert right before the final `</dict>` of the root dictionary */
-	size_t close_dict = 0U;
-	for (size_t i = in_len; i >= 7U; i--) {
-		if (memcmp(in + i - 7U, "</dict>", 7) == 0) {
-			close_dict = i - 7U;
-			break;
-		}
-	}
 	if (close_dict == 0U) return 0U;
 
 	/* "\t<key>" + key_name + "</key>\n\t" + value_xml + "\n" */

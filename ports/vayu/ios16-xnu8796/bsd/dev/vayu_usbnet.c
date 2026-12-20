@@ -30,6 +30,7 @@
  */
 #include <machine/machine_routines.h>
 #include <kern/clock.h>
+#include <kern/locks.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -38,6 +39,7 @@
 #include <stdbool.h>
 #include <sys/systm.h>
 #include <sys/vayu_usbnet.h>
+#include <sys/vayu_usbnet_mux.h> /* M01_USB_MUX */
 #include <vm/vm_kern.h>
 
 #ifndef VM_WIMG_WCOMB
@@ -46,6 +48,8 @@
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
+extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter, integer_t priority,
+    thread_t *new_thread);
 extern void IOSleep(unsigned int milliseconds);
 extern void loader_log_putc(char c);
 extern uint64_t kvtophys(vm_offset_t va);
@@ -335,8 +339,18 @@ look(unsigned when)
 #define GCTL_PRTCAP_DEVICE      (2u << 12)
 #define GUSB2PHYCFG_SUSPHY      (1u << 6)
 #define GUSB2PHYCFG_ENBLSLPM    (1u << 8)
+#define GUCTL1_TX_IPGAP_LINECHECK_DIS (1u << 28) /* sm8150.dtsi: snps,dis-tx-ipgap-linecheck-quirk */
 #define DCFG_SPEED_MASK         0x7u
 #define DCFG_DEVADDR_MASK       USB_DCFG_DEVADDR
+#define DCFG_LPMCAP             (1u << 22)      /* DWC3_DCFG_LPM_CAP */
+#define DCTL_HIRDTHRES_MASK     (0x1fu << 24)   /* DWC3_DCTL_HIRD_THRES_MASK */
+#define DCTL_LPM_NYET_THRES_MASK (0xfu << 20)   /* DWC3_DCTL_LPM_ERRATA_MASK */
+#define DCTL_U1U2_MASK          ((1u << 9) | (1u << 10) | (1u << 11) | (1u << 12))
+#define USB_RECOVERY_GRACE_MS   3000u
+#define USB_RECOVERY_MAX_MS     30000u
+#define USB_RECOVERY_DETACH_MS  300u
+#define USB_RECOVERY_MAX_TRIES  5u
+#define USB_THREAD_PRI_STABLE   92              /* BASEPRI_PREEMPT */
 #define DEVTEN_DISCONNECT       (1u << 0)
 #define DEVTEN_USBRST           (1u << 1)
 #define DEVTEN_CONNECTDONE      (1u << 2)
@@ -354,6 +368,38 @@ static uint32_t usb_level;
 static uint32_t usb_idle_ms = 5;              /* vayu_usbnet=: what the thread was started for */
 static uint32_t usb_delay = 30;         /* usbnet_delay=: seconds before the loader is asked */
 static uint32_t usb_ip = 0x0a0b0002;    /* usbnet_ip=: 10.11.0.2, one uint32 */
+static uint32_t usb_stable;             /* vayu_usb_stable=1: SM8150 quirks + safe EP0 + auto recovery */
+static uint32_t usb_unplugged_ms;       /* f37 (vayu_usb_unplugged_ms=N): deep idle poll when cable is out */
+
+extern bool hakios_spmi_peek(uint16_t id, uint8_t reg, uint8_t *value);
+extern bool vayu_usbnet_ecm_is_configured(void);
+
+static bool
+usb_vbus_present(void)
+{
+	static uint64_t next_check = 0;
+	static bool cached = true;
+	uint64_t now = mach_absolute_time();
+
+	if (now < next_check) {
+		return cached;
+	}
+	clock_interval_to_deadline(1000, NSEC_PER_MSEC, &next_check);
+	uint8_t usbin = 0;
+	if (hakios_spmi_peek(0x213, 0x10, &usbin)) {
+		cached = (usbin & 0x10) != 0;
+	} else {
+		cached = true;
+	}
+	return cached;
+}
+
+static bool usb_was_addressed;
+static bool usb_recovery_armed;
+static uint64_t usb_recovery_deadline;
+static uint32_t usb_recovery_wait_ms;
+static uint32_t usb_recovery_tries;
+static uint32_t usb_recoveries_total;
 
 static vm_offset_t usb_dma;             /* the rings: physically contiguous, uncached */
 static uint64_t usb_dma_pa;
@@ -367,6 +413,12 @@ uint32_t
 vayu_usbnet_level(void)
 {
 	return usb_level;
+}
+
+bool
+vayu_usbnet_stable(void)
+{
+	return usb_stable != 0;
 }
 
 uint32_t
@@ -508,9 +560,11 @@ vayu_usbnet_ep_cmd(unsigned int phys, uint32_t cmd, uint32_t param0, uint32_t pa
 	return vayu_usbnet_ep_cmd_rsc(phys, cmd, param0, param1, param2, NULL);
 }
 
-int
-vayu_usbnet_ep_cmd_rsc(unsigned int phys, uint32_t cmd, uint32_t param0, uint32_t param1, uint32_t param2,
-    uint32_t *rsc)
+static LCK_GRP_DECLARE(usbnet_phy_lck_grp, "vayu-usbnet-phy");
+static LCK_MTX_DECLARE(usbnet_phy_lock, &usbnet_phy_lck_grp);
+
+static int
+ep_cmd_rsc_run(unsigned int phys, uint32_t cmd, uint32_t param0, uint32_t param1, uint32_t param2, uint32_t *rsc)
 {
 	uint32_t cfg = rd(dwc3, GUSB2PHYCFG0), saved = 0, reg = 0;
 	bool done = false;
@@ -525,6 +579,10 @@ vayu_usbnet_ep_cmd_rsc(unsigned int phys, uint32_t cmd, uint32_t param0, uint32_
 	}
 	if (saved != 0) {
 		vayu_usbnet_wr(GUSB2PHYCFG0, cfg);
+		if (usb_stable != 0) {
+			/* sm8150.dtsi snps,dis_u2_susphy_quirk + snps,dis_enblslpm_quirk: keep clear permanently */
+			saved = 0;
+		}
 	}
 	vayu_usbnet_wr(DEP(phys, 8), param0);
 	vayu_usbnet_wr(DEP(phys, 4), param1);
@@ -568,6 +626,21 @@ vayu_usbnet_ep_cmd_rsc(unsigned int phys, uint32_t cmd, uint32_t param0, uint32_
 }
 
 int
+vayu_usbnet_ep_cmd_rsc(unsigned int phys, uint32_t cmd, uint32_t param0, uint32_t param1, uint32_t param2,
+    uint32_t *rsc)
+{
+	int result;
+
+	if (usb_stable == 0) {
+		return ep_cmd_rsc_run(phys, cmd, param0, param1, param2, rsc);
+	}
+	lck_mtx_lock(&usbnet_phy_lock);
+	result = ep_cmd_rsc_run(phys, cmd, param0, param1, param2, rsc);
+	lck_mtx_unlock(&usbnet_phy_lock);
+	return result;
+}
+
+int
 vayu_usbnet_ep_config(unsigned int phys, uint32_t type, uint32_t maxpacket, uint32_t fifo, uint32_t binterval,
     bool xfer_in_progress, uint32_t action)
 {
@@ -591,6 +664,9 @@ void
 vayu_usbnet_setup_done(void)
 {
 	ep0_setup_active = false;
+	if (usb_stable != 0) {
+		ep0_setup_rsc = 0;
+	}
 }
 
 void
@@ -598,6 +674,47 @@ vayu_usbnet_setup_arm(void)
 {
 	uint64_t trb = vayu_usbnet_dma_pa(USB_DMA_EP0_TRB);
 	int error = 0;
+
+	if (usb_stable != 0) {
+		if (ep0_setup_active) {
+			struct vayu_usbnet_trb *entry = (struct vayu_usbnet_trb *)vayu_usbnet_dma_va(USB_DMA_EP0_TRB);
+			uint32_t ctrl;
+
+			vayu_usbnet_inval((vm_offset_t)entry, sizeof(*entry));
+			ctrl = entry->ctrl;
+			if ((ctrl & USB_TRB_HWO) != 0 && ((ctrl >> 4) & 0x3f) == USB_TRBCTL_CONTROL_SETUP) {
+				/* Live CONTROL_SETUP TRB survives USB Reset; never overwrite or double-arm */
+				return;
+			}
+			ep0_setup_active = false;
+			ep0_setup_rsc = 0;
+		}
+		for (unsigned int attempt = 0; attempt < 5; attempt++) {
+			uint32_t rsc = 0;
+
+			vayu_usbnet_trb(USB_DMA_EP0_TRB, vayu_usbnet_dma_pa(USB_DMA_EP0_SETUP), 8,
+			    USB_TRB_HWO | USB_TRB_LST | USB_TRB_ISP_IMI | USB_TRB_IOC |
+			    USB_TRB_TYPE(USB_TRBCTL_CONTROL_SETUP));
+			error = vayu_usbnet_ep_cmd_rsc(USB_EP_EP0OUT, USB_DEPCMD_STARTTRANSFER, (uint32_t)(trb >> 32),
+			    (uint32_t)trb, 0, &rsc);
+			if (error == 0) {
+				ep0_setup_rsc = rsc;
+				ep0_setup_active = true;
+				return;
+			}
+			/* Never issue ENDTRANSFER(rsc=0) (f24 hang) and never guess rsc=1 on EP0OUT */
+			if (ep0_setup_rsc != 0) {
+				vayu_usbnet_ep_cmd(USB_EP_EP0OUT, USB_DEPCMD_ENDTRANSFER | USB_DEPCMD_FORCERM |
+				    USB_DEPCMD_CMDIOC | USB_DEPCMD_PARAM(ep0_setup_rsc), 0, 0, 0);
+				ep0_setup_rsc = 0;
+				delay(1000);
+			} else {
+				delay(500);
+			}
+		}
+		printf("vayu-usbnet: ep0: SETUP STARTTRANSFER failed (%d); core recovery armed\n", error);
+		return;
+	}
 
 	/* f23: if a SETUP TRB is already armed on EP0 OUT (e.g. disconnect followed by bus reset),
 	 * ENDTRANSFER its resource index first so DWC3 does not reject STARTTRANSFER with NO RESOURCE! */
@@ -699,6 +816,16 @@ dwc3_endpoints(void)
 		}
 		printf("vayu-usbnet: MTP endpoints 3 OUT/IN and 4 IN have their transfer resources\n");
 	}
+	if (vayu_usbnet_mux_wanted()) { /* M01_USB_MUX */
+		static const unsigned int mux_phys[] = { USB_EP_MUX_OUT, USB_EP_MUX_IN };
+		for (unsigned int i = 0; i < sizeof(mux_phys) / sizeof(mux_phys[0]); i++) {
+			if (vayu_usbnet_ep_cmd(mux_phys[i], USB_DEPCMD_SETTRANSFRESOURCE, 1, 0, 0) != 0) {
+				printf("vayu-usbnet: ep%u (USBMux) has no transfer resource\n", mux_phys[i]);
+				return true;
+			}
+		}
+		printf("vayu-usbnet: USBMux endpoints 3 OUT/IN have their transfer resources\n");
+	}
 	reg_write_logged("DALEPENA", USB_DALEPENA,
 	    vayu_usbnet_rd(USB_DALEPENA) | (1u << USB_EP_EP0OUT) | (1u << USB_EP_EP0IN));
 	return true;
@@ -709,9 +836,9 @@ dwc3_endpoints(void)
  * Linux's drivers/usb/dwc3 in the same order (the line numbers are in each step).
  */
 static bool
-dwc3_take(void)
+dwc3_take_internal(bool is_recovery)
 {
-	uint32_t gctl, dcfg;
+	uint32_t gctl, dcfg, dctl;
 
 	/*
 	 * (1) gadget.c:2150 dwc3_gadget_run_stop(is_on = 0): UEFI's transfers ended first (the data book
@@ -720,18 +847,20 @@ dwc3_take(void)
 	 * (gadget.c:2216). Run 051220 (usb2): without that, DEVCTRLHLT never came.
 	 */
 	reg_write_logged("DEVTEN", DEVTEN, 0);
-	for (unsigned int phys = 0; phys < 16; phys++) {
-		uint32_t rsc = (rd(dwc3, DEP(phys, 0xc)) >> 16) & 0x7f;     /* the last STARTTRANSFER's index */
+	if (!is_recovery) {
+		for (unsigned int phys = 0; phys < 16; phys++) {
+			uint32_t rsc = (rd(dwc3, DEP(phys, 0xc)) >> 16) & 0x7f;     /* the last STARTTRANSFER's index */
 
-		if ((rd(dwc3, DALEPENA) & (1u << phys)) == 0) {
-			continue;
+			if ((rd(dwc3, DALEPENA) & (1u << phys)) == 0) {
+				continue;
+			}
+			printf("vayu-usbnet: ep%u (UEFI's): ENDTRANSFER rsc %u: %d\n", phys, rsc, vayu_usbnet_ep_cmd(phys,
+			    USB_DEPCMD_ENDTRANSFER | USB_DEPCMD_FORCERM | USB_DEPCMD_CMDIOC | USB_DEPCMD_PARAM(rsc), 0, 0, 0));
+			delay(100);
 		}
-		printf("vayu-usbnet: ep%u (UEFI's): ENDTRANSFER rsc %u: %d\n", phys, rsc, vayu_usbnet_ep_cmd(phys,
-		    USB_DEPCMD_ENDTRANSFER | USB_DEPCMD_FORCERM | USB_DEPCMD_CMDIOC | USB_DEPCMD_PARAM(rsc), 0, 0, 0));
-		delay(100);
 	}
 	reg_write_logged("DCTL", DCTL, rd(dwc3, DCTL) & ~DCTL_RUN_STOP);
-	for (unsigned int ms = 0; ms < 500 && (rd(dwc3, DSTS) & DSTS_DEVCTRLHLT) == 0; ms++) {
+	for (unsigned int ms = 0; ms < (is_recovery ? 100u : 500u) && (rd(dwc3, DSTS) & DSTS_DEVCTRLHLT) == 0; ms++) {
 		uint32_t pending = rd(dwc3, GEVNTCOUNT(0)) & 0xfffc;
 
 		if (pending != 0) {
@@ -742,7 +871,14 @@ dwc3_take(void)
 	printf("vayu-usbnet: DSTS %08x, GEVNTCOUNT0 %08x after the stop\n", rd(dwc3, DSTS), rd(dwc3, GEVNTCOUNT(0)));
 	if ((rd(dwc3, DSTS) & DSTS_DEVCTRLHLT) == 0) {
 		/* (UEFI's transfers may still be active; the core soft reset below stops the device anyway) */
-		printf("vayu-usbnet: DSTS.DEVCTRLHLT does not come up in 500 ms; soft reset anyway\n");
+		printf("vayu-usbnet: DSTS.DEVCTRLHLT does not come up in %u ms; soft reset anyway\n",
+		    is_recovery ? 100u : 500u);
+	}
+	if (is_recovery) {
+		/* Hold D+ pull-up off for 300 ms so xHCI root hub unambiguously sees PORT_CSC detach */
+		delay_for_interval(USB_RECOVERY_DETACH_MS, NSEC_PER_MSEC);
+		usb_event_at = 0;
+		usb_link_state = 0xffffffffu;
 	}
 
 	/* (2) core.c:206 dwc3_core_soft_reset */
@@ -754,10 +890,24 @@ dwc3_take(void)
 	/* the data book's PHY sync delay after a soft reset (core.c:206, then msleep(50)) */
 	delay_for_interval(50, NSEC_PER_MSEC);
 
-	/* (3) device mode; GCTL, GUSB2PHYCFG0 and GUSB3PIPECTL0 otherwise as UEFI left them */
+	/* (3) device mode; under vayu_usb_stable=1 apply mandatory SM8150 DWC3 hardware quirks */
 	gctl = rd(dwc3, GCTL);
 	if ((gctl & GCTL_PRTCAP_MASK) != GCTL_PRTCAP_DEVICE) {
 		reg_write_logged("GCTL", GCTL, (gctl & ~GCTL_PRTCAP_MASK) | GCTL_PRTCAP_DEVICE);
+	}
+	if (usb_stable != 0) {
+		uint32_t phycfg = rd(dwc3, GUSB2PHYCFG0);
+		uint32_t guctl1 = rd(dwc3, GUCTL1);
+
+		if ((phycfg & (GUSB2PHYCFG_SUSPHY | GUSB2PHYCFG_ENBLSLPM)) != 0) {
+			reg_write_logged("GUSB2PHYCFG0", GUSB2PHYCFG0,
+			    phycfg & ~(GUSB2PHYCFG_SUSPHY | GUSB2PHYCFG_ENBLSLPM));
+		}
+		if ((guctl1 & GUCTL1_TX_IPGAP_LINECHECK_DIS) == 0) {
+			reg_write_logged("GUCTL1", GUCTL1, guctl1 | GUCTL1_TX_IPGAP_LINECHECK_DIS);
+		} else {
+			printf("vayu-usbnet: GUCTL1 %08x (TX_IPGAP_LINECHECK_DIS already set)\n", guctl1);
+		}
 	}
 	printf("vayu-usbnet: GCTL %08x, GUSB2PHYCFG0 %08x\n", rd(dwc3, GCTL), rd(dwc3, GUSB2PHYCFG0));
 
@@ -779,6 +929,9 @@ dwc3_take(void)
 
 	/* (5) high speed, address 0 (gadget.c:2165, the run_stop's DCFG) */
 	dcfg = rd(dwc3, DCFG) & ~(DCFG_SPEED_MASK | DCFG_DEVADDR_MASK);
+	if (usb_stable != 0) {
+		dcfg &= ~DCFG_LPMCAP;           /* USB 2.0 CDC-ECM has no BOS/LPM */
+	}
 	reg_write_logged("DCFG", DCFG, dcfg);
 
 	/* (6) the endpoints */
@@ -798,19 +951,101 @@ dwc3_take(void)
 	}
 
 	/* (7) one SETUP TRB waiting (ep0.c: dwc3_ep0_out_start) */
+	ep0_setup_active = false;
+	ep0_setup_rsc = 0;
 	vayu_usbnet_setup_arm();
 
 	/* (8) the events the loop wants (core.h:405-416) */
 	reg_write_logged("DEVTEN", DEVTEN, DEVTEN_DISCONNECT | DEVTEN_USBRST | DEVTEN_CONNECTDONE | DEVTEN_ULSTCNG);
 
 	/* (9) and run (gadget.c:2185) */
-	reg_write_logged("DCTL", DCTL, rd(dwc3, DCTL) | DCTL_RUN_STOP);
+	dctl = rd(dwc3, DCTL);
+	if (usb_stable != 0) {
+		dctl &= ~(DCTL_HIRDTHRES_MASK | DCTL_LPM_NYET_THRES_MASK | DCTL_U1U2_MASK);
+	}
+	reg_write_logged("DCTL", DCTL, dctl | DCTL_RUN_STOP);
 	if (!wait_bits(DSTS, DSTS_DEVCTRLHLT, false, 100)) {
 		printf("vayu-usbnet: DSTS.DEVCTRLHLT does not clear: the controller does not run\n");
 		return false;
 	}
 	printf("vayu-usbnet: running as a USB device (ECM), waiting for the host\n");
 	return true;
+}
+
+static bool
+dwc3_take(void)
+{
+	return dwc3_take_internal(false);
+}
+
+static void
+usb_arm_recovery(void)
+{
+	if (usb_stable == 0 || usb_recovery_armed) {
+		return;
+	}
+	usb_recovery_armed = true;
+	usb_recovery_tries = 0;
+	usb_recovery_wait_ms = USB_RECOVERY_GRACE_MS;
+	clock_interval_to_deadline(usb_recovery_wait_ms, NSEC_PER_MSEC, &usb_recovery_deadline);
+}
+
+static void
+usb_recovery_poll(void)
+{
+	uint32_t dcfg, dctl, dsts;
+
+	if (usb_stable == 0 || usb_quiesced) {
+		return;
+	}
+	dcfg = rd(dwc3, DCFG);
+	bool addressed = (dcfg & DCFG_DEVADDR_MASK) != 0;
+	bool configured = vayu_usbnet_ecm_is_configured();
+	if (addressed && configured) {
+		usb_was_addressed = true;
+		if (usb_recovery_armed) {
+			usb_recovery_armed = false;
+			usb_recovery_tries = 0;
+		}
+		return;
+	}
+	if (addressed && !configured) {
+		/* f37b: SET_ADDRESS completed but SET_CONFIGURATION #1 failed (e.g. host error -71) */
+		usb_arm_recovery();
+	}
+	dctl = rd(dwc3, DCTL);
+	dsts = rd(dwc3, DSTS);
+	if ((dctl & DCTL_RUN_STOP) != 0 && (dsts & DSTS_DEVCTRLHLT) != 0) {
+		usb_arm_recovery();
+	}
+	if (!usb_recovery_armed || mach_absolute_time() < usb_recovery_deadline) {
+		return;
+	}
+	if (!usb_vbus_present()) {
+		usb_recovery_armed = false;
+		return;
+	}
+	if (usb_recovery_tries >= USB_RECOVERY_MAX_TRIES) {
+		usb_recovery_armed = false;
+		printf("vayu-usbnet: recovery: no host after %u soft-resets (unplugged?); waiting quietly\n",
+		    USB_RECOVERY_MAX_TRIES);
+		return;
+	}
+	usb_recovery_tries++;
+	usb_recoveries_total++;
+	printf("vayu-usbnet: recovery #%u (try %u/%u): DEVADDR=%u cfg=%u for %u ms -> detach (%u ms) + CSFTRST\n",
+	    usb_recoveries_total, usb_recovery_tries, USB_RECOVERY_MAX_TRIES,
+	    (dcfg & DCFG_DEVADDR_MASK) >> 3, configured ? 1u : 0u, usb_recovery_wait_ms,
+	    USB_RECOVERY_DETACH_MS);
+	vayu_usbnet_ecm_quiesce_soft();
+	(void)dwc3_take_internal(true);
+	if (usb_recovery_wait_ms < USB_RECOVERY_MAX_MS) {
+		usb_recovery_wait_ms *= 2;
+		if (usb_recovery_wait_ms > USB_RECOVERY_MAX_MS) {
+			usb_recovery_wait_ms = USB_RECOVERY_MAX_MS;
+		}
+	}
+	clock_interval_to_deadline(usb_recovery_wait_ms, NSEC_PER_MSEC, &usb_recovery_deadline);
 }
 
 /* ---- the event buffer, one event at a time --------------------------------------------------- */
@@ -823,11 +1058,15 @@ event_one(uint32_t raw)
 		case 0:
 			printf("vayu-usbnet: the host is gone (disconnect)\n");
 			vayu_usbnet_ecm_disconnect();
+			if (usb_stable != 0 && usb_was_addressed) {
+				usb_arm_recovery();
+			}
 			break;
 		case 1:
 			printf("vayu-usbnet: USB reset\n");
 			vayu_usbnet_wr(USB_DCFG, vayu_usbnet_rd(USB_DCFG) & ~DCFG_DEVADDR_MASK);
 			vayu_usbnet_ecm_reset();
+			usb_arm_recovery();
 			break;
 		case 2: {
 			static const char *const speed[] = { "high", "full", "low", "?", "super" };
@@ -836,6 +1075,7 @@ event_one(uint32_t raw)
 			printf("vayu-usbnet: connect done: %s speed (DSTS %08x)\n",
 			    speed[(dsts & 7) < 5 ? (dsts & 7) : 3], dsts);
 			vayu_usbnet_ecm_connect();
+			usb_arm_recovery();
 			break;
 		}
 		case 3: {
@@ -904,11 +1144,16 @@ event_loop(void)
 		} else if (quiet < 1000) {
 			quiet++;
 		}
-		interval = (count != 0 || quiet < 1000) ? 1 : usb_idle_ms;
+		interval = (count != 0 || quiet < 1000 || (usb_stable != 0 && usb_recovery_armed)) ? 1 : usb_idle_ms;
+		if (count == 0 && quiet >= 1000 && usb_unplugged_ms > interval && !usb_recovery_armed && !usb_vbus_present()) {
+			interval = usb_unplugged_ms;
+		}
 		/* (vayu_usb_recover=1: what should be running and is not, once a pass) */
 		vayu_usbnet_ecm_tick();
+		usb_recovery_poll();
 		/* (vayu_usb_mtp_events=1: the store re-walked for ObjectAdded, nothing otherwise) */
 		vayu_usbnet_mtp_tick();
+		vayu_usbnet_mux_tick(); /* M01_USB_MUX */
 		said += interval;
 		if (said >= 30000) {
 			said = 0;
@@ -1042,16 +1287,33 @@ vayu_usbnet_init(void)
 			usb_delay = 3600;
 		}
 		PE_parse_boot_argn("usbnet_ip", &usb_ip, sizeof(usb_ip));
+		{
+			uint32_t f37 = 0, pwr = 0;
+			if ((PE_parse_boot_argn("vayu_f37", &f37, sizeof(f37)) && f37 != 0) ||
+			    (PE_parse_boot_argn("vayu_i16_power_save", &pwr, sizeof(pwr)) && pwr != 0)) {
+				/* f37b/f41-04: keep plugged usb_idle_ms=5; outdoors (VBUS=0) usb_unplugged_ms=200 (5 Hz). */
+				usb_unplugged_ms = 200;
+			}
+		}
 		PE_parse_boot_argn("vayu_usb_idle_ms", &usb_idle_ms, sizeof(usb_idle_ms));
 		if (usb_idle_ms < 5) usb_idle_ms = 5;
 		if (usb_idle_ms > 200) usb_idle_ms = 200;
+		PE_parse_boot_argn("vayu_usb_unplugged_ms", &usb_unplugged_ms, sizeof(usb_unplugged_ms));
+		if (usb_unplugged_ms > 500) usb_unplugged_ms = 500;
 		if (!PE_parse_boot_argn("usb_handover", &handover, sizeof(handover)) || handover != 1) {
 			printf("vayu-usbnet: level %u needs usb_handover=1 (the loader owns USB)\n", level);
 			return;
 		}
 	}
 	usb_level = level;
-	if (kernel_thread_start(vayu_usbnet_thread, (void *)(uintptr_t)level, &thread) != KERN_SUCCESS) {
+	PE_parse_boot_argn("vayu_usb_stable", &usb_stable, sizeof(usb_stable));
+	if (usb_stable != 0) {
+		printf("vayu-usbnet: vayu_usb_stable=1 (SM8150 GUCTL1/LPM/SUSPHY quirks, safe EP0, prio %u, auto detach+CSFTRST)\n",
+		    USB_THREAD_PRI_STABLE);
+	}
+	if ((usb_stable != 0 ?
+	    kernel_thread_start_priority(vayu_usbnet_thread, (void *)(uintptr_t)level, USB_THREAD_PRI_STABLE, &thread) :
+	    kernel_thread_start(vayu_usbnet_thread, (void *)(uintptr_t)level, &thread)) != KERN_SUCCESS) {
 		printf("vayu-usbnet: the thread cannot be started\n");
 		return;
 	}

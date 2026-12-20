@@ -27,6 +27,7 @@
 #include <net/kpi_interface.h>
 #include <netinet/in.h>
 #include <pexpert/pexpert.h>
+#include <sys/vayu_street_net_power_logic.h>
 #include <sys/kern_event.h>
 #include <sys/kpi_mbuf.h>
 #include <sys/proc.h>
@@ -51,6 +52,17 @@ struct net_if {
 	} count;
 };
 static struct net_if net_ifs[HAKIOS_NET_UNITS];
+static int hakios_net_f41_linkloss_cached = -1;
+static bool
+hakios_net_f41_linkloss_en(void)
+{
+	if (hakios_net_f41_linkloss_cached < 0) {
+		uint32_t v = 0;
+		hakios_net_f41_linkloss_cached =
+		    (PE_parse_boot_argn("vayu_wifi_linkloss", &v, sizeof(v)) && v != 0) ? 1 : 0;
+	}
+	return hakios_net_f41_linkloss_cached != 0;
+}
 
 static inline struct net_if *
 net_if_of(ifnet_t ifp)
@@ -235,10 +247,14 @@ net_ioctl(ifnet_t ifp, u_long command, void *data)
 	case SIOCSIFADDR:
 		ifnet_set_flags(ifp, IFF_UP, IFF_UP);
 		break;
-	case SIOCSIFFLAGS:
-		/* running whenever it is up: the link is there or it is not, nothing is switched on */
-		ifnet_set_flags(ifp, (ifnet_flags(ifp) & IFF_UP) ? IFF_RUNNING : 0, IFF_RUNNING);
+	case SIOCSIFFLAGS: {
+		/* f41-04 (vayu_wifi_linkloss=1): IFF_RUNNING follows physical link state on wireless en0 */
+		bool run = vayu_f41_ifnet_should_run(
+		    hakios_net_f41_linkloss_en() && n->link != NULL && n->link->wireless,
+		    (ifnet_flags(ifp) & IFF_UP) != 0, n->up);
+		ifnet_set_flags(ifp, run ? IFF_RUNNING : 0, IFF_RUNNING);
 		break;
+	}
 	case SIOCGIFMEDIA32:
 	case SIOCGIFMEDIA64:
 		/* what configd asks to learn whether the cable is in */
@@ -299,6 +315,11 @@ hakios_net_link_state_unit(unsigned unit, bool up)
 		return;
 	}
 	n->up = up;
+	if (hakios_net_f41_linkloss_en() && n->ifp != NULL && n->link != NULL && n->link->wireless) {
+		/* f41-04: sync IFF_RUNNING on link transition so configd/BSD immediately see carrier drop */
+		bool run = vayu_f41_ifnet_should_run(true, (ifnet_flags(n->ifp) & IFF_UP) != 0, up);
+		ifnet_set_flags(n->ifp, run ? IFF_RUNNING : 0, IFF_RUNNING);
+	}
 	printf("net: en%u's link (%s) is %s\n", n->unit, n->link->name, up ? "up" : "down");
 	net_link_event(n->ifp, up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF);
 }

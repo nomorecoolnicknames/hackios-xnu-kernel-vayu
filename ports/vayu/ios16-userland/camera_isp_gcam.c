@@ -1549,9 +1549,10 @@ isp_gcam_style_boot(struct isp *isp, const char *arguments)
 	}
 	at = strstr(arguments, "cam_gcam_lut=");
 	if (at != NULL) {
-		long v = strtol(at + 10, &end, 10);
+		/* f40 N05 Bug 1 fix: strlen("cam_gcam_lut=") == 13, not 10 */
+		long v = strtol(at + 13, &end, 10);
 
-		if (end != at + 10 && v >= 0 && v < ISP_GCAM_STYLE_COUNT) {
+		if (end != at + 13 && v >= 0 && v < ISP_GCAM_STYLE_COUNT) {
 			isp->gcam_style.on = true;
 			isp->gcam_style.which = (int)v;
 			at = strstr(arguments, "cam_style_amount=");

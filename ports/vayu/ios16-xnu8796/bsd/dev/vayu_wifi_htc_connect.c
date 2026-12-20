@@ -364,13 +364,36 @@ htcc_trailer(const uint8_t *t, uint32_t tlen)
 }
 
 static bool htcc_stopped;       /* poll() said stop: the CE block may be down, no reads */
+static int32_t htcc_idle_ms_arg = -1;
+extern bool vayu_cpufreq_display_is_off(void);
+
+static uint32_t
+htcc_idle_step_ms(void)
+{
+	if (htcc_idle_ms_arg < 0) {
+		uint32_t v = 0, f37 = 0, pwr = 0;
+		if ((PE_parse_boot_argn("vayu_f37", &f37, sizeof(f37)) && f37 != 0) ||
+		    (PE_parse_boot_argn("vayu_i16_power_save", &pwr, sizeof(pwr)) && pwr != 0)) v = 20;
+		PE_parse_boot_argn("vayu_wifi_poll_idle_ms", &v, sizeof(v));
+		if (v > 100) v = 100;
+		htcc_idle_ms_arg = (int32_t)v;
+	}
+	if (htcc_idle_ms_arg <= 1) {
+		return 1;
+	}
+	if (vayu_cpufreq_display_is_off() && !vayu_net_linked()) {
+		return (uint32_t)(htcc_idle_ms_arg < 50 ? 50 : htcc_idle_ms_arg);
+	}
+	return (uint32_t)htcc_idle_ms_arg;
+}
 
 static bool
 htcc_wait(bool (*done)(void), uint32_t ms)
 {
-	uint32_t waited;
+	uint32_t waited = 0;
 
-	for (waited = 0; waited < ms; waited++) {
+	while (waited < ms) {
+		uint32_t step = 1;
 		if (!htcc_ops->poll()) {
 			htcc_stopped = true;
 			return false;
@@ -378,7 +401,12 @@ htcc_wait(bool (*done)(void), uint32_t ms)
 		if (done != NULL && done()) {
 			return true;
 		}
-		htcc_ops->delay_ms(1);
+		if (done == NULL) {
+			step = htcc_idle_step_ms();
+			if (step > ms - waited) step = ms - waited;
+		}
+		htcc_ops->delay_ms(step);
+		waited += step;
 	}
 	return done == NULL;
 }

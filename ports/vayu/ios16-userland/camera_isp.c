@@ -36,6 +36,26 @@
 #include "camera_isp_f31.h"
 #include "camera_isp_pro.h" /* f38_n02_isp_livephoto */
 #include "camera_style.h"
+#include <sys/sysctl.h>
+#include "cam_05x_ui_logic.h" /* f41_02_camisp_hdr */
+
+static bool
+vayu_f41_fast_preview_enabled(void)
+{
+	static int cached = -1;
+	if (cached < 0) {
+		char ba[4096];
+		size_t bsz = sizeof(ba) - 1;
+		struct vayu_cam_05x_f41_cfg cfg;
+		memset(ba, 0, sizeof(ba));
+		memset(&cfg, 0, sizeof(cfg));
+		if (sysctlbyname("kern.bootargs", ba, &bsz, NULL, 0) == 0) {
+			vayu_cam_05x_f41_cfg_parse(ba, &cfg);
+		}
+		cached = cfg.fast_preview ? 1 : 0;
+	}
+	return cached != 0;
+}
 
 static unsigned long long now_ns(void);
 
@@ -1632,6 +1652,40 @@ isp_render_nv12_half(const struct isp *isp, const struct hakios_camera_frame *f,
 	xs = x0 > 0 ? x0 - 1 : 0;
 	xe = x0 + cw < cells_w ? x0 + cw : cells_w - 1;
 	n = xe >= xs ? xe - xs + 1 : 0;
+	/* f42_02_preview_half_guard: explicit isp->fast.preview_half + bounds guard before fast downscale */
+	if (isp->fast.preview_half && (cw >= width || ch >= height) && width <= 4096 &&
+	    f->width >= 4u && f->height >= 4u && raw != NULL && y != NULL && uv != NULL &&
+	    isp->fast.neon && vayu_f41_fast_preview_enabled()) {
+		struct vayu_f41_preview_params fp;
+		memset(&fp, 0, sizeof(fp));
+		fp.src_w = f->width;
+		fp.src_h = f->height;
+		fp.src_stride = f->stride;
+		fp.bayer = f->bayer;
+		fp.black = f->black;
+		memcpy(fp.ccm, isp->ccm, sizeof(fp.ccm));
+		memcpy(fp.wb, isp->wb, sizeof(fp.wb));
+		fp.digital = isp->digital;
+		fp.zoom = isp->zoom;
+		fp.turned = isp->turned;
+		fp.video_range = video_range;
+		fp.lsc_on = isp->lsc.on;
+		fp.lsc_w = LSC_W;
+		fp.lsc_h = LSC_H;
+		fp.lsc_r = &isp->lsc.gain[0][0][0];
+		fp.lsc_g = &isp->lsc.gain[1][0][0];
+		fp.lsc_b = &isp->lsc.gain[2][0][0];
+		fp.gamma = lut;
+		if (vayu_f41_preview_downscale_nv12(&fp, raw, y, y_stride, uv, uv_stride,
+		    width, height, first_row, end_row)) {
+			if (isp->look.preview_sharp > 0) {
+				for (uint32_t srow = first_row & ~1u; srow < end_row && srow < height; srow++) {
+					preview_sharpen(y + (size_t)srow * y_stride, width, isp->look.preview_sharp, isp->fast.neon);
+				}
+			}
+			return;
+		}
+	}
 	/* a picture no bigger than the cell one has nothing to gain (and is the old path's, exactly) */
 	if (cw < 2 || ch < 2 || cw >= width || ch >= height || n < 2 || !half_alloc(width, n)) {
 		isp_render_nv12(isp, f, raw, y, y_stride, uv, uv_stride, width, height, first_row, end_row, video_range);
@@ -3770,7 +3824,7 @@ isp_load_tuning(struct isp *isp, const char *path)
 	    (t->file = malloc((size_t)st.st_size)) != NULL && read(fd, t->file, (size_t)st.st_size) == st.st_size) {
 		p = t->file;
 		end = p + st.st_size;
-		good = memcmp(p, "RWCISP02", 8) == 0;
+		good = memcmp(p, "RWCISP02", 8) == 0 || memcmp(p, "RWCISP03", 8) == 0;
 		p += 8;
 		good = good && tune_set(&p, end, &t->ccm, 9) && tune_set(&p, end, &t->lsc, 4 * LSC_W * LSC_H) && end - p >= 4;
 		if (good) {

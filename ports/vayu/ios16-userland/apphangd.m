@@ -118,7 +118,10 @@
 #include <sys/sysctl.h>
 #include <unistd.h>
 
+#include <time.h>
 #include "vayu_voice.h"
+#include "vayu_street_net_power_logic.h"
+#include "vayu_f42_03_logic.h"
 /* An interface with no methods: every real selector is absent, so NSXPC answers
  * "unrecognized selector" at once.  A custom empty protocol is used instead of
  * NSObject, whose -retain/-release methods are not NSXPC material. */
@@ -139,7 +142,8 @@ apphang_calls_fix_enabled(void)
 			if (strstr(args, "vayu_calls_fix=0") != NULL) {
 				cached = 0;
 			} else if (strstr(args, "vayu_calls_fix=1") != NULL ||
-			    strstr(args, "vayu_f38=1") != NULL) {
+			    strstr(args, "vayu_f38=1") != NULL ||
+			    strstr(args, "vayu_voice_f41=1") != NULL) {
 				cached = 1;
 			} else {
 				cached = 0;
@@ -149,6 +153,30 @@ apphang_calls_fix_enabled(void)
 		}
 	}
 	return cached != 0;
+}
+
+static BOOL
+apphang_voice_f41_enabled(void)
+{
+	static int cached = -1;
+	if (cached < 0) {
+		char args[4096];
+		size_t size = sizeof(args) - 1;
+		memset(args, 0, sizeof(args));
+		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0) {
+			args[size < sizeof(args) ? size : sizeof(args) - 1] = 0;
+			cached = (strstr(args, "vayu_voice_f41=1") != NULL && strstr(args, "vayu_voice_f41=0") == NULL) ? 1 : 0;
+		} else {
+			cached = 0;
+		}
+	}
+	return cached != 0;
+}
+
+static uint64_t
+apphang_uptime_ms(void)
+{
+	return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000ULL;
 }
 
 static void
@@ -540,6 +568,11 @@ tu_selector_looks_like_xpc_interface(const char *sel_name)
 		return NO;
 	}
 	if (strstr(sel_name, "XPCInterface") != NULL) {
+		return YES;
+	}
+	if (apphang_voice_f41_enabled() && (strstr(sel_name, "daemonXPCInterface") != NULL ||
+	    strstr(sel_name, "Observer") != NULL || strstr(sel_name, "Delegate") != NULL) &&
+	    strstr(sel_name, "Interface") != NULL) {
 		return YES;
 	}
 	if (strstr(sel_name, "Interface") != NULL &&
@@ -959,8 +992,19 @@ static BOOL
 dial_any_enabled(void)
 {
 	const char *text = getenv("APPHANG_DIAL_ANY");
-
-	return text != NULL && text[0] != '0' && text[0] != 0;
+	if (text != NULL && text[0] != '0' && text[0] != 0) {
+		return YES;
+	}
+	if (apphang_voice_f41_enabled()) {
+		char args[4096];
+		size_t size = sizeof(args) - 1;
+		memset(args, 0, sizeof(args));
+		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0) {
+			args[size < sizeof(args) ? size : sizeof(args) - 1] = 0;
+			return strstr(args, "vayu_call_dial=2") != NULL;
+		}
+	}
+	return NO;
 }
 
 #define TU_PROVIDER_TELEPHONY   @"com.apple.coretelephony"
@@ -1188,6 +1232,11 @@ struct vayu_call_state {
 	id proxy;                       /* the TUProxyCall the clients hold */
 	NSString *number;               /* "" when the modem did not give one */
 	NSString *uid;
+	uint64_t dial_started_ms;       /* f41-04: CSFB dial grace timestamp */
+	BOOL dial_write_err;            /* f42-03: native_dial() write error flag */
+	BOOL saw_modem_call;            /* f42-03: modem already reported >=1 call for this dial */
+	uint32_t dial_record_gen;       /* f42-03: pre-dial VAYU_VOICE_IOC_RECORD generation */
+	BOOL have_dial_gen;             /* f42-03: dial_record_gen valid */
 };
 
 static struct vayu_call_state g_call;
@@ -1582,6 +1631,8 @@ call_apply(const struct vayu_voice_call *call)
 			g_call.uid = uid;
 			g_call.proxy = tu_proxy_call(uid, g_call.number, g_call.outgoing, status);
 			g_call.status = status;
+			g_call.saw_modem_call = YES;
+			g_call.dial_write_err = NO;
 			apphanglog("calls: call %u from the modem: %s, %s, number %lu digit(s), status %s",
 			    call->id, g_call.outgoing ? "outgoing" : "incoming",
 			    call->type == VAYU_VOICE_TYPE_VOICE_IP ? "VoLTE" : "CS",
@@ -1597,6 +1648,8 @@ call_apply(const struct vayu_voice_call *call)
 				return;
 			}
 		}
+		/* f42-03: modem reported active call */
+		g_call.saw_modem_call = YES;
 		if (g_call.status != status) {
 			g_call.status = status;
 			tu_set_status(g_call.proxy, status);
@@ -1625,6 +1678,11 @@ call_ended(unsigned call_id, const char *why)
 		g_call.uid = nil;
 		g_call.call_id = 0;
 		g_call.status = 0;
+		g_call.dial_started_ms = 0;
+		g_call.dial_write_err = NO;
+		g_call.saw_modem_call = NO;
+		g_call.dial_record_gen = 0;
+		g_call.have_dial_gen = NO;
 	}
 }
 
@@ -1655,8 +1713,15 @@ voice_poll_start(void)
 			}
 			if (record.calls == 0) {
 				@synchronized ([AppHangServer class]) {
-					if (g_call.up) {
-						call_ended(0, "the modem reports no call");
+					if (vayu_f42_apphang_should_end_call(apphang_voice_f41_enabled() ? true : false,
+					    g_call.up ? true : false, g_call.outgoing ? true : false,
+					    g_call.status == TU_CALL_STATUS_DIALING,
+					    apphang_uptime_ms(), g_call.dial_started_ms, 0U,
+					    g_call.dial_write_err ? true : false,
+					    g_call.saw_modem_call ? true : false,
+					    g_call.have_dial_gen ? true : false,
+					    g_call.dial_record_gen, record.generation)) {
+						call_ended(0, g_call.dial_write_err ? "dial write failed" : "the modem reports no call");
 					}
 				}
 				continue;
@@ -1695,8 +1760,15 @@ native_dial(NSString *number, NSString **failure)
 		*failure = @"dry run";
 		return nil;
 	}
+	struct vayu_voice_record pre_dial_rec;
+	BOOL have_pre_gen = voice_read_record(&pre_dial_rec);
 	if (!voice_write_line([NSString stringWithFormat:@"dial %@", number], &error)) {
 		apphanglog("calls: dial: %s", error.UTF8String);
+		@synchronized ([AppHangServer class]) {
+			if (g_call.up) {
+				g_call.dial_write_err = YES;
+			}
+		}
 		*failure = error;
 		return nil;
 	}
@@ -1716,6 +1788,11 @@ native_dial(NSString *number, NSString **failure)
 		g_call.uid = [NSString stringWithFormat:@"%08X-0000-4000-8000-%012X",
 		    (unsigned)(0x7A000000u | (call_id & 0xffu)), (unsigned long long)call_id];
 		g_call.status = TU_CALL_STATUS_DIALING;
+		g_call.dial_started_ms = apphang_uptime_ms();
+		g_call.dial_write_err = NO;
+		g_call.saw_modem_call = NO;
+		g_call.have_dial_gen = have_pre_gen;
+		g_call.dial_record_gen = have_pre_gen ? pre_dial_rec.generation : 0U;
 		g_call.proxy = tu_proxy_call(g_call.uid, number, YES, TU_CALL_STATUS_DIALING);
 		call = g_call.proxy;
 	}

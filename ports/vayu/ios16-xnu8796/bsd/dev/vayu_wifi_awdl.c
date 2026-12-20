@@ -44,6 +44,7 @@
 #include <netinet6/in6_var.h>
 #include <sys/vayu_wifi_awdl.h>
 #include <sys/vayu_wifi_awdl_proto.h>
+#include <sys/vayu_f41_conn_logic.h> /* F41_09_AWDL_LOGIC_INC */
 #include <sys/vayu_wifi_scan.h>
 #include <sys/vayu_wifi_smmu.h>
 #include <sys/hakios.apple80211.h>
@@ -109,15 +110,19 @@ static uint32_t awdl_mgmt_tx_fail;
 static struct awdl_proto_state awdl_proto;
 
 static bool
-awdl_tx_enabled(void)
+awdl_tx_enabled(void) /* F41_09_AWDL_TX_RESOLVE */
 {
 	if (awdl_tx_gate < 0) {
-		uint32_t v = 0, f38 = 0;
-		if (PE_parse_boot_argn("vayu_airdrop_f38", &f38, sizeof(f38)) && f38 != 0) {
-			v = 1;
-		}
-		PE_parse_boot_argn("vayu_awdl_tx", &v, sizeof(v));
-		awdl_tx_gate = (v != 0) ? 1 : 0;
+		uint32_t f38 = 0, f39 = 0, f41 = 0, wawdl = 0, atx = 0;
+		bool has_wawdl, has_atx;
+		struct vayu_f41_awdl_flags fl;
+		(void)PE_parse_boot_argn("vayu_airdrop_f38", &f38, sizeof(f38));
+		(void)PE_parse_boot_argn("vayu_f39_net", &f39, sizeof(f39));
+		(void)PE_parse_boot_argn("vayu_f41_conn", &f41, sizeof(f41));
+		has_wawdl = PE_parse_boot_argn("vayu_wifi_awdl", &wawdl, sizeof(wawdl));
+		has_atx = PE_parse_boot_argn("vayu_awdl_tx", &atx, sizeof(atx));
+		vayu_f41_awdl_resolve_flags(f38, f39, f41, has_wawdl, wawdl, has_atx, atx, &fl);
+		awdl_tx_gate = fl.awdl_tx_on ? 1 : 0;
 	}
 	return awdl_tx_gate > 0;
 }
@@ -253,16 +258,18 @@ awdl_chan_encode_legacy(uint8_t ch)
 }
 
 bool
-vayu_awdl_enabled(void)
+vayu_awdl_enabled(void) /* F41_09_AWDL_ENABLE_RESOLVE */
 {
 	if (awdl.boot_checked < 0) {
-		/* N04_AIRDROP_F38_AWDL_UMBRELLA */
-		uint32_t v = 0, f38 = 0;
-		if (PE_parse_boot_argn("vayu_airdrop_f38", &f38, sizeof(f38)) && f38 != 0) {
-			v = 1;
-		}
-		PE_parse_boot_argn("vayu_wifi_awdl", &v, sizeof(v));
-		awdl.boot_checked = (v != 0) ? (int)v : 0;
+		uint32_t f38 = 0, f39 = 0, f41 = 0, wawdl = 0;
+		bool has_wawdl;
+		struct vayu_f41_awdl_flags fl;
+		(void)PE_parse_boot_argn("vayu_airdrop_f38", &f38, sizeof(f38));
+		(void)PE_parse_boot_argn("vayu_f39_net", &f39, sizeof(f39));
+		(void)PE_parse_boot_argn("vayu_f41_conn", &f41, sizeof(f41));
+		has_wawdl = PE_parse_boot_argn("vayu_wifi_awdl", &wawdl, sizeof(wawdl));
+		vayu_f41_awdl_resolve_flags(f38, f39, f41, has_wawdl, wawdl, false, 0U, &fl);
+		awdl.boot_checked = fl.awdl_on ? 1 : 0;
 	}
 	return awdl.boot_checked != 0;
 }
@@ -1087,8 +1094,9 @@ vayu_awdl_poll(const struct vayu_scan_ops *ops)
 		return;
 	}
 	if (awdl_out_save_arg < 0) {
-		uint32_t v = 0, f37 = 0;
-		if (PE_parse_boot_argn("vayu_f37", &f37, sizeof(f37)) && f37 != 0) v = 1;
+		uint32_t v = 0, f37 = 0, pwr = 0;
+		if ((PE_parse_boot_argn("vayu_f37", &f37, sizeof(f37)) && f37 != 0) ||
+		    (PE_parse_boot_argn("vayu_i16_power_save", &pwr, sizeof(pwr)) && pwr != 0)) v = 1;
 		PE_parse_boot_argn("vayu_wifi_out_save", &v, sizeof(v));
 		awdl_out_save_arg = v != 0 ? 1 : 0;
 	}

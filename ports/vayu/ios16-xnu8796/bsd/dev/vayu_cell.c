@@ -83,6 +83,7 @@
 #include <sys/vayu_cell_qmi.h>
 #include <sys/vayu_cell_data.h>
 #include <sys/vayu_pas.h>
+#include <sys/vayu_street_net_power_logic.h>
 
 extern void loader_log_putc(char c);
 
@@ -108,6 +109,8 @@ struct vayu_cell_state {
 	uint64_t ps_attach_next_ms;
 	uint32_t lte_pref_arg, lte_pref_sent;
 	uint64_t lte_pref_next_ms;
+	uint32_t roam_fix_arg, cs_reattach_sent;
+	uint64_t cs_reattach_next_ms;
 	uint32_t signal_fix_arg;        /* vayu_cell_signal_fix=1: no stale cross-RAT cache */
 	bool online_sent, slot_switch_sent, provision_sent;
 	uint32_t online_attempts;
@@ -1081,6 +1084,36 @@ cell_nas_round(struct vayu_cell_record *record)
 			    cell.lte_pref_arg, (unsigned)req.mode, cell.lte_pref_sent,
 			    ret == 0 ? "the modem agreed" : "refused (see above)");
 		}
+		{
+			struct vayu_f41_cs_attach_result cs_act = vayu_f41_voice_cs_attach_step(
+			    cell.roam_fix_arg != 0 && cell.lte_pref_arg == 1 && cell.nas_there,
+			    cell.last_registered, serving->cs_attach_state,
+			    cell.cs_reattach_sent, 5u, now_ms(), cell.cs_reattach_next_ms);
+			if (cs_act.reset_counter) {
+				cell.cs_reattach_sent = 0;
+			}
+			if (cs_act.send_nas_ssp) {
+			struct vayu_cell_nas_ssp_req req = {
+				.mode_valid = 1,
+				.mode = VAYU_CELL_NAS_MODE_GSM_UMTS_LTE,
+				.duration_valid = 1,
+				.duration = VAYU_CELL_NAS_CHANGE_POWER_CYCLE,
+				.domain_valid = 1,
+				.domain = VAYU_CELL_NAS_DOMAIN_CS_PS,
+				.acq_order_valid = 1,
+				.acq_order_len = 3,
+				.acq_order = { 0x08, 0x05, 0x04, 0 },
+			};
+			struct vayu_cell_nas_register_resp rsp = { 0 };
+			cell.cs_reattach_sent++;
+			cell.cs_reattach_next_ms = now_ms() + 60000;
+			ret = cell_request("cs reattach", cell.nas_node, cell.nas_port,
+			    VAYU_CELL_NAS_SET_SYSTEM_SELECTION_PREF, vayu_cell_nas_ssp_req_ei, &req,
+			    vayu_cell_nas_register_resp_ei, &rsp, &rsp.result);
+				say("vayu-cell: vayu_cell_roam_fix=1: CS detached -> NAS SSP domain=CS+PS (%u/5): %s\n",
+				    cell.cs_reattach_sent, ret == 0 ? "the modem agreed" : "refused");
+			}
+		} /* f41-04: end cs_attach_step block */
 		vayu_cell_data_registered(cell.last_registered);
 		if (record->reg_state == VAYU_CELL_REG_DENIED) {
 			cell.registration_denied = true;
@@ -1453,6 +1486,15 @@ vayu_cell_start(struct vayu_qrtr *q)
 	cell.lte_pref_next_ms = 0;
 	cell.signal_fix_arg = 0;
 	PE_parse_boot_argn("vayu_cell_lte_pref", &cell.lte_pref_arg, sizeof(cell.lte_pref_arg));
+	{
+		uint32_t f37 = 0, cf = 0, vf41 = 0;
+		if ((PE_parse_boot_argn("vayu_f37", &f37, sizeof(f37)) && f37 != 0) ||
+		    (PE_parse_boot_argn("vayu_cell_failover", &cf, sizeof(cf)) && cf != 0) ||
+		    (PE_parse_boot_argn("vayu_voice_f41", &vf41, sizeof(vf41)) && vf41 != 0)) {
+			cell.roam_fix_arg = 1;
+		}
+	}
+	PE_parse_boot_argn("vayu_cell_roam_fix", &cell.roam_fix_arg, sizeof(cell.roam_fix_arg));
 	PE_parse_boot_argn("vayu_cell_signal_fix", &cell.signal_fix_arg, sizeof(cell.signal_fix_arg));
 	if (PE_parse_boot_argn("vayu_cell_ps_attach", &cell.ps_attach_arg, sizeof(cell.ps_attach_arg)) &&
 	    cell.ps_attach_arg > 2) {

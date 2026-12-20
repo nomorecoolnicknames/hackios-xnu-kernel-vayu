@@ -104,6 +104,8 @@ struct vayu_bt_adv_bridge {
 	uint16_t ena_mask;
 	int      last_continuity_type;  /* Apple 0x004C Continuity type byte, or -1 */
 	bool     resume_adv_after_rand; /* Re-enable adv after pausing for 0x2005 */
+	int      last_sub32_first_nz;   /* f39 M08: non-secret first-nonzero offset in 0xfce9/0x32 (-1=all zero) */
+	uint16_t last_sub32_len;        /* f39 M08: body length of last 0xfce9/0x32 */
 
 	/* Pending bridge-originated CCs to hide from bluetoothd */
 	uint8_t  pending_2006;
@@ -114,7 +116,13 @@ struct vayu_bt_adv_bridge {
 	uint8_t  pending_200a_head;
 	uint8_t  pending_200a_tail;
 
-	/* H4-boundary-safe RX CC matcher */
+	/* f40 N06: H4 packet-boundary RX framer + CC matcher */
+	uint8_t  rx_pkt_type;           /* 0=boundary, 0x02=ACL, 0x03=SCO, 0x04=EVT, 0x05=ISO, 0x01=CMD */
+	uint8_t  rx_hdr_need;           /* remaining header bytes in current H4 packet */
+	uint8_t  rx_hdr_got;            /* header bytes buffered in rx_hdr_buf */
+	uint16_t rx_pay_rem;            /* remaining payload bytes in current H4 packet */
+	uint8_t  rx_hdr_buf[4];         /* H4 packet header bytes (excl. type byte) */
+	bool     airpods_floor;         /* vayu_bt_airpods=1: enforce >= 100 ms (0x00a0) TX interval */
 	uint8_t  rx_hold[7];
 	uint8_t  rx_held;
 	uint16_t rx_calls_left;
@@ -153,6 +161,8 @@ vayu_bt_adv_bridge_reset(struct vayu_bt_adv_bridge *b, uint8_t mode)
 	b->filter_policy = 0x00U;
 	b->params_dirty = true;
 	b->last_continuity_type = -1;
+	b->last_sub32_first_nz = -1;
+	b->last_sub32_len = 0U;
 }
 
 /* Validate a BLE AD structure chain [len, type, value...] <= 31B and return Continuity type or -1. */
@@ -197,8 +207,32 @@ vayu_bt_adv_validate_ad(const uint8_t *ad, size_t len, int *continuity_type_out,
 			}
 		} else if (ad_type == 0xffU && flen >= 4U &&
 		    ad[off + 2U] == 0x4cU && ad[off + 3U] == 0x00U) {
-			/* Apple Manufacturer Specific Data (Company ID 0x004C) */
-			ctype = (int)ad[off + 4U];
+			/* F41_09_COMPOUND_APPLE_AD: walk compound 0x004C sub-TLVs (e.g. 0x10 + 0x05 AirDrop) */
+			size_t mpos = off + 4U;
+			size_t mend = off + 1U + (size_t)flen;
+			uint8_t first_sub = ad[mpos];
+			bool saw_airdrop = false;
+			if (flen >= 5U && mpos + 2U <= mend) {
+				size_t walk = mpos;
+				bool clean_chain = true;
+				while (walk < mend) {
+					if (walk + 2U > mend) { clean_chain = false; break; }
+					uint8_t st = ad[walk];
+					uint8_t sl = ad[walk + 1U];
+					if (st == 0x00U || walk + 2U + (size_t)sl > mend) { clean_chain = false; break; }
+					if (st == 0x05U) {
+						if (sl < 0x01U) return false;
+						saw_airdrop = true;
+					}
+					walk += 2U + (size_t)sl;
+				}
+				if (!clean_chain && first_sub == 0x05U) {
+					return false;
+				}
+			} else if (first_sub == 0x05U) {
+				return false;
+			}
+			ctype = saw_airdrop ? 0x05 : (int)first_sub;
 		}
 		any = true;
 		off += 1U + (size_t)flen;
@@ -369,7 +403,9 @@ vayu_bt_adv_emit_2006(struct vayu_bt_adv_bridge *b,
 	uint16_t imin = b->interval_min;
 	uint16_t imax = b->interval_max;
 
-	if (imin < VAYU_BT_ADV_INT_MIN_BOUND) imin = VAYU_BT_ADV_INT_MIN_BOUND;
+	/* f40 N06: enforce safe >= 100 ms (0x00a0) TX interval floor when vayu_bt_airpods=1 */
+	uint16_t min_floor = b->airpods_floor ? VAYU_BT_ADV_INT_MIN_DEFAULT : VAYU_BT_ADV_INT_MIN_BOUND;
+	if (imin < min_floor) imin = min_floor;
 	if (imin > VAYU_BT_ADV_INT_MAX_BOUND) imin = VAYU_BT_ADV_INT_MAX_BOUND;
 	if (imax < imin) imax = imin;
 	if (imax > VAYU_BT_ADV_INT_MAX_BOUND) imax = VAYU_BT_ADV_INT_MAX_BOUND;
@@ -493,6 +529,49 @@ vayu_bt_adv_bridge_before_randaddr(struct vayu_bt_adv_bridge *b, const uint8_t a
 		emitted = vayu_bt_adv_emit_200a(b, 0U, out, out_len, cap);
 		b->resume_adv_after_rand = true;
 	}
+	return emitted;
+}
+
+/* Non-secret first-nonzero byte offset helper for 0xfce9/0x32 diagnostics (-1 if all zero). */
+static inline int
+vayu_bt_adv_first_nonzero_off(const uint8_t *body, size_t body_len)
+{
+	if (body == NULL) {
+		return -1;
+	}
+	for (size_t i = 0; i < body_len; i++) {
+		if (body[i] != 0U) {
+			return (int)i;
+		}
+	}
+	return -1;
+}
+
+/*
+ * f39 M08 Fix 5: Called once the 0x2005 (LE Set Random Address) Command Complete arrives.
+ * Clears resume_adv_after_rand unconditionally; when status_2005 == 0 && b->adv_data_len != 0,
+ * re-enables advertising via 0x200a(1) (preceded by 0x2006 if params_dirty & cap permits).
+ */
+static inline bool
+vayu_bt_adv_bridge_after_randaddr(struct vayu_bt_adv_bridge *b, uint8_t status_2005,
+    uint8_t *out, uint32_t *out_len, uint32_t cap)
+{
+	bool emitted = false;
+
+	if (b == NULL || b->mode == 0U || !b->resume_adv_after_rand) {
+		return false;
+	}
+	b->resume_adv_after_rand = false;
+	if (status_2005 != 0U || b->adv_data_len == 0U || b->hw_adv_on) {
+		return false;
+	}
+	if (out == NULL || out_len == NULL) {
+		return false;
+	}
+	if ((!b->params_programmed || b->params_dirty) && (*out_len + 24U <= cap)) {
+		emitted |= vayu_bt_adv_emit_2006(b, out, out_len, cap);
+	}
+	emitted |= vayu_bt_adv_emit_200a(b, 1U, out, out_len, cap);
 	return emitted;
 }
 
@@ -693,6 +772,8 @@ vayu_bt_adv_bridge_handle_cmd(struct vayu_bt_adv_bridge *b, const uint8_t *pkt, 
 			int ctype = -1;
 			bool conn = false;
 			uint8_t ad_len = vayu_bt_adv_extract_sub32(pl + 2, plen - 2U, ad, &ctype, &conn);
+			b->last_sub32_len = (uint16_t)(plen - 2U);
+			b->last_sub32_first_nz = vayu_bt_adv_first_nonzero_off(pl + 2, plen - 2U);
 
 			if (ad_len > 0U) {
 				uint8_t want_type = conn ? VAYU_BT_ADV_TYPE_IND : VAYU_BT_ADV_TYPE_NONCONN_IND;
@@ -798,13 +879,65 @@ vayu_bt_adv_bridge_rx_filter(struct vayu_bt_adv_bridge *b, const uint8_t *bytes,
 
 	for (size_t i = 0; i < count && kept < out_size; i++) {
 		uint8_t byte = bytes[i];
+		bool at_boundary = (b->rx_pkt_type == 0U);
 
-		if (!vayu_bt_adv_bridge_has_pending(b) && b->rx_held == 0U) {
-			out[kept++] = byte;
-			continue;
+		/* f40 N06: true H4 packet-boundary framer step */
+		if (at_boundary) {
+			b->rx_hdr_got = 0U;
+			b->rx_pay_rem = 0U;
+			if (byte == 0x04U) {
+				b->rx_pkt_type = 0x04U;
+				b->rx_hdr_need = 2U;
+			} else if (byte == 0x02U) {
+				b->rx_pkt_type = 0x02U;
+				b->rx_hdr_need = 4U;
+			} else if (byte == 0x03U) {
+				b->rx_pkt_type = 0x03U;
+				b->rx_hdr_need = 3U;
+			} else if (byte == 0x05U) {
+				b->rx_pkt_type = 0x05U;
+				b->rx_hdr_need = 4U;
+			} else if (byte == 0x01U) {
+				b->rx_pkt_type = 0x01U;
+				b->rx_hdr_need = 3U;
+			} else {
+				b->rx_pkt_type = 0U;
+				b->rx_hdr_need = 0U;
+			}
+		} else if (b->rx_hdr_need > 0U) {
+			if (b->rx_hdr_got < 4U) {
+				b->rx_hdr_buf[b->rx_hdr_got++] = byte;
+			}
+			b->rx_hdr_need--;
+			if (b->rx_hdr_need == 0U) {
+				if (b->rx_pkt_type == 0x04U) {
+					b->rx_pay_rem = (uint16_t)b->rx_hdr_buf[1];
+				} else if (b->rx_pkt_type == 0x02U) {
+					b->rx_pay_rem = (uint16_t)((uint16_t)b->rx_hdr_buf[2] | ((uint16_t)b->rx_hdr_buf[3] << 8));
+				} else if (b->rx_pkt_type == 0x03U || b->rx_pkt_type == 0x01U) {
+					b->rx_pay_rem = (uint16_t)b->rx_hdr_buf[2];
+				} else if (b->rx_pkt_type == 0x05U) {
+					b->rx_pay_rem = (uint16_t)(((uint16_t)b->rx_hdr_buf[2] | ((uint16_t)b->rx_hdr_buf[3] << 8)) & 0x3fffU);
+				}
+				if (b->rx_pay_rem == 0U) {
+					b->rx_pkt_type = 0U;
+				}
+			}
+		} else if (b->rx_pay_rem > 0U) {
+			b->rx_pay_rem--;
+			if (b->rx_pay_rem == 0U) {
+				b->rx_pkt_type = 0U;
+			}
+		} else {
+			b->rx_pkt_type = 0U;
 		}
-		if (b->rx_held == 0U && byte != VAYU_BT_H4_EVT) {
-			out[kept++] = byte;
+
+		if (b->rx_held == 0U) {
+			if (!at_boundary || byte != VAYU_BT_H4_EVT || !vayu_bt_adv_bridge_has_pending(b)) {
+				out[kept++] = byte;
+				continue;
+			}
+			b->rx_hold[b->rx_held++] = byte;
 			continue;
 		}
 		b->rx_hold[b->rx_held++] = byte;

@@ -480,7 +480,12 @@ vayu_rsn_reset(int (*log)(const char *format, ...) __printflike(1, 2))
 	if (!rsn.pmk_file) {
 		rsn.log("vayu-wifi: W25 S0 pmk: ERROR not set (vayu_wifi_pmk_file=1 needed for RSN)\n");
 	}
-	enabled = 0;
+	{
+		uint32_t f37 = 0, ll = 0;
+		(void)PE_parse_boot_argn("vayu_f37", &f37, sizeof(f37));
+		(void)PE_parse_boot_argn("vayu_wifi_linkloss", &ll, sizeof(ll));
+		enabled = (f37 != 0 || ll != 0) ? 1 : 0;
+	}
 	PE_parse_boot_argn("vayu_wifi_roam_fix", &enabled, sizeof(enabled));
 	rsn.roam_fix = enabled != 0 || vayu_wifi_native();
 	if (rsn.roam_fix) {

@@ -96,6 +96,8 @@
 #include <sys/vayu_bt_audio.h>
 #include <sys/vayu_pas.h>
 #include <sys/vayu_jack.h>
+#include <sys/vayu_f42_03_logic.h>
+#include <sys/vayu_i16_net_f39_logic.h>
 #include <vm/vm_kern.h>
 
 #include "vayu_voice.h"                 /* the voice services' packets (MVM/CVS/CVP); host-tested */
@@ -7212,6 +7214,21 @@ vayu_audio_init(void)
 	 * q6voice path: this module's thread serves its requests, and the audio thread holds the codec and
 	 * the DSP for it (call_audio_hold).
 	 */
+	/* f39 M08 Fix 6: default call_mic_share=1 under f37/f38/f39_net/calls_fix unless vayu_call_mic_share=0 */
+	{
+		uint32_t f37 = 0, f38 = 0, f39 = 0, cfix = 0, vf41 = 0, exp = 0;
+		bool has_exp;
+		PE_parse_boot_argn("vayu_f37", &f37, sizeof(f37));
+		PE_parse_boot_argn("vayu_f38", &f38, sizeof(f38));
+		PE_parse_boot_argn("vayu_f39_net", &f39, sizeof(f39));
+		PE_parse_boot_argn("vayu_calls_fix", &cfix, sizeof(cfix));
+		PE_parse_boot_argn("vayu_voice_f41", &vf41, sizeof(vf41));
+		has_exp = PE_parse_boot_argn("vayu_call_mic_share", &exp, sizeof(exp));
+		call_mic_share = vayu_f39_resolve_call_mic_share(f37, f38, f39, (cfix != 0 || vf41 != 0) ? 1u : 0u, has_exp, exp);
+		if (call_mic_share != 0) {
+			say("vayu-audio: vayu_call_mic_share=1: /dev/hakios-mic pauses cleanly during q6voice calls\n");
+		}
+	}
 	if (PE_parse_boot_argn("vayu_call_audio", &call_audio_arg, sizeof(call_audio_arg)) && call_audio_arg != 0) {
 		call_audio = true;
 		PE_parse_boot_argn("vayu_call_audio_secs", &call_audio_secs, sizeof(call_audio_secs));
@@ -7227,22 +7244,34 @@ vayu_audio_init(void)
 			}
 			call_audio_forced = 0;
 		}
-		{ uint32_t nf15 = 0; if (PE_parse_boot_argn("vayu_net_f15", &nf15, sizeof(nf15)) && nf15 != 0) { call_route_arg = 1; call_route_fb = 1; } }
-		PE_parse_boot_argn("vayu_call_route", &call_route_arg, sizeof(call_route_arg));
-		PE_parse_boot_argn("vayu_call_route_fb", &call_route_fb, sizeof(call_route_fb));
+		/* f42-03: unified voice_f41 resolution for call_mic_share, call_route, call_route_fb, fast_stop */
 		{
-			uint32_t f37 = 0;
-			if (PE_parse_boot_argn("vayu_f37", &f37, sizeof(f37)) && f37 != 0) call_mic_share = 1;
+			uint32_t f37 = 0, f38 = 0, f39 = 0, nf15 = 0, cfix = 0, vf41 = 0;
+			uint32_t exp_mic = 0, exp_route = 0, exp_fb = 0, exp_cfix = 0;
+			bool has_mic, has_route, has_fb, has_cfix;
+			struct vayu_f42_audio_voice_flags vf;
+			(void)PE_parse_boot_argn("vayu_f37", &f37, sizeof(f37));
+			(void)PE_parse_boot_argn("vayu_f38", &f38, sizeof(f38));
+			(void)PE_parse_boot_argn("vayu_f39_net", &f39, sizeof(f39));
+			(void)PE_parse_boot_argn("vayu_net_f15", &nf15, sizeof(nf15));
+			(void)PE_parse_boot_argn("vayu_voice_f41", &vf41, sizeof(vf41));
+			has_mic = PE_parse_boot_argn("vayu_call_mic_share", &exp_mic, sizeof(exp_mic));
+			has_route = PE_parse_boot_argn("vayu_call_route", &exp_route, sizeof(exp_route));
+			has_fb = PE_parse_boot_argn("vayu_call_route_fb", &exp_fb, sizeof(exp_fb));
+			has_cfix = PE_parse_boot_argn("vayu_calls_fix", &exp_cfix, sizeof(exp_cfix));
+			cfix = has_cfix ? exp_cfix : 0u;
+			vf = vayu_f42_audio_resolve_voice_flags(f37, f38, f39, nf15, cfix, vf41,
+			    has_mic, exp_mic, has_route, exp_route, has_fb, exp_fb, has_cfix, exp_cfix);
+			call_mic_share = vf.call_mic_share;
+			call_route_arg = vf.call_route_arg;
+			call_route_fb = vf.call_route_fb;
+			call_audio_fast_stop = vf.call_audio_fast_stop;
+			if (vf41 != 0) {
+				say("vayu-audio: f42-03 vayu_voice_f41=1: call_mic_share=%u call_route=%u "
+				    "call_route_fb=%u call_audio_fast_stop=%u\n",
+				    call_mic_share, call_route_arg, call_route_fb, call_audio_fast_stop);
+			}
 		}
-		PE_parse_boot_argn("vayu_call_mic_share", &call_mic_share, sizeof(call_mic_share));
-		if (call_mic_share != 0) {
-			say("vayu-audio: vayu_call_mic_share=1: /dev/hakios-mic pauses cleanly during q6voice calls\n");
-		}
-		{
-			uint32_t f38 = 0;
-			if (PE_parse_boot_argn("vayu_f38", &f38, sizeof(f38)) && f38 != 0) call_audio_fast_stop = 1;
-		}
-		PE_parse_boot_argn("vayu_calls_fix", &call_audio_fast_stop, sizeof(call_audio_fast_stop));
 		if (call_audio_fast_stop != 0) {
 			say("vayu-audio: vayu_calls_fix=1: immediate q6voice teardown on hangup during ringing/dialing\n");
 		}

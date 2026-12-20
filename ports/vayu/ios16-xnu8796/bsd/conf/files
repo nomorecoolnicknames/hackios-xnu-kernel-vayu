@@ -201,6 +201,8 @@ bsd/dev/vayu_ctl.c		standard
 bsd/dev/vayu_ir.c		standard
 bsd/dev/vayu_usbnet_ecm.c		standard
 bsd/dev/vayu_usbnet_mtp.c		standard
+bsd/dev/vayu_usbnet_mux.c		standard
+bsd/dev/vayu_usbnet_carplay.c		standard
 bsd/dev/dev_perfmon.c optional config_perfmon
 
 bsd/libkern/crc32.c			standard

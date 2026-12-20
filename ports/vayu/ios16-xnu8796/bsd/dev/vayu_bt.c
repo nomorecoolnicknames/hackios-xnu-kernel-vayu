@@ -423,6 +423,7 @@
 #include <sys/vayu_bt.h>
 #include <sys/vayu_bt_audio.h>
 #include <sys/vayu_bt_leinit.h>
+#include <sys/vayu_bt_continuity.h>
 #include <sys/vayu_bt_adv_bridge.h>
 #include <sys/vayu_bt_baud.h>
 #include <sys/vayu_pas.h>
@@ -731,6 +732,9 @@ static bool g_leinit_enabled;           /* vayu_bt_leinit=1: real LE disable+ran
 static bool g_leanswer_enabled;         /* vayu_bt_leanswer=1: answer 0x2007/0x200b locally */
 static bool g_lelegacy_enabled;         /* vayu_bt_lelegacy=1: hide ext/periodic adv LE features */
 static uint32_t g_lelegacy_cc_logged, g_lelegacy_adv_reports;
+static bool g_airpods_mode;             /* f40 N06: vayu_bt_airpods=1 (default 0) */
+static uint32_t g_le_ext_adv_reports;   /* f40 N06: 0x3e subevent 0x0d counter */
+static uint32_t g_le_airpods_reports;   /* f40 N06: Continuity 0x07 counter */
 static uint32_t g_le_trace;             /* vayu_bt_le_trace: 0 off, 1 the LE commands AirDrop needs, 2 all */
 static bool g_le_probe;                 /* vayu_bt_le_probe=1: the LE capability probe after step 8 */
 static uint32_t g_vsc_truth;            /* vayu_bt_vsc_truth: 0 off, 1 an unlisted opcode answers 0x01, 2 also 0xfce9 */
@@ -4457,21 +4461,52 @@ bt_le_rx_event(const struct bt_h4_framer *f)
 			printf("vayu-bt: lelegacy: LE Advertising Report #%u (real): %s\n",
 			    (unsigned)g_lelegacy_adv_reports, hex);
 		}
-		if (g_le_trace != 0 && f->ev_len >= 15) {
+		if ((g_le_trace != 0 || g_airpods_mode) && f->ev_len >= 15) {
 			/*
-			 * Event 0x3e, subevent 0x02: num_reports, then per report the event type, the
-			 * address type, the address (6) and the data length, and the AD structures after
-			 * them.  Only the first report's Continuity type is named, never its payload.
+			 * Event 0x3e, subevent 0x02: Legacy Advertising Report. Only Continuity type names
+			 * and public AirPods model IDs are logged -- NEVER raw MACs or payloads.
 			 */
-			uint32_t dlen = f->ev[13];
-			uint32_t have = f->ev_len - 14;
-			int type = bt_apple_ad_type(f->ev + 14, dlen <= have ? dlen : have);
-
-			if (type >= 0 && g_le_apple_lines < BT_LE_APPLE_MAX) {
-				g_le_apple_lines++;
-				printf("vayu-bt: le trace: an advertisement carries AD 0xFF company 0x004C"
-				    " type %#04x (%s), report #%u\n", (unsigned)type,
-				    bt_continuity_name(type), (unsigned)g_lelegacy_adv_reports);
+			struct vayu_bt_ext_adv_summary lsum;
+			if (vayu_bt_legacy_adv_parse(f->ev, f->ev_len, &lsum)) {
+				g_le_airpods_reports += lsum.cnt_airpods;
+				if (lsum.first_ctype >= 0 && g_le_apple_lines < BT_LE_APPLE_MAX) {
+					g_le_apple_lines++;
+					if (lsum.first_ctype == VAYU_BT_CONT_TYPE_AIRPODS && lsum.first_airpods_id != 0U) {
+						printf("vayu-bt: airpods: legacy 0x02 Continuity 0x07 (%s, model %#06x), "
+						    "report #%u (airpods=%u)\n",
+						    vayu_bt_airpods_model_name(lsum.first_airpods_id),
+						    (unsigned)lsum.first_airpods_id, (unsigned)g_lelegacy_adv_reports,
+						    (unsigned)g_le_airpods_reports);
+					} else {
+						printf("vayu-bt: le trace: an advertisement carries AD 0xFF company 0x004C"
+						    " type %#04x (%s), report #%u\n", (unsigned)lsum.first_ctype,
+						    bt_continuity_name(lsum.first_ctype), (unsigned)g_lelegacy_adv_reports);
+					}
+				}
+			}
+		}
+	} else if (code == 0x3e && f->first_len >= 4 && f->first[3] == VAYU_BT_CONT_SUBEVT_EXT_ADV_RPT) {
+		/* f40 N06: Core 5.x §7.7.65.13 Extended Advertising Report (0x3e/0x0d) -- ZERO MAC/payload logging */
+		g_le_ext_adv_reports++;
+		if ((g_le_trace != 0 || g_airpods_mode) && f->ev_len >= 5) {
+			struct vayu_bt_ext_adv_summary xsum;
+			if (vayu_bt_ext_adv_parse(f->ev, f->ev_len, &xsum)) {
+				g_le_airpods_reports += xsum.cnt_airpods;
+				if (xsum.first_ctype >= 0 && g_le_apple_lines < BT_LE_APPLE_MAX) {
+					g_le_apple_lines++;
+					if (xsum.first_ctype == VAYU_BT_CONT_TYPE_AIRPODS && xsum.first_airpods_id != 0U) {
+						printf("vayu-bt: airpods: ext 0x0d Continuity 0x07 (%s, model %#06x), "
+						    "ext_rpt #%u (airpods=%u)\n",
+						    vayu_bt_airpods_model_name(xsum.first_airpods_id),
+						    (unsigned)xsum.first_airpods_id, (unsigned)g_le_ext_adv_reports,
+						    (unsigned)g_le_airpods_reports);
+					} else {
+						printf("vayu-bt: le trace: ext 0x0d carries AD 0xFF 0x004C type %#04x (%s), "
+						    "ext_rpt #%u (parsed=%u)\n", (unsigned)xsum.first_ctype,
+						    bt_continuity_name(xsum.first_ctype), (unsigned)g_le_ext_adv_reports,
+						    (unsigned)xsum.reports_parsed);
+					}
+				}
 			}
 		}
 	}
@@ -4490,7 +4525,7 @@ bt_h4_done(struct bt_h4_way *way, bool tx)
 	if (g_le_trace != 0 && tx && !way->synthetic && f->type == BT_H4_CMD) {
 		bt_le_tx_event(f);
 	}
-	if ((g_le_trace != 0 || g_lelegacy_enabled) && !tx && !way->synthetic &&
+	if ((g_le_trace != 0 || g_lelegacy_enabled || g_airpods_mode) && !tx && !way->synthetic &&
 	    f->type == BT_H4_EVT) {
 		bt_le_rx_event(f);
 	}
@@ -4687,6 +4722,20 @@ bt_randaddr_answer_fd48(uint8_t real_status, uint8_t *out, uint32_t kept)
 		out[kept++] = 0;
 	}
 	g_randaddr_pending = false;
+	if (g_adv_bridge_mode != 0 && g_adv_bridge.resume_adv_after_rand) {
+		uint8_t resume_buf[32];
+		uint32_t resume_len = 0;
+		if (vayu_bt_adv_bridge_after_randaddr(&g_adv_bridge, real_status,
+		    resume_buf, &resume_len, sizeof(resume_buf)) && resume_len != 0) {
+			(void)bt_tx_quiet(resume_buf, resume_len);
+			g_ble_adv_on = g_adv_bridge.hw_adv_on;
+			if (g_adv_bridge_logs < 64) {
+				g_adv_bridge_logs++;
+				printf("vayu-bt: adv_bridge: resumed adv after 0x2005 status %#x (%uB -> adv=%u)\n",
+				    (unsigned)real_status, (unsigned)resume_len, g_adv_bridge.hw_adv_on ? 1u : 0u);
+			}
+		}
+	}
 	return kept;
 }
 
@@ -4748,7 +4797,7 @@ bt_h4_rx_feed(const uint8_t *bytes, uint32_t count, uint8_t *out, bool *wake_ack
 			}
 		}
 	}
-	if (g_adv_bridge_mode != 0 && (vayu_bt_adv_bridge_has_pending(&g_adv_bridge) || g_adv_bridge.rx_held != 0)) {
+	if (g_adv_bridge_mode != 0) { /* f40 N06: always run framed H4 RX filter to keep packet boundaries locked */
 		uint8_t ab_evts = 0;
 		uint8_t ab_filtered[BT_TTY_IO_SIZE + 8];
 		kept = (uint32_t)vayu_bt_adv_bridge_rx_filter(&g_adv_bridge, out, kept,
@@ -7091,6 +7140,14 @@ bt_vsc_tx_feed(struct bt_vsc_tx *tx, const uint8_t *bytes, uint32_t count,
 							    bt_continuity_name(g_adv_bridge.last_continuity_type) : "none");
 						}
 					}
+					if ((ab_res & VAYU_BT_ADV_RES_EMITTED) == 0 && ab_op == VAYU_BT_OP_APPLE_LE_META &&
+					    tx->got > 5 && tx->pkt[4] == VAYU_FCE9_SUB_SET_ADV_EX &&
+					    g_adv_bridge.last_sub32_first_nz >= 0 && g_adv_bridge_logs < 64) {
+						g_adv_bridge_logs++;
+						printf("vayu-bt: adv_bridge: 0xfce9/0x32 slot %u body_len=%u no-ad first_nz_off=%d\n",
+						    (unsigned)tx->pkt[5], (unsigned)g_adv_bridge.last_sub32_len,
+						    g_adv_bridge.last_sub32_first_nz);
+					}
 					/* Empty CC status 0 satisfies _BCM_SubOpcodeChecker (bcm_vsc.c) */
 					bt_vsc_answer(ab_op, BT_VSC_CC, 0, 0, NULL);
 					tx->got = 0;
@@ -7162,6 +7219,7 @@ vayu_bt_io_thread(__unused void *parameter, __unused wait_result_t result)
 		if (g_adv_bridge_reset_pending) {
 			g_adv_bridge_reset_pending = false;
 			vayu_bt_adv_bridge_reset(&g_adv_bridge, (uint8_t)g_adv_bridge_mode);
+			g_adv_bridge.airpods_floor = g_airpods_mode;
 		}
 		if (g_leinit_reset_pending) {
 			vayu_bt_leinit_rx_reset(&g_leinit_rx);
@@ -7836,13 +7894,29 @@ vayu_bt_init(void)
 		g_randaddr_mode = value > 2 ? 2 : value;
 	}
 	{
-		uint32_t f38 = 0, ab = 0;
-		if (PE_parse_boot_argn("vayu_airdrop_f38", &f38, sizeof(f38)) && f38 != 0) {
+		uint32_t f38 = 0, f38_u = 0, f39 = 0, ab = 0;
+		if ((PE_parse_boot_argn("vayu_airdrop_f38", &f38, sizeof(f38)) && f38 != 0) ||
+		    (PE_parse_boot_argn("vayu_f38", &f38_u, sizeof(f38_u)) && f38_u != 0) ||
+		    (PE_parse_boot_argn("vayu_f39_net", &f39, sizeof(f39)) && f39 != 0)) {
 			ab = 1;
 		}
-		PE_parse_boot_argn("vayu_bt_adv_bridge", &ab, sizeof(ab));
+		{
+			uint32_t ap = 0;
+			bool has_ab = PE_parse_boot_argn("vayu_bt_adv_bridge", &ab, sizeof(ab));
+			if (PE_parse_boot_argn("vayu_bt_airpods", &ap, sizeof(ap)) && ap != 0) {
+				g_airpods_mode = true;
+				if (!has_ab && ab == 0) {
+					ab = 1;
+				}
+			}
+		}
 		g_adv_bridge_mode = ab > 2 ? 2 : ab;
 		vayu_bt_adv_bridge_reset(&g_adv_bridge, (uint8_t)g_adv_bridge_mode);
+		g_adv_bridge.airpods_floor = g_airpods_mode;
+		if (g_airpods_mode) {
+			printf("vayu-bt: airpods: vayu_bt_airpods=1 (ext_adv 0x0d=on, adv_bridge=%u, tx_floor>=100ms)\n",
+			    (unsigned)g_adv_bridge_mode);
+		}
 		if (g_adv_bridge_mode != 0) {
 			if (g_adv_bridge_mode >= 2 && g_randaddr_mode < 2) {
 				g_randaddr_mode = 2;

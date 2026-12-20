@@ -67,6 +67,8 @@
 #include <sys/vayu_wifi_rsn.h>
 #include <sys/vayu_wifi_scan.h>
 #include <sys/vayu_wifi_sta.h>
+#include <sys/vayu_i16_net_f39_logic.h>
+#include <sys/vayu_street_net_power_logic.h>
 
 #define ETH_HLEN                14U
 #define ETH_TYPE_IP             0x0800U
@@ -89,6 +91,8 @@ static struct {
 	bool renewing;                  /* i16-06: the REQUEST in flight is a renewal of the lease in hand */
 	bool quiet_join;                /* i16-06: vayu_wifi_quietjoin=1 */
 	bool quiet;                     /* i16-06: ... while a link-down of ours is not published */
+	bool f39_hotspot_fix;           /* f39 M08 Fix 4: sync apnet.up on ap1 SIOCSIFFLAGS */
+	bool f41_wifi_linkloss;         /* f41-04 (vayu_wifi_linkloss=1): flush en0 route/IP on link loss */
 	uint64_t lease_ms, renew_ms;    /* i16-06: the lease time the server gave, and when T1 falls */
 	uint32_t dhcp_mode;             /* 0 off, 1 at once, 2 fallback after 30 s */
 	uint32_t keep_secs;             /* vayu_wifi_keep_secs: hold time, 0 = until the run ends */
@@ -395,6 +399,36 @@ vayu_net_lease_drop(void)
 	errno_t error;
 
 	if ((!net.fallback_bound && !(net.roam_fix && net.dhcp_mode == 1)) || ip == 0) {
+		if (net.f41_wifi_linkloss) {
+			/* f41-04: flush configd en0 default route & IPv4 when Wi-Fi drops under vayu_wifi_dhcp=2 */
+			struct sockaddr_in d0, m0;
+			struct rtentry *rt;
+			memset(&d0, 0, sizeof(d0));
+			d0.sin_len = sizeof(d0);
+			d0.sin_family = AF_INET;
+			memset(&m0, 0, sizeof(m0));
+			m0.sin_len = sizeof(m0);
+			m0.sin_family = AF_INET;
+			rt = rtalloc1_scoped((struct sockaddr *)(void *)&d0, 0, 0, IFSCOPE_NONE);
+			if (rt != NULL) {
+				bool is_en0 = (rt->rt_ifp == ifunit("en0"));
+				rtfree(rt);
+				if (is_en0) {
+					(void)rtrequest(RTM_DELETE, (struct sockaddr *)(void *)&d0,
+					    NULL, (struct sockaddr *)(void *)&m0, 0, NULL);
+					net.log("vayu-wifi: f41_linkloss: flushed stale configd default route on en0\n");
+				}
+			}
+			if (sock_socket(PF_INET, SOCK_DGRAM, 0, NULL, NULL, &so) == 0) {
+				memset(&ifr, 0, sizeof(ifr));
+				strlcpy(ifr.ifr_name, "en0", sizeof(ifr.ifr_name));
+				if (sock_ioctl(so, SIOCGIFADDR, &ifr) == 0) {
+					(void)sock_ioctl(so, SIOCDIFADDR, &ifr);
+					net.log("vayu-wifi: f41_linkloss: flushed stale configd IPv4 on en0\n");
+				}
+				sock_close(so);
+			}
+		}
 		return;
 	}
 	if (sock_socket(PF_INET, SOCK_DGRAM, 0, NULL, NULL, &so) != 0) {
@@ -825,6 +859,11 @@ net_transmit(mbuf_t packet, size_t length)
 static int
 sta_power(bool on)
 {
+	if (net.roam_fix && !on && net.linked && vayu_sta_serving()) {
+		net.log("vayu-wifi: W25 sta: power 0 -> leaving active link (roam_fix)\n");
+		(void)vayu_sta_ask_leave();
+		return 0;
+	}
 	net.log("vayu-wifi: W25 sta: power %u (taken; the radio is up)\n", on ? 1 : 0);
 	return 0;
 }
@@ -983,7 +1022,14 @@ vayu_net_reset(int (*log)(const char *format, ...) __printflike(1, 2))
 		    "link events only, no join-done" : "join-done and link events");
 	}
 	/* i16-06: the lease of a link that stays up, and the link-down of a join of ours (both default 0) */
-	v = 0;
+	{
+		uint32_t f37 = 0, ll = 0;
+		if (PE_parse_boot_argn("vayu_f37", &f37, sizeof(f37)) && f37 != 0) v = 1;
+		if (PE_parse_boot_argn("vayu_wifi_linkloss", &ll, sizeof(ll)) && ll != 0) {
+			v = 1;
+			net.f41_wifi_linkloss = true;
+		}
+	}
 	PE_parse_boot_argn("vayu_wifi_roam_fix", &v, sizeof(v));
 	net.roam_fix = v != 0 || vayu_wifi_native();
 	if (net.roam_fix) {
@@ -995,6 +1041,14 @@ vayu_net_reset(int (*log)(const char *format, ...) __printflike(1, 2))
 	net.quiet_join = v != 0 || vayu_wifi_native();
 	if (net.quiet_join) {
 		net.log("vayu-wifi: quietjoin=1: the link-down of a join or a leave of ours is not published\n");
+	}
+	{
+		uint32_t f38 = 0, f39 = 0, hf = 0;
+		bool has_hf;
+		PE_parse_boot_argn("vayu_f38", &f38, sizeof(f38));
+		PE_parse_boot_argn("vayu_f39_net", &f39, sizeof(f39));
+		has_hf = PE_parse_boot_argn("vayu_hotspot_fix", &hf, sizeof(hf));
+		net.f39_hotspot_fix = vayu_f39_resolve_flag(f38, f39, 0U, has_hf, hf) != 0U;
 	}
 }
 
@@ -1428,10 +1482,22 @@ ap_ifnet_ioctl(ifnet_t ifp, u_long cmd, void *data)
 	switch (cmd) {
 	case SIOCSIFADDR:
 		ifnet_set_flags(ifp, IFF_UP, IFF_UP);
+		if (net.f39_hotspot_fix && !apnet.up) {
+			ifnet_set_flags(ifp, IFF_RUNNING, IFF_RUNNING);
+			apnet.up = true;
+			ap_link_event(ifp, KEV_DL_LINK_ON);
+		}
 		break;
-	case SIOCSIFFLAGS:
-		ifnet_set_flags(ifp, (ifnet_flags(ifp) & IFF_UP) ? IFF_RUNNING : 0, IFF_RUNNING);
+	case SIOCSIFFLAGS: {
+		uint32_t fl = (uint32_t)ifnet_flags(ifp);
+		bool link_up = false;
+		ifnet_set_flags(ifp, (fl & IFF_UP) ? IFF_RUNNING : 0, IFF_RUNNING);
+		if (vayu_f39_apnet_sync_ifflags((fl & IFF_UP) ? VAYU_F39_IFF_UP : 0U,
+		    &apnet.up, net.f39_hotspot_fix, &link_up)) {
+			ap_link_event(ifp, link_up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF);
+		}
 		break;
+	}
 	case SIOCGIFMEDIA32:
 	case SIOCGIFMEDIA64:
 		list = cmd == SIOCGIFMEDIA64 ? ((struct ifmediareq64 *)mr)->ifmu_ulist :

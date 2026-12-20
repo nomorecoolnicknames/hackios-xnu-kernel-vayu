@@ -284,7 +284,7 @@ static uint32_t nfc_fast_i2c;                           /* vayu_nfc_fast_i2c=1: 
 static uint32_t nfc_hce_fast;                           /* vayu_nfc_hce_fast=1: skip 1 ms post-write sleep during active RF */
 static uint32_t nfc_owner_fix;                          /* vayu_nfc_owner_fix=1: deterministic nfcd vs raw NCI arbitration */
 static unsigned bridge_owner;
-/* n06-f38: vayu_nfc_rf_active_and_transit */
+/* m07-f39 + n06-f38: vayu_nfc_rf_active_and_transit */
 static volatile uint64_t bridge_last_abs;
 static volatile bool bridge_rf_active;                  /* kept fast during active RF/Listen even when idle_ms=50 */
 static uint8_t transit_selected;
@@ -292,7 +292,7 @@ void vayu_nfc_bridge_rf_active(bool active);
 void
 vayu_nfc_bridge_rf_active(bool active)
 {
-	bridge_rf_active = active;
+	__atomic_store_n(&bridge_rf_active, active, __ATOMIC_RELEASE);
 	if (active) {
 		bridge_last_abs = mach_absolute_time();
 	}
@@ -4876,6 +4876,12 @@ vayu_nfc_init(void)
 		nfc_tag_hce = TAG_HCE_CARD;
 		nfc_hce_profile = HCE_CARD_NDEF | HCE_CARD_EMV;
 	}
+	if ((PE_parse_boot_argn("vayu_f38", &value, sizeof(value)) && value != 0) ||
+	    (PE_parse_boot_argn("vayu_f39_hw", &value, sizeof(value)) && value != 0)) {
+		nfc_frame_max = NFC_FRAME_MAX_NCI;
+		nfc_tag_fix = 1;
+		nfc_ndef = 1;
+	}
 	if (PE_parse_boot_argn("vayu_f38", &value, sizeof(value)) && value != 0) {
 		nfc_frame_max = NFC_FRAME_MAX_NCI;
 		nfc_tag_fix = 1;
@@ -5176,9 +5182,10 @@ vayu_nfc_bridge_start(vayu_nfc_rx_fn rx)
 	}
 
 	{
-		uint32_t idle = 0, after = 1000, f37 = 0, f38 = 0;
+		uint32_t idle = 0, after = 1000, f37 = 0, f38 = 0, pwr = 0;
 		if ((PE_parse_boot_argn("vayu_f37", &f37, sizeof(f37)) && f37 != 0) ||
-		    (PE_parse_boot_argn("vayu_f38", &f38, sizeof(f38)) && f38 != 0)) idle = 50;
+		    (PE_parse_boot_argn("vayu_f38", &f38, sizeof(f38)) && f38 != 0) ||
+		    (PE_parse_boot_argn("vayu_i16_power_save", &pwr, sizeof(pwr)) && pwr != 0)) idle = 50;
 		PE_parse_boot_argn("vayu_nfc_idle_ms", &idle, sizeof(idle));
 		PE_parse_boot_argn("vayu_nfc_idle_after_ms", &after, sizeof(after));
 		bridge_idle_ms = idle == 0 ? 0 : idle < 3 ? 3 : idle > 100 ? 100 : idle;

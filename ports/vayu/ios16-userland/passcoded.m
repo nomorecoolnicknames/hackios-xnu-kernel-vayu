@@ -366,17 +366,22 @@ debugging(void)
 static bool
 bio_bfu_ok(void)
 {
-	char args[4096];
+	/* F42_09_PASSCODED_BFU_FIX: 8KB buffer + strict vayu_bio_bfu_ok=0 override precedence */
+	char args[8192];
 	size_t size = sizeof(args) - 1;
 	memset(args, 0, sizeof(args));
 	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
 		return false;
 	}
+	args[size < sizeof(args) ? size : sizeof(args) - 1] = '\0';
 	if (strstr(args, "vayu_bio_bfu_ok=0") != NULL) {
 		return false;
 	}
-	if (strstr(args, "vayu_bio_bfu_ok=0") != NULL) return false;
-	return strstr(args, "vayu_bio_bfu_ok=1") != NULL || strstr(args, "vayu_f37=1") != NULL || strstr(args, "vayu_f38=1") != NULL;
+	return strstr(args, "vayu_bio_bfu_ok=1") != NULL ||
+	    strstr(args, "vayu_bio_unlock_f41=1") != NULL ||
+	    strstr(args, "vayu_f37=1") != NULL ||
+	    strstr(args, "vayu_f38=1") != NULL ||
+	    strstr(args, "vayu_f39_hw=1") != NULL;
 }
 
 /* The key store's messages, as keybagd's notifications. */

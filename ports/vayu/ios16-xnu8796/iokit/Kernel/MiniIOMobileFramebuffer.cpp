@@ -30,6 +30,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
+#include <sys/sysctl.h> /* F41_01_FB_CAP_SID_INC */
 
 #include <os/atomic_private.h>
 extern "C" {
@@ -390,6 +391,11 @@ static uint64_t gVSyncsToldTotal;               /* ... and since the machine sta
 static TUNABLE(uint32_t, gFpsFix2, "vayu_fps_fix2", 0);
 static TUNABLE(uint32_t, gFbRefreshProps, "fb_rf", 0);
 static TUNABLE(uint32_t, gFbVsyncFmt, "fb_vsf", 0);
+/* F41_01_FB_CAP_SID_DECL */
+static TUNABLE(uint32_t, gFbCapSid, "vayu_fb_cap_sid", 0);
+static uint32_t gFbFrontSid = 0;
+SYSCTL_UINT(_debug, OID_AUTO, vayu_fb_front_sid, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &gFbFrontSid, 0, "Frontmost completed layer-0 IOSurfaceID (opt-in vayu_fb_cap_sid=1)");
 
 /*
  * What the panel clock did, one wake a frame: whether it was on time, whether the timing engine answered,
@@ -1892,6 +1898,13 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, uint3
 		}
 		fStatSurfaceWait += mach_absolute_time() - surfacesBegan;
 	}
+	/* F41_01_FB_CAP_SID_STORE */
+	if (gFbCapSid != 0 && surfaces[0] != NULL) {
+		uint32_t fsid = swapWord(swap, SWAP_SURFACE(0));
+		if (fsid != 0) {
+			os_atomic_store(&gFbFrontSid, fsid, relaxed);
+		}
+	}
 	fStatWaiting += mach_absolute_time() - began;
 	began = ready = mach_absolute_time();
 	/* fb_zero: one surface of the scanout pool, the whole of it, in layer 0 alone */
@@ -3219,4 +3232,32 @@ MiniIOMobileFramebufferStart(IOService * provider)
 		fb->detach(provider);
 	}
 	fb->release();
+}
+
+/*
+ * hakios_fb_scanned(): what the 8796 tree has no SweetFramebuffer.cpp to export -- the buffer on scanout, and its
+ * geometry, for vayu_usbnet_ecm.c's frame stream (vayu_fbstream=1, TCP 5144) and for anything else that wants to
+ * look at the panel.
+ *
+ * Append this to iokit/Kernel/arm/MiniIOMobileFramebuffer.cpp, at file scope after IOMobileFramebuffer::start()
+ * (the function below is where vinfo is first filled in; vinfo is that file's own, as the slice of its start()
+ * shows: "fBase = (uint8_t *) vinfo.v_baseaddr"). If this tree keeps vinfo as a member of the class rather than
+ * the file's, the same body works as a static member or with the instance's pointer in its place.
+ *
+ * 1 when there is a buffer to read -- BGRA8888, 32 bits a pixel, rowbytes from one row to the next, the shape
+ * vayu_fbstream.h's vayu_fbs_downsample_rgb565() takes -- and 0 before the framebuffer has started or with a
+ * depth this does not understand. Read only: it hands out the address, and writes nothing anywhere.
+ */
+extern "C" int
+hakios_fb_scanned(uintptr_t *base, uint32_t *width, uint32_t *height, uint32_t *rowbytes, unsigned *index)
+{
+	if (vinfo.v_baseaddr == 0 || vinfo.v_depth != 32) {
+		return 0;
+	}
+	*base = (uintptr_t)vinfo.v_baseaddr;
+	*width = vinfo.v_width;
+	*height = vinfo.v_height;
+	*rowbytes = vinfo.v_rowbytes;
+	*index = 0;
+	return 1;
 }

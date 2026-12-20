@@ -95,6 +95,7 @@
 #include <errno.h>
 #include <sys/ioctl.h>
 #include <sys/sysctl.h>
+#include "vayu_i16_replay_cam_logic.h"
 #include <fcntl.h>
 #include <mach/mach_time.h>
 #include <math.h>
@@ -105,8 +106,19 @@
 #include <string.h>
 #include <unistd.h>
 #include "camera_isp.h"
+#include "camera_hdrplus.h"
+#include "camera_portrait.h"
 #include "camera_isp_pro.h" /* f38_n02_isp_livephoto */
 #include "camera_iris_fix.h"
+#include "cam_05x_ui_logic.h" /* f41_02_camdev_hdr */
+#include "cam_05x_f42_logic.h"
+static bool vayu_dualwide_session; /* f42_02_fwd_dualwide */
+ /* f42_02_camdev_hdr */
+#include <sys/stat.h>
+static const struct vayu_cam_05x_f42_cfg *vayu_f42_cfg_get(void);
+struct stream;
+static const struct vayu_cam_05x_f41_cfg *vayu_f41_cfg_get(void);
+static struct stream *vayu_f41_route_still_stream(struct stream *s);
 #include "hakios.torch.h"
 
 extern void hakios_crumb(const char *what) __attribute__((weak));
@@ -1212,11 +1224,14 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 				}
 			}
 		}
-		pthread_mutex_lock(&s->lock);
-		s->stills_wanted++;
-		s->stills_asked_at = now_ms();
-		s->af_check = true;
-		pthread_mutex_unlock(&s->lock);
+		{ /* f41_02_still_route */
+			struct stream *dst = vayu_f41_route_still_stream(s);
+			pthread_mutex_lock(&dst->lock);
+			dst->stills_wanted++;
+			dst->stills_asked_at = now_ms();
+			dst->af_check = true;
+			pthread_mutex_unlock(&dst->lock);
+		}
 		say_once("stream: a photograph asked for", key, value);
 		return 0;
 	}
@@ -1578,7 +1593,38 @@ still_job_render(struct still_job *j)
 		float gain = j->f.gain_unity > 0 ? (float)j->f.gain / (float)j->f.gain_unity : 1.0f;
 		isp_lsc_and_ccm_high_iso(&j->isp, gain);
 	}
-	if (j->stack != NULL && j->isp.merge.frames >= 2 && j->stack->n >= 2) {
+	if (j->stack != NULL && j->stack->n >= 2 && boot_arg("vayu_gcam_hdrplus=1")) {
+		struct hdrplus_raw_frame hf[HDRPLUS_MAX_BURST];
+		struct hdrplus_sensor_profile hprof;
+		struct hdrplus_merge_params hpar;
+		struct hdrplus_merge_stats hst;
+		uint32_t hn = j->stack->n > HDRPLUS_MAX_BURST ? HDRPLUS_MAX_BURST : j->stack->n;
+
+		hdrplus_profile_defaults(j->sensor, &hprof);
+		hpar.ref_index = j->stack->ref < hn ? j->stack->ref : 0u;
+		hpar.enable_spatial_wiener = true;
+		for (uint32_t hi = 0; hi < hn; hi++) {
+			hf[hi].raw = j->stack->frame[hi].raw;
+			hf[hi].width = j->stack->frame[hi].f.width;
+			hf[hi].height = j->stack->frame[hi].f.height;
+			hf[hi].stride = j->stack->frame[hi].f.stride;
+			hf[hi].bayer = j->stack->frame[hi].f.bayer;
+			hf[hi].black = j->stack->frame[hi].f.black;
+			hf[hi].exposure_lines = j->stack->frame[hi].f.exposure_lines;
+			hf[hi].line_ns = j->stack->frame[hi].f.line_ns;
+			hf[hi].gain = j->stack->frame[hi].f.gain;
+			hf[hi].gain_unity = j->stack->frame[hi].f.gain_unity;
+		}
+		j->isp.merge_plane = hdrplus_burst_merge(hf, hn, &hprof, &hpar, &hst);
+		if (j->isp.merge_plane != NULL) {
+			j->isp.merge_w = j->f.width;
+			j->isp.merge_h = j->f.height;
+			j->isp.hdr.on = false;
+			was_raw_merged = true;
+			say("StillImage: f40 HDR+ merged %u frames (%u/%u tiles rejected)", hn, hst.tiles_rejected, hst.tiles_total);
+		}
+		j->isp.hdr_stack = NULL;
+	} else if (j->stack != NULL && j->isp.merge.frames >= 2 && j->stack->n >= 2) {
 		uint32_t mw = 0, mh = 0;
 
 		j->isp.merge_plane = isp_raw_burst_merge(j->stack, &j->isp.merge, &mw, &mh);
@@ -1637,6 +1683,27 @@ still_job_render(struct still_job *j)
 			isp_gcam_style_refresh(&j->isp);
 			isp_gcam_style_apply_lut17(&j->isp, p0, CVPixelBufferGetBytesPerRowOfPlane(j->pb, 0), p1,
 			    CVPixelBufferGetBytesPerRowOfPlane(j->pb, 1), j->width, j->height);
+		}
+	}
+	if (boot_arg("vayu_gcam_ltm=1")) {
+		void *p0 = CVPixelBufferGetBaseAddressOfPlane(j->pb, 0);
+		if (p0 != NULL) {
+			(void)hdrplus_fgf_ltm((uint8_t *)p0, CVPixelBufferGetBytesPerRowOfPlane(j->pb, 0),
+			    j->width, j->height, NULL);
+		}
+	}
+	if (boot_arg("vayu_portrait_bokeh=1")) {
+		void *p0 = CVPixelBufferGetBaseAddressOfPlane(j->pb, 0);
+		void *p1 = CVPixelBufferGetBaseAddressOfPlane(j->pb, 1);
+		if (p0 != NULL) {
+			struct portrait_params pp;
+			memset(&pp, 0, sizeof(pp));
+			if (j->stream != NULL) {
+				memcpy(pp.af_window, j->stream->af_window, sizeof(pp.af_window));
+			}
+			(void)portrait_apply_bokeh_nv12((uint8_t *)p0, CVPixelBufferGetBytesPerRowOfPlane(j->pb, 0),
+			    (uint8_t *)p1, p1 != NULL ? CVPixelBufferGetBytesPerRowOfPlane(j->pb, 1) : 0,
+			    j->width, j->height, NULL, &pp, NULL);
 		}
 	}
 	CVPixelBufferUnlockBaseAddress(j->pb, 0);
@@ -2021,6 +2088,27 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 					    (unsigned long long)out->rendered);
 				}
 			}
+		}
+		/* f42_02_preview_diag: log st.mean[1], exposure_lines, gain, y[0..3] on first 3 preview frames */
+		if (!still && vayu_f42_cfg_get()->preview_diag && vayu_f42_preview_diag_should_log(out->rendered)) {
+			unsigned y0 = 0, y1 = 0, y2 = 0, y3 = 0, yc = 0;
+			if (pf == PF_BGRA) {
+				const uint8_t *bp = (const uint8_t *)CVPixelBufferGetBaseAddress(pb);
+				if (bp != NULL && width >= 4) {
+					y0 = bp[0]; y1 = bp[1]; y2 = bp[2]; y3 = bp[3];
+					yc = bp[(size_t)(height / 2) * stride + (size_t)(width / 2) * 4u + 1u];
+				}
+			} else {
+				const uint8_t *yp = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+				size_t ystr = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+				if (yp != NULL && width >= 4 && ystr >= width) {
+					y0 = yp[0]; y1 = yp[1]; y2 = yp[2]; y3 = yp[3];
+					yc = yp[(size_t)(height / 2) * ystr + (size_t)(width / 2)];
+				}
+			}
+			say("vayu_cam_05x_f42: preview#%llu (%s s%u %ux%u->%ux%u): st.mean[1]=%.1f exposure_lines=%u gain=%u/%u y[0..3]=%u,%u,%u,%u center=%u",
+			    (unsigned long long)out->rendered, out->name, f->sensor, f->width, f->height, width, height,
+			    st != NULL ? st->mean[1] : -1.0, f->exposure_lines, f->gain, f->gain_unity, y0, y1, y2, y3, yc);
 		}
 		CVPixelBufferUnlockBaseAddress(pb, 0);
 
@@ -2749,11 +2837,12 @@ now_ms(void)
  * asks: the session ends, the next one comes up in the mode asked for.
  */
 static bool
-camera_ask_mode(int device, const struct stream *s, int mode)
+camera_ask_mode_sensor(int device, uint32_t sensor, int mode)
 {
+	/* f42_02_ask_sensor: allow explicit physical rear sensor (1=IMX582, 3=OV8856) */
 	struct hakios_camera_command c = {
 		.command = HAKIOS_CAMERA_SENSOR,
-		.a = s->camera->sensor,
+		.a = sensor,
 		.b = mode == FRAME_MODE_STILLS ? 1u : 0u,
 	};
 	static int sync_switch = -1;    /* cam_sync_switch=1: the ioctl; -1: not looked at yet */
@@ -2789,6 +2878,47 @@ camera_ask_mode(int device, const struct stream *s, int mode)
 		say("the camera's node has no synchronous switch (ENOTTY): the SENSOR write asks instead");
 	}
 	return write(device, &c, sizeof(c)) == (ssize_t)sizeof(c);
+}
+
+static bool
+camera_ask_mode(int device, const struct stream *s, int mode)
+{
+	return camera_ask_mode_sensor(device, s->camera->sensor, mode);
+}
+
+/* f42_02_lens_ipc_poll: mtime-cached read of /private/var/tmp/vayu_cam_05x_lens */
+static bool
+vayu_f42_poll_lens_ipc(uint32_t *sensor_out, float *zoom_out)
+{
+	static time_t last_mtime = 0;
+	static off_t last_size = -1;
+	static bool have = false;
+	static uint32_t cached_sensor = VAYU_F42_SENSOR_IMX582;
+	static float cached_zoom = 1.0f;
+	struct stat st;
+	if (stat(VAYU_F42_LENS_IPC_PATH, &st) != 0) {
+		return false;
+	}
+	if (!have || st.st_mtime != last_mtime || st.st_size != last_size) {
+		char buf[64];
+		int fd = open(VAYU_F42_LENS_IPC_PATH, O_RDONLY);
+		if (fd >= 0) {
+			ssize_t nr = read(fd, buf, sizeof(buf) - 1u);
+			close(fd);
+			if (nr > 0) {
+				buf[nr] = '\0';
+				if (vayu_f42_lens_ipc_parse(buf, &cached_sensor, &cached_zoom)) {
+					have = true;
+					last_mtime = st.st_mtime;
+					last_size = st.st_size;
+				}
+			}
+		}
+	}
+	if (!have) return false;
+	if (sensor_out) *sensor_out = cached_sensor;
+	if (zoom_out) *zoom_out = cached_zoom;
+	return true;
 }
 
 /* ---- cam_hdr=1: the photograph's frames, collected from the stills mode's ------------------------------ */
@@ -2998,7 +3128,30 @@ worker(void *context)
 			    s->camera->sensor, init_want);
 		}
 	}
+	uint32_t active_sensor = s->camera->sensor; /* f42_02_worker_sensor */
+	float active_ipc_zoom = 0.0f;
 	while (s->running && failures < 5) {
+		if (s->camera->sensor == VAYU_F42_SENSOR_IMX582 && !vayu_dualwide_session &&
+		    vayu_f42_cfg_get()->zoom_ctrl_hook) {
+			uint32_t isens = VAYU_F42_SENSOR_IMX582, wsens = active_sensor;
+			float izoom = 1.0f, wzoom = s->zoom;
+			bool iv = vayu_f42_poll_lens_ipc(&isens, &izoom);
+			vayu_f42_resolve_worker_sensor(s->camera->sensor, vayu_dualwide_session,
+			    iv, isens, izoom, s->zoom, &wsens, &wzoom);
+			if (iv) active_ipc_zoom = wzoom;
+			if (wsens != active_sensor) {
+				say("vayu_cam_05x_f42: in-stream rear sensor switch %u -> %u (zoom %.2f)",
+				    active_sensor, wsens, (double)wzoom);
+				active_sensor = wsens;
+				free(buffer);
+				buffer = NULL;
+				s->frame_mode = FRAME_MODE_NONE;
+				s->mode_asked = FRAME_MODE_NONE;
+			}
+		} else {
+			active_sensor = s->camera->sensor;
+			active_ipc_zoom = 0.0f;
+		}
 		ssize_t n;
 		uint64_t now = now_ms();
 		/*
@@ -3015,7 +3168,10 @@ worker(void *context)
 		 * has already cleared still_ok: the loop then asks for the usual one, as before.
 		 */
 		if (s->still_keep && s->still_ok && s->still_preview) {
-			want = FRAME_MODE_STILLS;
+			/* f41_02_uw_bin0 + f42_02_bin0_active: keep OV8856 in 60fps bin0 (1632x1224) for preview */
+			if (!vayu_f41_prefer_uw_bin0(active_sensor, photograph_wanted(s), vayu_f41_cfg_get()->uw_preview_bin0)) {
+				want = FRAME_MODE_STILLS;
+			}
 		}
 		if (buffer != NULL && want != s->frame_mode) {
 			/*
@@ -3061,7 +3217,7 @@ worker(void *context)
 				continue;
 			}
 			now = now_ms();         /* (the read may have waited for the kernel's session) */
-			if (head.sensor != s->camera->sensor || head.mode != (uint32_t)want) {
+			if (head.sensor != active_sensor || head.mode != (uint32_t)want) { /* f42_02_head_sensor */
 				/*
 				 * Another camera's frames, or the other mode's (the kernel gives one at a time): the
 				 * frames stop while its session goes down and comes up again in the one asked for.
@@ -3078,7 +3234,7 @@ worker(void *context)
 				if (s->mode_asked != want || now - s->asked_at >= CAM_ASK_EVERY_MS) {
 					s->mode_asked = want;
 					s->asked_at = now;
-					if (!camera_ask_mode(device, s, want)) {
+					if (!camera_ask_mode_sensor(device, active_sensor, want)) { /* f42_02_ask_active */
 						failures++;
 						s->mode_asked = FRAME_MODE_NONE;        /* (ask again at the next header) */
 						if (want == FRAME_MODE_STILLS && errno == EINVAL) {
@@ -3089,7 +3245,7 @@ worker(void *context)
 						}
 					} else {
 						say("the kernel's frames are camera %u mode %u: to camera %u mode %d (%s)", head.sensor,
-						    head.mode, s->camera->sensor, want,
+						    head.mode, active_sensor, want,
 						    want == FRAME_MODE_STILLS ? "the full stills mode" : "the usual mode");
 					}
 				}
@@ -3200,7 +3356,7 @@ worker(void *context)
 		lux = lux < 0 ? lux_index(&isp, f) : lux * 0.9f + lux_index(&isp, f) * 0.1f;
 		cct = cct < 0 ? colour_temperature(&isp) : cct * 0.97f + colour_temperature(&isp) * 0.03f;
 		isp_tune(&isp, lux, cct);
-		isp.zoom = s->zoom;
+		isp.zoom = (active_ipc_zoom >= 1.0f) ? active_ipc_zoom : s->zoom; /* f42_02_active_zoom */
 		isp.turned = s->camera->turned && !s->sensor_turns;
 		if (s->hdr && s->hdr_bracket && stills_frame && s->stills_wanted != 0) {
 			if (!isp.bracket_on && !isp.asked) {
@@ -3230,7 +3386,8 @@ worker(void *context)
 		    now_ms() - s->stills_asked_at >= (uint64_t)s->still_af_ms) {
 			af.state = AF_WATCH;
 			af.unlike = 0;
-			af.hold = 2;
+			/* f41_02_af_hold: do not add 2 extra frames of AF hold after timeout */
+			af.hold = vayu_f41_cfg_get()->still_route_fix ? 0 : 2;
 			af_snap(device, &af, af.best_sharpness > 0 ? af.best : af.at);
 		}
 		/*
@@ -3292,19 +3449,21 @@ worker(void *context)
 			if (stills_frame && !still && !s->still_preview && !(s->recording || s->iris_movie)) {
 				continue;
 			}
-			{
+			{ /* f41_02_still_deadline */
+				bool f41_due = still && s->stills_wanted != 0 && vayu_f41_cfg_get()->still_route_fix &&
+				    vayu_f41_still_deadline_exceeded(s->stills_asked_at, now_ms(), VAYU_F41_STILL_DEADLINE_MS);
 				bool af_busy = s->pro_isp ? (af.state != AF_WATCH && af.state != AF_STEADY) : (af.state != AF_WATCH);
-				bool af_wait = s->still_af && (af_busy || af.hold > 0);
-				if (still && (s->stills_wanted == 0 || (stills_frame && !settled) || af_wait ||
+				bool af_wait = !f41_due && s->still_af && (af_busy || af.hold > 0);
+				if (still && (s->stills_wanted == 0 || (!f41_due && ((stills_frame && !settled) || af_wait ||
 				    (!stills_frame && s->still_ok && !s->recording && !s->iris_movie && s->still_wait_ms > 0 &&
-				     now_ms() - s->stills_asked_at < (uint64_t)s->still_wait_ms))) {
+				     now_ms() - s->stills_asked_at < (uint64_t)s->still_wait_ms))))) {
 					continue;
 				}
-			}
-			/* f38 pro_isp: adaptive daylight fast-path skips slow 3-frame RAW merge when gain < 2.5x */
-			if (still && (s->hdr || (s->merge && (!s->pro_isp || isp.pro_gain >= 2.5f))) && stills_frame) {
-				hdr_add(s, out, &isp, f, raw, metadata, pts, &bracket, &st, lux, cct);
-				continue;
+				/* f38 pro_isp: adaptive daylight fast-path skips slow 3-frame RAW merge when gain < 2.5x */
+				if (still && !f41_due && (s->hdr || (s->merge && (!s->pro_isp || isp.pro_gain >= 2.5f))) && stills_frame) {
+					hdr_add(s, out, &isp, f, raw, metadata, pts, &bracket, &st, lux, cct);
+					continue;
+				}
 			}
 			deliver(s, out, &isp, f, raw, metadata, pts, &st, lux, cct);
 			if (still) {
@@ -3355,35 +3514,148 @@ static int vayu_desired_sensor = 1;             /* vayu_cam_05x=1: 1=IMX582 wide
 static bool vayu_dualwide_session = false;      /* true only when BOTH rear streams requested (DualWide) */
 static OSStatus stream_stop_locked(CMBaseObjectRef o);
 
+/* f40 N05 Bug 3 fix: rear_running tracked under switch_lock + stream_begin_locked() (no TOCTOU) */
+static bool
+vayu_rear_running_locked(void)
+{
+	for (int i = 0; i < CAMERA_MAX; i++) {
+		if (all_streams[i] != NULL) {
+			struct stream *st = stream_of(all_streams[i]);
+			if ((st->camera->sensor == 1 || st->camera->sensor == 3) &&
+			    (st->graph_running || st->running)) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+static bool
+vayu_rear_running(void)
+{
+	bool rr;
+	pthread_mutex_lock(&switch_lock);
+	rr = vayu_rear_running_locked();
+	pthread_mutex_unlock(&switch_lock);
+	return rr;
+}
+
+static CMBaseObjectRef
+vayu_find_stream_locked(int sensor)
+{
+	for (int i = 0; i < CAMERA_MAX; i++) {
+		if (all_streams[i] != NULL && stream_of(all_streams[i])->camera->sensor == (uint32_t)sensor) {
+			return all_streams[i];
+		}
+	}
+	return NULL;
+}
+
+/* f41_02_camdev_state */
+static struct vayu_cam_05x_f41_cfg vayu_f41_cfg_cached;
+static bool vayu_f41_cfg_inited;
+static struct vayu_f41_dw_state vayu_f41_dw;
+static bool vayu_f41_dw_inited;
+
+/* f42_02_camdev_cfg */
+static struct vayu_cam_05x_f42_cfg vayu_f42_cfg_cached;
+static bool vayu_f42_cfg_inited;
+
+static const struct vayu_cam_05x_f42_cfg *
+vayu_f42_cfg_get(void)
+{
+	if (!vayu_f42_cfg_inited) {
+		char ba[4096];
+		size_t bsz = sizeof(ba) - 1;
+		memset(ba, 0, sizeof(ba));
+		if (sysctlbyname("kern.bootargs", ba, &bsz, NULL, 0) == 0) {
+			vayu_cam_05x_f42_cfg_parse(ba, &vayu_f42_cfg_cached);
+		}
+		vayu_f42_cfg_inited = true;
+	}
+	return &vayu_f42_cfg_cached;
+}
+
+static const struct vayu_cam_05x_f41_cfg *
+vayu_f41_cfg_get(void)
+{
+	if (!vayu_f41_cfg_inited) {
+		char ba[4096];
+		size_t bsz = sizeof(ba) - 1;
+		memset(ba, 0, sizeof(ba));
+		if (sysctlbyname("kern.bootargs", ba, &bsz, NULL, 0) == 0) {
+			vayu_cam_05x_f41_cfg_parse(ba, &vayu_f41_cfg_cached);
+		}
+		vayu_f41_cfg_inited = true;
+	}
+	return &vayu_f41_cfg_cached;
+}
+
+static struct stream *
+vayu_f41_route_still_stream(struct stream *s)
+{
+	struct stream *dst = s;
+	if (s == NULL || !vayu_f41_cfg_get()->still_route_fix || !vayu_dualwide_session ||
+	    (s->camera->sensor != 1 && s->camera->sensor != 3) || s->running) {
+		return dst;
+	}
+	pthread_mutex_lock(&switch_lock);
+	if (!vayu_f41_dw_inited) {
+		vayu_f41_dw_init(&vayu_f41_dw, vayu_dualwide_session, vayu_desired_sensor);
+		vayu_f41_dw_inited = true;
+	}
+	vayu_f41_dw.dualwide_session = vayu_dualwide_session;
+	vayu_f41_dw.active_sensor = vayu_desired_sensor;
+	{
+		CMBaseObjectRef active_obj = vayu_find_stream_locked(vayu_desired_sensor);
+		bool act_run = active_obj != NULL && stream_of(active_obj)->running;
+		int routed = vayu_f41_dw_route_still_capture(&vayu_f41_dw, (int)s->camera->sensor,
+		    s->running, act_run);
+		CMBaseObjectRef robj = vayu_find_stream_locked(routed);
+		if (robj != NULL) {
+			dst = stream_of(robj);
+		}
+	}
+	pthread_mutex_unlock(&switch_lock);
+	if (dst != s) {
+		say("vayu_cam_05x_f41: routed StillImageCaptureNow from stopped sensor %u -> active sensor %u",
+		    s->camera->sensor, dst->camera->sensor);
+	}
+	return dst;
+}
+
 static OSStatus
-stream_begin(CMBaseObjectRef o, bool graph)
+stream_begin_locked(CMBaseObjectRef o, bool graph)
 {
 	struct stream *s = stream_of(o);
 
 	crumb("stream_begin");
-	pthread_mutex_lock(&switch_lock);
 	if (graph) {
 		pthread_mutex_lock(&s->lock);
 		s->graph_running = true;
 		pthread_mutex_unlock(&s->lock);
+		if (vayu_f41_cfg_get()->umbrella_f41) { /* f41_02_dw_graph_start */
+			if (!vayu_f41_dw_inited) {
+				vayu_f41_dw_init(&vayu_f41_dw, vayu_dualwide_session, vayu_desired_sensor);
+				vayu_f41_dw_inited = true;
+			}
+			vayu_f41_dw.dualwide_session = vayu_dualwide_session;
+			vayu_f41_dw_on_stream_start(&vayu_f41_dw, (int)s->camera->sensor);
+		}
 		say("stream: the graph starts the stream (format %d, sensor %u)", s->format_index, s->camera->sensor);
 	}
 	if (boot_arg("vayu_cam_05x=1") && (s->camera->sensor == 1 || s->camera->sensor == 3)) {
 		if (!vayu_dualwide_session) {
-			/* Single rear stream opened (Wide OR UltraWide): always honor and start it! */
 			vayu_desired_sensor = (int)s->camera->sensor;
 		} else if (s->camera->sensor != (uint32_t)vayu_desired_sensor) {
 			say("vayu_cam_05x: DualWide skip inactive sensor %u (active %d, graph_running=%d)",
 			    s->camera->sensor, vayu_desired_sensor, s->graph_running ? 1 : 0);
-			pthread_mutex_unlock(&switch_lock);
 			return 0;
 		}
 	}
 	if (s->running) {
-		pthread_mutex_unlock(&switch_lock);
 		return 0;
 	}
-	/* one camera at a time: the kernel gives one sensor's frames (the other stream's worker stopped first) */
 	for (int i = 0; i < CAMERA_MAX; i++) {
 		if (all_streams[i] != NULL && all_streams[i] != o && stream_of(all_streams[i])->running) {
 			say("stream: the %s's frames stop for the %s's", stream_of(all_streams[i])->camera->name, s->camera->name);
@@ -3397,40 +3669,65 @@ stream_begin(CMBaseObjectRef o, bool graph)
 	if (pthread_create(&s->worker, NULL, worker, o) != 0) {
 		s->running = false;
 		s->worker_started = false;
-		pthread_mutex_unlock(&switch_lock);
 		return ERR_UNSUPPORTED;
 	}
-	pthread_mutex_unlock(&switch_lock);
 	return 0;
+}
+
+static OSStatus
+stream_begin(CMBaseObjectRef o, bool graph)
+{
+	OSStatus rc;
+	pthread_mutex_lock(&switch_lock);
+	rc = stream_begin_locked(o, graph);
+	pthread_mutex_unlock(&switch_lock);
+	return rc;
 }
 
 static void
 vayu_select_sensor(int sensor, bool graph)
 {
 	CMBaseObjectRef target = NULL;
-	struct stream *s = NULL;
+	bool any_graph = false, any_run = false;
 
 	pthread_mutex_lock(&switch_lock);
 	vayu_desired_sensor = sensor;
 	for (int i = 0; i < CAMERA_MAX; i++) {
 		if (all_streams[i] != NULL) {
 			struct stream *st = stream_of(all_streams[i]);
-			if (st->graph_running && (st->camera->sensor == 1 || st->camera->sensor == 3)) {
-				graph = true;
+			if (st->camera->sensor == 1 || st->camera->sensor == 3) {
+				if (st->graph_running) any_graph = true;
+				if (st->running) any_run = true;
 			}
 			if (st->camera->sensor == (uint32_t)sensor) {
 				target = all_streams[i];
 			}
 		}
 	}
-	pthread_mutex_unlock(&switch_lock);
 	if (target == NULL) {
+		pthread_mutex_unlock(&switch_lock);
 		say("vayu_cam_05x: sensor %d has no stream", sensor);
 		return;
 	}
-	s = stream_of(target);
-	say("vayu_cam_05x: select sensor %d (%s)", sensor, s->camera->name);
-	(void)stream_begin(target, graph);
+	/* f41_02_dw_zero_black: preserve dualwide_graph_active across 0.5x<->1x handoff */
+	if (vayu_f41_cfg_get()->umbrella_f41 && vayu_f41_dw_inited && vayu_f41_dw_rear_should_run(&vayu_f41_dw)) {
+		any_graph = true;
+	}
+	/* Do not start worker prematurely before stream_start / RequestStreams */
+	if (!graph && !any_graph && !any_run) {
+		pthread_mutex_unlock(&switch_lock);
+		say("vayu_cam_05x: deferred select sensor %d (not running yet)", sensor);
+		return;
+	}
+	/* f42_02_handler_guard: never hand off to a rear stream with NULL preview handler (prevents freeze) */
+	if (vayu_f42_cfg_get()->zoom_ctrl_hook && stream_of(target)->out[0].handler == NULL) {
+		pthread_mutex_unlock(&switch_lock);
+		say("vayu_cam_05x_f42: skip stream handoff to sensor %d (no preview handler; in-stream fallback)", sensor);
+		return;
+	}
+	say("vayu_cam_05x: select sensor %d (%s)", sensor, stream_of(target)->camera->name);
+	(void)stream_begin_locked(target, graph || any_graph);
+	pthread_mutex_unlock(&switch_lock);
 }
 
 static OSStatus
@@ -3476,6 +3773,9 @@ stream_stop(CMBaseObjectRef o)
 	OSStatus rc;
 
 	pthread_mutex_lock(&switch_lock);
+	if (vayu_f41_cfg_get()->umbrella_f41 && vayu_f41_dw_inited && o != NULL) { /* f41_02_dw_graph_stop */
+		vayu_f41_dw_on_stream_stop(&vayu_f41_dw, (int)stream_of(o)->camera->sensor, false);
+	}
 	rc = stream_stop_locked(o);
 	pthread_mutex_unlock(&switch_lock);
 	return rc;
@@ -3592,6 +3892,54 @@ stream_description(CMBaseObjectRef o)
 	return CFRetain(CFSTR("<HakiosCaptureStream: Back Wide IMX582>"));
 }
 
+static struct vayu_cam_05x_state vayu_05x_f39_state;
+static bool vayu_05x_f39_inited;
+
+static bool
+vayu_05x_harden_on(void)
+{
+	return (boot_arg("vayu_f39=1") || boot_arg("vayu_cam_05x_harden=1")) && !boot_arg("vayu_cam_05x_harden=0");
+}
+
+static uint64_t
+vayu_05x_now_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static struct vayu_05x_f40_ctrl vayu_05x_f40;
+static bool vayu_05x_f40_inited;
+
+static bool
+vayu_05x_f40_harden_on(void)
+{
+	return boot_arg("vayu_cam_05x_harden=1") && !boot_arg("vayu_cam_05x_harden=0");
+}
+
+static uint64_t
+vayu_05x_f40_now_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static OSStatus
+vayu_apply_zoom_to_stream(CMBaseObjectRef target_obj, float z)
+{
+	CFNumberRef num;
+	OSStatus rc;
+	if (target_obj == NULL) return 0;
+	num = CFNumberCreate(NULL, kCFNumberFloatType, &z);
+	if (num == NULL) return 0;
+	rc = stream_set_property(target_obj, CFSTR("ZoomFactor"), num);
+	CFRelease(num);
+	return rc;
+}
+
+/* f40 N05 Bug 2 fix: on 0.5x <-> 1x switch, reset old sensor zoom=1.0f & apply dig to NEW active stream */
 static OSStatus
 stream_set_property_05x(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 {
@@ -3599,6 +3947,39 @@ stream_set_property_05x(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 	float z = 1.0f;
 	OSStatus rc;
 
+	if (boot_arg("vayu_cam_05x=1") && vayu_dualwide_session && vayu_05x_f40_harden_on() &&
+	    key_is(key, "ZoomFactor") && value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+		float dig = 1.0f;
+		bool rear_run = false;
+		int switched, active_sensor;
+		CMBaseObjectRef target_obj = NULL, old_obj = NULL;
+
+		CFNumberGetValue((CFNumberRef)value, kCFNumberFloatType, &z);
+		pthread_mutex_lock(&switch_lock);
+		rear_run = vayu_rear_running_locked();
+		if (!vayu_05x_f40_inited) {
+			vayu_05x_f40_init(&vayu_05x_f40, true, vayu_desired_sensor);
+			vayu_05x_f40_inited = true;
+		}
+		vayu_05x_f40.dualwide_session = vayu_dualwide_session;
+		vayu_05x_f40.rear_running = rear_run;
+		switched = vayu_05x_f40_on_zoom(&vayu_05x_f40, (int)s->camera->sensor, z,
+		    vayu_05x_f40_now_ms(), &dig);
+		active_sensor = vayu_05x_f40.desired_sensor;
+		target_obj = vayu_find_stream_locked(active_sensor);
+		old_obj = vayu_find_stream_locked(active_sensor == 1 ? 3 : 1);
+		pthread_mutex_unlock(&switch_lock);
+		if (switched != 0) {
+			say("vayu_cam_05x: f40 ZoomFactor %.3f -> sensor %d (digital %.2fx, rear_running=%d)",
+			    z, active_sensor, dig, rear_run ? 1 : 0);
+			vayu_select_sensor(active_sensor, rear_run);
+			if (old_obj != NULL && old_obj != target_obj) {
+				(void)vayu_apply_zoom_to_stream(old_obj, 1.0f);
+			}
+		}
+		rc = vayu_apply_zoom_to_stream(target_obj != NULL ? target_obj : o, dig);
+		return rc;
+	}
 	rc = stream_set_property(o, key, value);
 	if (boot_arg("vayu_cam_05x=1") && vayu_dualwide_session && key_is(key, "ZoomFactor") && value != NULL &&
 	    CFGetTypeID(value) == CFNumberGetTypeID()) {
@@ -3607,7 +3988,7 @@ stream_set_property_05x(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 			int target = z < 1.5f ? 3 : 1;
 			if (target != vayu_desired_sensor) {
 				say("vayu_cam_05x: DualWide ZoomFactor %.3f -> sensor %d", z, target);
-				vayu_select_sensor(target, true);
+				vayu_select_sensor(target, vayu_rear_running());
 			}
 		}
 	}
@@ -3693,6 +4074,7 @@ struct sync_group {
 	CMBaseObjectRef master_stream;
 	CFArrayRef      active_streams;
 	CFDictionaryRef master_cfg;
+	CFDictionaryRef zoom_by_port;
 	CFDictionaryRef supported;
 };
 
@@ -3710,6 +4092,11 @@ static const struct prop sg_props[] = {
 	{ "MinimumMasterToSlaveFrameRateRatio", "Number", "ReadOnly" },
 	{ "MidFrameSynchronizationEnabled", "Boolean", "ReadOnly" },
 	{ "ZoomFactorByPortTypeAndOutput", "Dictionary", "ReadWrite" },
+	/* f42_02_sg_bravo_props */
+	{ "BravoSwitchOverVideoZoomFactors", "Collection", "ReadOnly" },
+	{ "SupportedConstituentDeviceTypes", "Collection", "ReadOnly" },
+	{ "ConstituentDeviceTypes", "Collection", "ReadOnly" },
+	{ "DeviceType", "Number", "ReadOnly" },
 };
 
 static OSStatus
@@ -3772,7 +4159,25 @@ sg_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocator, v
 	} else if (key_is(key, "MidFrameSynchronizationEnabled")) {
 		value = CFRetain(kCFBooleanFalse);
 	} else if (key_is(key, "ZoomFactorByPortTypeAndOutput")) {
-		value = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+		value = sg->zoom_by_port != NULL ? CFRetain(sg->zoom_by_port) :
+		    CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	} else if (key_is(key, "BravoSwitchOverVideoZoomFactors")) { /* f42_02_sg_bravo_copy */
+		int sw = VAYU_F42_SWITCHOVER_INT;
+		CFNumberRef nsw = CFNumberCreate(NULL, kCFNumberIntType, &sw);
+		const void *vals[1] = { nsw };
+		value = CFArrayCreate(NULL, vals, 1, &kCFTypeArrayCallBacks);
+		CFRelease(nsw);
+	} else if (key_is(key, "SupportedConstituentDeviceTypes") || key_is(key, "ConstituentDeviceTypes")) {
+		int dt_uw = VAYU_F42_FCS_DEV_TYPE_ULTRAWIDE, dt_w = VAYU_F42_FCS_DEV_TYPE_WIDE;
+		CFNumberRef nuw = CFNumberCreate(NULL, kCFNumberIntType, &dt_uw);
+		CFNumberRef nw = CFNumberCreate(NULL, kCFNumberIntType, &dt_w);
+		const void *vals[2] = { nuw, nw };
+		value = CFArrayCreate(NULL, vals, 2, &kCFTypeArrayCallBacks);
+		CFRelease(nuw);
+		CFRelease(nw);
+	} else if (key_is(key, "DeviceType")) {
+		int dt = VAYU_F42_FCS_DEV_TYPE_DUAL_WIDE;
+		value = CFNumberCreate(NULL, kCFNumberIntType, &dt);
 	} else {
 		say_once("vayu_cam_05x: sg no answer", key, NULL);
 		return ERR_NOT_AVAILABLE;
@@ -3782,6 +4187,35 @@ sg_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocator, v
 	return 0;
 }
 
+static bool
+sg_extract_port_zoom(CFTypeRef entry, float *zoom_out)
+{
+	if (entry == NULL || zoom_out == NULL) return false;
+	if (CFGetTypeID(entry) == CFNumberGetTypeID()) {
+		float v = 1.0f;
+		CFNumberGetValue((CFNumberRef)entry, kCFNumberFloatType, &v);
+		*zoom_out = v;
+		return true;
+	}
+	if (CFGetTypeID(entry) == CFDictionaryGetTypeID()) {
+		CFDictionaryRef d = (CFDictionaryRef)entry;
+		CFIndex cnt = CFDictionaryGetCount(d);
+		if (cnt <= 0 || cnt > 16) return false;
+		const void *vals[16];
+		CFDictionaryGetKeysAndValues(d, NULL, vals);
+		for (CFIndex i = 0; i < cnt; i++) {
+			if (vals[i] != NULL && CFGetTypeID(vals[i]) == CFNumberGetTypeID()) {
+				float v = 1.0f;
+				CFNumberGetValue((CFNumberRef)vals[i], kCFNumberFloatType, &v);
+				*zoom_out = v;
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+/* f40 N05 Bug 3 + Bug 4 fixes: rear_running-gated MasterConfiguration + ZoomFactorByPortTypeAndOutput */
 static OSStatus
 sg_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 {
@@ -3792,9 +4226,29 @@ sg_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 	}
 	say_once("vayu_cam_05x: sg set", key, value);
 	if (key_is(key, "ActiveStreams") && value != NULL && CFGetTypeID(value) == CFArrayGetTypeID()) {
+		bool has_wide = false, has_uw = false;
 		if (sg->active_streams != NULL) CFRelease(sg->active_streams);
 		sg->active_streams = (CFArrayRef)CFRetain(value);
-		if (CFArrayGetCount(sg->active_streams) == 1) {
+		for (CFIndex i = 0; i < CFArrayGetCount(sg->active_streams); i++) {
+			CMBaseObjectRef st = (CMBaseObjectRef)CFArrayGetValueAtIndex(sg->active_streams, i);
+			struct stream *rs = st != NULL ? stream_of(st) : NULL;
+			if (rs != NULL && rs->camera->sensor == 1) has_wide = true;
+			if (rs != NULL && rs->camera->sensor == 3) has_uw = true;
+		}
+		if (vayu_05x_f40_harden_on()) {
+			int target = 0;
+			if (has_wide && !has_uw) target = 1;
+			else if (has_uw && !has_wide) target = 3;
+			else if (has_wide && has_uw && sg->master_cfg != NULL) {
+				CFTypeRef mp = CFDictionaryGetValue(sg->master_cfg, CFSTR("Master"));
+				if (mp != NULL && port_uw != NULL && CFEqual(mp, port_uw)) target = 3;
+				else if (mp != NULL && port_back != NULL && CFEqual(mp, port_back)) target = 1;
+			}
+			if (target != 0) {
+				bool rear_run = vayu_rear_running();
+				vayu_select_sensor(target, rear_run);
+			}
+		} else if (CFArrayGetCount(sg->active_streams) == 1) {
 			CMBaseObjectRef only = (CMBaseObjectRef)CFArrayGetValueAtIndex(sg->active_streams, 0);
 			if (only != NULL) {
 				struct stream *rs = stream_of(only);
@@ -3807,10 +4261,57 @@ sg_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		if (sg->master_cfg != NULL) CFRelease(sg->master_cfg);
 		sg->master_cfg = (CFDictionaryRef)CFRetain(value);
 		CFTypeRef master = CFDictionaryGetValue(sg->master_cfg, CFSTR("Master"));
-		if (master != NULL && port_uw != NULL && CFEqual(master, port_uw)) {
-			vayu_select_sensor(3, false);
-		} else if (master != NULL && port_back != NULL && CFEqual(master, port_back)) {
-			vayu_select_sensor(1, false);
+		int target = 0;
+		if (master != NULL && port_uw != NULL && CFEqual(master, port_uw)) target = 3;
+		else if (master != NULL && port_back != NULL && CFEqual(master, port_back)) target = 1;
+		if (target != 0) {
+			if (vayu_05x_f40_harden_on()) {
+				bool rear_run;
+				CMBaseObjectRef old_obj = NULL;
+				pthread_mutex_lock(&switch_lock);
+				rear_run = vayu_rear_running_locked();
+				if (!vayu_05x_f40_inited) {
+					vayu_05x_f40_init(&vayu_05x_f40, vayu_dualwide_session, vayu_desired_sensor);
+					vayu_05x_f40_inited = true;
+				}
+				vayu_05x_f40.rear_running = rear_run;
+				(void)vayu_05x_f40_on_master_cfg(&vayu_05x_f40, target, vayu_05x_f40_now_ms());
+				old_obj = vayu_find_stream_locked(target == 1 ? 3 : 1);
+				pthread_mutex_unlock(&switch_lock);
+				vayu_select_sensor(target, rear_run);
+				if (old_obj != NULL) {
+					(void)vayu_apply_zoom_to_stream(old_obj, 1.0f);
+				}
+			} else {
+				vayu_select_sensor(target, false);
+			}
+		}
+	} else if (key_is(key, "ZoomFactorByPortTypeAndOutput") && value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID()) {
+		CFDictionaryRef zd = (CFDictionaryRef)value;
+		if (sg->zoom_by_port != NULL) CFRelease(sg->zoom_by_port);
+		sg->zoom_by_port = (CFDictionaryRef)CFRetain(zd);
+		if (vayu_05x_f40_harden_on()) {
+			float z_wide = 1.0f, z_uw = 1.0f;
+			bool has_wide = port_back != NULL && sg_extract_port_zoom(CFDictionaryGetValue(zd, port_back), &z_wide);
+			bool has_uw = port_uw != NULL && sg_extract_port_zoom(CFDictionaryGetValue(zd, port_uw), &z_uw);
+			if (has_wide || has_uw) {
+				CMBaseObjectRef wide_obj = NULL, uw_obj = NULL;
+				float norm_wide = 1.0f, norm_uw = 1.0f;
+				pthread_mutex_lock(&switch_lock);
+				if (!vayu_05x_f40_inited) {
+					vayu_05x_f40_init(&vayu_05x_f40, vayu_dualwide_session, vayu_desired_sensor);
+					vayu_05x_f40_inited = true;
+				}
+				vayu_05x_f40.dualwide_session = vayu_dualwide_session;
+				(void)vayu_05x_f40_on_zoom_by_port(&vayu_05x_f40, has_wide, z_wide, has_uw, z_uw, vayu_05x_f40_now_ms());
+				norm_wide = vayu_05x_f40.wide.zoom;
+				norm_uw = vayu_05x_f40.uw.zoom;
+				wide_obj = vayu_find_stream_locked(1);
+				uw_obj = vayu_find_stream_locked(3);
+				pthread_mutex_unlock(&switch_lock);
+				if (has_wide && wide_obj != NULL) (void)vayu_apply_zoom_to_stream(wide_obj, norm_wide);
+				if (has_uw && uw_obj != NULL) (void)vayu_apply_zoom_to_stream(uw_obj, norm_uw);
+			}
 		}
 	}
 	return 0;
@@ -3826,6 +4327,7 @@ sg_finalize(CMBaseObjectRef o)
 	if (sg->master_stream) CFRelease(sg->master_stream);
 	if (sg->active_streams) CFRelease(sg->active_streams);
 	if (sg->master_cfg) CFRelease(sg->master_cfg);
+	if (sg->zoom_by_port) CFRelease(sg->zoom_by_port);
 	if (sg->supported) CFRelease(sg->supported);
 }
 
@@ -3955,6 +4457,17 @@ device_request_streams(CMBaseObjectRef o, CFArrayRef streams, CFDictionaryRef op
 			} else if (has_s1 && !has_s3) {
 				vayu_desired_sensor = 1;
 				say("vayu_cam_05x: RequestStreams single Wide (sensor 1)");
+			}
+			if (vayu_f41_cfg_get()->umbrella_f41) { /* f41_02_reqstreams_sync */
+				pthread_mutex_lock(&switch_lock);
+				if (!vayu_f41_dw_inited) {
+					vayu_f41_dw_init(&vayu_f41_dw, vayu_dualwide_session, vayu_desired_sensor);
+					vayu_f41_dw_inited = true;
+				}
+				vayu_f41_dw_on_request_streams(&vayu_f41_dw, has_s1, has_s3);
+				vayu_05x_f40.dualwide_session = vayu_dualwide_session;
+				vayu_05x_f40.desired_sensor = vayu_desired_sensor;
+				pthread_mutex_unlock(&switch_lock);
 			}
 		}
 		for (CFIndex i = 0; i < n; i++) {

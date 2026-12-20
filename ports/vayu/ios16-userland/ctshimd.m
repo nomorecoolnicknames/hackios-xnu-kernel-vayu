@@ -121,6 +121,12 @@ extern char *xpc_copy_description(xpc_object_t object);
 #include <unistd.h>
 
 #include "vayu_voice.h"
+#include <spawn.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include "vayu_street_net_power_logic.h"
+#include "vayu_f42_03_logic.h"
+extern char **environ;
 /* ------------------------------------------------------------------ logging */
 
 static void
@@ -843,6 +849,11 @@ voice_call_id(BOOL want_incoming)
 static NSString *
 voice_digits(NSString *value, BOOL keys)
 {
+	if (value != nil && bootarg_eq_one("vayu_voice_f41")) {
+		char buf[64];
+		size_t n = vayu_f41_voice_sanitize_dial(value.UTF8String, buf, sizeof(buf), keys ? true : false);
+		return n > 0 ? [NSString stringWithUTF8String:buf] : nil;
+	}
 	NSMutableString *out = [NSMutableString string];
 
 	for (NSUInteger i = 0; value != nil && i < value.length; i++) {
@@ -1874,34 +1885,44 @@ static int g_tether_asserted;           /* the last value CoreTelephony was told
 
 static void notify_tethering_clients(void);
 
-/* f38: check if pdp_ip0 is UP|RUNNING with a real IPv4 address (not merely attached link-down). */
-static int
-tether_pdp_if_ready(void)
+/* F41_09_CTSHIM_WAN_SELECT: probe real active IPv4 WAN (pdp_ip0 -> en1 -> opt-in en2) */
+static int g_hotspot_en2_wan = 0; /* vayu_hotspot_en2=1 (default 0): allow en2 fallback WAN */
+
+static const char *
+tether_active_wan_name(void)
 {
 	struct ifaddrs *ifa = NULL, *p;
-	int ready = 0;
+	const char *found = NULL;
+	int best_rank = 99;
 
 	if (getifaddrs(&ifa) != 0 || ifa == NULL) {
-		return 0;
+		return NULL;
 	}
 	for (p = ifa; p != NULL; p = p->ifa_next) {
-		if (p->ifa_name == NULL || strcmp(p->ifa_name, "pdp_ip0") != 0) {
-			continue;
-		}
-		if ((p->ifa_flags & (IFF_UP | IFF_RUNNING)) != (IFF_UP | IFF_RUNNING)) {
-			continue;
-		}
-		if (p->ifa_addr == NULL || p->ifa_addr->sa_family != AF_INET) {
-			continue;
-		}
+		if (p->ifa_name == NULL) continue;
+		if ((p->ifa_flags & (IFF_UP | IFF_RUNNING)) != (IFF_UP | IFF_RUNNING)) continue;
+		if (p->ifa_addr == NULL || p->ifa_addr->sa_family != AF_INET) continue;
 		struct sockaddr_in *sin = (struct sockaddr_in *)p->ifa_addr;
-		if (sin->sin_addr.s_addr != 0) {
-			ready = 1;
-			break;
+		uint32_t iph = ntohl(sin->sin_addr.s_addr);
+		if (iph == 0U || (iph & 0xfffffff0U) == 0xac140a00U) continue; /* reject 0 / bridge100 172.20.10.0/28 */
+		int rank = 99;
+		const char *cand = NULL;
+		if (strcmp(p->ifa_name, "pdp_ip0") == 0) { rank = 1; cand = "pdp_ip0"; }
+		else if (strcmp(p->ifa_name, "en1") == 0) { rank = 2; cand = "en1"; }
+		else if (g_hotspot_en2_wan && strcmp(p->ifa_name, "en2") == 0) { rank = 3; cand = "en2"; }
+		if (cand != NULL && rank < best_rank) {
+			best_rank = rank;
+			found = cand;
 		}
 	}
 	freeifaddrs(ifa);
-	return ready;
+	return found;
+}
+
+static int
+tether_pdp_if_ready(void)
+{
+	return tether_active_wan_name() != NULL ? 1 : 0;
 }
 
 static int
@@ -1914,6 +1935,184 @@ tether_data_call_up(void)
 }
 
 /* Only misd creates these, and only while the hotspot is on. */
+/* f42-03: runtime bootpd / MobileInternetSharing re-enable state machine
+ * (fixes launchd "user/501: Disabling service com.apple.bootpd" after boot). */
+static struct vayu_f42_bootpd_guard g_bootpd_guard;
+static dispatch_queue_t g_bootpd_queue;
+
+static int
+tether_bootpd_is_running(void)
+{
+	int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
+	size_t len = 0;
+	struct kinfo_proc *procs = NULL;
+	int running = 0;
+
+	if (sysctl(mib, 3, NULL, &len, NULL, 0) != 0 || len == 0) {
+		return 0;
+	}
+	len += sizeof(struct kinfo_proc) * 8;
+	procs = (struct kinfo_proc *)malloc(len);
+	if (procs == NULL) {
+		return 0;
+	}
+	if (sysctl(mib, 3, procs, &len, NULL, 0) == 0) {
+		size_t count = len / sizeof(struct kinfo_proc);
+		for (size_t i = 0; i < count; i++) {
+			if (strcmp(procs[i].kp_proc.p_comm, "bootpd") == 0) {
+				running = 1;
+				break;
+			}
+		}
+	}
+	free(procs);
+	return running;
+}
+
+static int
+tether_clear_disabled_plist(const char *path, const char *label, bool dry_probe)
+{
+	static char in_buf[16384], out_buf[16384];
+	int fd = open(path, O_RDONLY);
+	if (fd < 0) {
+		return 0;
+	}
+	ssize_t got = read(fd, in_buf, sizeof(in_buf));
+	close(fd);
+	if (got <= 0 || (size_t)got >= sizeof(in_buf)) {
+		return 0;
+	}
+	size_t out_len = 0;
+	int rc = vayu_f42_plist_clear_disabled_buf(in_buf, (size_t)got, label,
+	    out_buf, sizeof(out_buf), &out_len);
+	if (rc != VAYU_F42_PLIST_CLEARED) {
+		return 0;
+	}
+	if (dry_probe) {
+		return 1;
+	}
+	struct stat st;
+	mode_t mode = (stat(path, &st) == 0) ? (st.st_mode & 07777) : 0644;
+	fd = open(path, O_WRONLY | O_TRUNC, 0);
+	if (fd >= 0) {
+		ssize_t wrote = write(fd, out_buf, out_len);
+		close(fd);
+		(void)chmod(path, mode);
+		if (wrote == (ssize_t)out_len) {
+			ctlog("tethering: f42-03 cleared Disabled for %s in %s", label, path);
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static const char *
+tether_find_launchctl(void)
+{
+	static const char *const paths[] = {
+		"/bin/launchctl", "/usr/bin/launchctl", "/var/jb/bin/launchctl"
+	};
+	for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+		if (access(paths[i], X_OK) == 0) {
+			return paths[i];
+		}
+	}
+	return NULL;
+}
+
+static void
+tether_run_launchctl(const char *cmd, const char *arg1, const char *arg2)
+{
+	const char *bin = tether_find_launchctl();
+	if (bin == NULL) {
+		return;
+	}
+	char *argv[5];
+	int idx = 0;
+	argv[idx++] = (char *)bin;
+	argv[idx++] = (char *)cmd;
+	if (arg1 != NULL) argv[idx++] = (char *)arg1;
+	if (arg2 != NULL) argv[idx++] = (char *)arg2;
+	argv[idx] = NULL;
+	posix_spawn_file_actions_t fa;
+	posix_spawn_file_actions_init(&fa);
+	posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+	posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
+	posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
+	pid_t pid = 0;
+	int err = posix_spawn(&pid, bin, &fa, NULL, argv, environ);
+	posix_spawn_file_actions_destroy(&fa);
+	if (err == 0 && pid > 0) {
+		int status = 0;
+		(void)waitpid(pid, &status, 0);
+	}
+}
+
+static int tether_interface_up(void);
+
+static void
+tether_guard_bootpd_async(void)
+{
+	if (!g_hotspot_fix) {
+		return;
+	}
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		vayu_f42_bootpd_guard_init(&g_bootpd_guard);
+		g_bootpd_queue = dispatch_queue_create("com.vayu.ctshim.bootpd", DISPATCH_QUEUE_SERIAL);
+	});
+	dispatch_async(g_bootpd_queue, ^{
+		static const char *const plists[] = {
+			"/private/var/db/com.apple.xpc.launchd/disabled.plist",
+			"/private/var/db/com.apple.xpc.launchd/disabled.501.plist",
+		};
+		static const char *const labels[] = {
+			"com.apple.bootpd",
+			"com.apple.MobileInternetSharing",
+		};
+		bool asserted = g_tether_asserted != 0;
+		bool wan_ready = (tether_pdp_if_ready() != 0 || tether_data_call_up() != 0);
+		bool bridge_up = tether_interface_up() != 0;
+		bool bootpd_up = tether_bootpd_is_running() != 0;
+		bool disabled_disk = false;
+		if (asserted && wan_ready) {
+			for (size_t p = 0; p < 2 && !disabled_disk; p++) {
+				for (size_t l = 0; l < 2 && !disabled_disk; l++) {
+					if (tether_clear_disabled_plist(plists[p], labels[l], true) != 0) {
+						disabled_disk = true;
+					}
+				}
+			}
+		}
+		uint64_t now_ms = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000ULL;
+		struct vayu_f42_bootpd_actions act = vayu_f42_bootpd_guard_step(
+		    &g_bootpd_guard, true, asserted, wan_ready, bridge_up, bootpd_up, disabled_disk, now_ms);
+		if (act.clear_disabled_plists) {
+			for (size_t p = 0; p < 2; p++) {
+				for (size_t l = 0; l < 2; l++) {
+					(void)tether_clear_disabled_plist(plists[p], labels[l], false);
+				}
+			}
+		}
+		if (act.ensure_ip_forwarding) {
+			int fwd = 1;
+			(void)sysctlbyname("net.inet.ip.forwarding", NULL, NULL, &fwd, sizeof(fwd));
+		}
+		if (act.enable_launchd_domains) {
+			tether_run_launchctl("enable", "system/com.apple.bootpd", NULL);
+			tether_run_launchctl("enable", "user/501/com.apple.bootpd", NULL);
+			tether_run_launchctl("enable", "system/com.apple.MobileInternetSharing", NULL);
+			tether_run_launchctl("enable", "user/501/com.apple.MobileInternetSharing", NULL);
+			ctlog("tethering: f42-03 re-enabled bootpd/MIS in launchd (asserted=%d wan=%d bridge=%d bootpd=%d)",
+			    asserted ? 1 : 0, wan_ready ? 1 : 0, bridge_up ? 1 : 0, bootpd_up ? 1 : 0);
+		}
+		if (act.kickstart_bootpd) {
+			tether_run_launchctl("kickstart", "-p", "system/com.apple.bootpd");
+			ctlog("tethering: f42-03 kickstarted system/com.apple.bootpd (bridge UP, DHCP absent)");
+		}
+	});
+}
+
 static int
 tether_interface_up(void)
 {
@@ -2054,7 +2253,9 @@ make_tethering_connection_status(const cell_state *cell)
 		if (apn[0] == 0) {
 			snprintf(apn, sizeof(apn), "internet");
 		}
-		tether_set(status, @"interfaceName", @"pdp_ip0");
+		/* F41_09_CTSHIM_WAN_IFNAME */
+		const char *wan_if = tether_active_wan_name();
+		tether_set(status, @"interfaceName", wan_if ? [NSString stringWithUTF8String:wan_if] : @"pdp_ip0");
 		tether_set(status, @"apnName", [NSString stringWithUTF8String:apn]);
 		if (!said) {
 			said = 1;
@@ -2456,6 +2657,10 @@ tether_handle_set(NSString *sel, NSInvocation *inv)
 	    tether_data_call_up() ? "up" : "down",
 	    tether_interface_up() ? "present" : "absent");
 	g_tether_asserted = wanted;
+	/* f42-03: guard bootpd on tether assert */
+	if (g_hotspot_fix) {
+		tether_guard_bootpd_async();
+	}
 	notify_tethering_clients();
 	return 1;
 }
@@ -4115,6 +4320,10 @@ poll_state(void)
 			last_tether_state = tether_state;
 			notify_tethering_clients();
 		}
+		/* f42-03: keep bootpd enabled while hotspot asserted */
+		if (g_hotspot_fix && tether_asserted_now()) {
+			tether_guard_bootpd_async();
+		}
 	}
 	if (!g_have_cell || !cell_same(&g_last_cell, &cell) || device != g_have_device || data_changed) {
 		if (g_ct_lte) { last_data_up = data_up; last_data_en = data_en; }
@@ -4238,10 +4447,15 @@ main(int argc, char **argv)
 		g_ct_lte = ct_boot_flag_int("ct_lte");
 		g_ct_policy = ct_boot_flag_int("ct_policy");
 		g_ct_rat_fix = ct_boot_flag_int("ct_rat_fix");
+		/* F41_09_CTSHIM_HOTSPOT_FLAGS: honor vayu_hotspot=1, vayu_f39_net=1, vayu_f41_conn=1 */
 		int nf15 = ct_boot_flag_int("vayu_net_f15");
 		int f38 = ct_boot_flag_int("vayu_f38");
+		int f39 = ct_boot_flag_int("vayu_f39_net");
+		int f41 = ct_boot_flag_int("vayu_f41_conn");
+		int hs_arg = ct_boot_flag_int("vayu_hotspot");
 		int hf = ct_boot_arg_int("vayu_hotspot_fix");
-		g_hotspot_fix = (hf >= 0) ? (hf != 0) : (f38 != 0);
+		g_hotspot_fix = (hf >= 0) ? (hf != 0) : ((f38 != 0 || f39 != 0 || f41 != 0 || hs_arg != 0) ? 1 : 0);
+		g_hotspot_en2_wan = ct_boot_flag_int("vayu_hotspot_en2") != 0 ? 1 : 0;
 		int sf = ct_boot_arg_int("vayu_sms_fix");
 		g_sms_fix = (sf >= 0) ? (sf != 0) : (f38 != 0);
 		int ct_tether_arg = ct_boot_arg_int("ct_tether");

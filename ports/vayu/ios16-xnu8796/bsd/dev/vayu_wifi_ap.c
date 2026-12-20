@@ -27,6 +27,7 @@
 #include <sys/vayu_wifi_rsn_wmi.h>
 #include <sys/vayu_wifi_net.h>
 #include <sys/vayu_wifi_smmu.h>
+#include <sys/vayu_i16_net_f39_logic.h>
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
 
@@ -158,6 +159,7 @@ static struct {
 	bool up;                                /* VDEV_UP accepted: frames may be served */
 	bool prb_host;
 	bool open;
+	bool f39_hotspot_fix;                   /* f39 M08: vayu_hotspot_fix / vayu_f39_net / vayu_f38 */
 	uint32_t idle_secs;
 	uint8_t bssid[6], ssid[VAYU_AP_SSID_MAX + 1];
 	uint32_t ssid_len;
@@ -475,7 +477,7 @@ ap_mgmt_tx_locked(const uint8_t *f, uint32_t len, const char *what)
 	(void)ap_put32(m, CMD_MGMT_TX_SEND);
 	p = ap_put_tlv(m + 4, TAG_MGMT_TX, 28);
 	p = ap_put32(p, VAYU_AP_VDEV);          /* vdev_id -- the whole point of this copy */
-	p = ap_put32(p, ap.desc);               /* desc_id, echoed by MGMT_TX_COMPLETION */
+	p = ap_put32(p, vayu_f39_ap_tag_desc_id(ap.desc, ap.f39_hotspot_fix)); /* desc_id, echoed by MGMT_TX_COMPLETION */
 	p = ap_put32(p, 0);                     /* chanfreq: the vdev's own */
 	pa = ap.mgmt_pa + (uint64_t)slot * MGMT_SLOT;
 	p = ap_put32(p, (uint32_t)pa);
@@ -1420,7 +1422,8 @@ vayu_ap_wmi_rx(uint32_t id, const uint8_t *p, uint32_t len)
 		return 1;
 	}
 	case EV_MGMT_TX_COMPL:
-		return 1;
+		/* f39 M08 Fix 2: consume only AP's 0x41000000U desc_id; leave awdl0 & en0 completions */
+		return vayu_f39_ap_should_consume_mgmt_compl(p, len, ap.f39_hotspot_fix);
 	default:
 		return 0;
 	}
@@ -1716,17 +1719,9 @@ vayu_ap_rx_data(const uint8_t *f, uint32_t len, uint32_t decap, uint32_t hdr, ui
 		elen = len;
 		sa = eth + 6;
 	} else {
-		if (hdr < 24 || (f[0] & 0x0cU) != 0x08) {
-			return;
-		}
-		h = hdr;
-		if ((f[1] & 0x03U) == 0x03U) {
-			h += 6;         /* 4-address */
-		}
-		if (decap == 0 && (f[0] & 0x80U) != 0) {
-			h += 2;         /* raw keeps QoS control; native wifi drops it */
-		}
-		if (len < h + LLC_LEN) {
+		/* f39 M08 Fix 1: rx_eapol_off() already added +6 (4-addr) & +2 (DECAP_RAW QoS) into hdr */
+		h = vayu_f39_ap_rx_hdr_offset(f, len, decap, hdr, ap.f39_hotspot_fix);
+		if (h == 0U) {
 			return;
 		}
 		if (f[h] != 0xaa || f[h + 1] != 0xaa || f[h + 2] != 0x03 ||
@@ -1805,13 +1800,16 @@ vayu_ap_reset(int (*log)(const char *format, ...) __printflike(1, 2))
 	memset(&ap_ops, 0, sizeof(ap_ops));
 	ap_rsn_armed = false;
 	ap.log = log != NULL ? log : printf;
-	/* f38: vayu_hotspot_fix / vayu_f38 enables SoftAP ap1 unless vayu_wifi_ap=0. */
+	/* F41_09_AP_HOTSPOT_GATE: vayu_hotspot=1 / vayu_f39_net=1 / vayu_f41_conn=1 also arm ap1 unless vayu_wifi_ap=0 */
 	{
-		uint32_t f38 = 0, hf = 0;
+		uint32_t f38 = 0, f39 = 0, f41 = 0, hs = 0, hf = 0;
 		(void)PE_parse_boot_argn("vayu_f38", &f38, sizeof(f38));
-		hf = f38 != 0 ? 1u : 0u;
+		(void)PE_parse_boot_argn("vayu_f39_net", &f39, sizeof(f39));
+		(void)PE_parse_boot_argn("vayu_f41_conn", &f41, sizeof(f41));
+		(void)PE_parse_boot_argn("vayu_hotspot", &hs, sizeof(hs));
+		hf = (f38 != 0 || f39 != 0 || f41 != 0 || hs != 0) ? 1u : 0u;
 		(void)PE_parse_boot_argn("vayu_hotspot_fix", &hf, sizeof(hf));
-		if (hf != 0) v = 1;
+		if (hf != 0 || hs != 0) v = 1;
 	}
 	PE_parse_boot_argn("vayu_wifi_ap", &v, sizeof(v));
 	ap.on = v != 0;
@@ -1829,6 +1827,17 @@ vayu_ap_reset(int (*log)(const char *format, ...) __printflike(1, 2))
 	v = 0;
 	PE_parse_boot_argn("vayu_wifi_ap_open", &v, sizeof(v));
 	ap.open = v != 0;
+	{
+		uint32_t f38 = 0, f39 = 0, hf = 0;
+		bool has_hf;
+		PE_parse_boot_argn("vayu_f38", &f38, sizeof(f38));
+		PE_parse_boot_argn("vayu_f39_net", &f39, sizeof(f39));
+		has_hf = PE_parse_boot_argn("vayu_hotspot_fix", &hf, sizeof(hf));
+		ap.f39_hotspot_fix = vayu_f39_resolve_flag(f38, f39, 0U, has_hf, hf) != 0U;
+		if (ap.f39_hotspot_fix) {
+			ap.log("vayu-wifi: AP: f39 hotspot_fix=1 (single-offset RX hdr + 0x41000000 mgmt compl)\n");
+		}
+	}
 	ap.log("vayu-wifi: AP: on, %u peers, probe responses by the %s, idle %u s%s\n",
 	    (unsigned)VAYU_AP_PEERS, ap.prb_host ? "host" : "firmware", ap.idle_secs,
 	    ap.open ? ", forced open" : "");

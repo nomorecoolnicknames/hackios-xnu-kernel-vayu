@@ -1883,8 +1883,9 @@ vayu_cell_data_start(struct vayu_qrtr *q)
 	if (cell_wda_get_first > 1) cell_wda_get_first = 0;
 	PE_parse_boot_argn("vayu_cell_session_diag", &cell_session_diag, sizeof(cell_session_diag));
 	{
-		uint32_t f37 = 0;
-		if (PE_parse_boot_argn("vayu_f37", &f37, sizeof(f37)) && f37 != 0) cell_roam_fix = 1;
+		uint32_t f37 = 0, cf = 0;
+		if ((PE_parse_boot_argn("vayu_f37", &f37, sizeof(f37)) && f37 != 0) ||
+		    (PE_parse_boot_argn("vayu_cell_failover", &cf, sizeof(cf)) && cf != 0)) cell_roam_fix = 1;
 	}
 	PE_parse_boot_argn("vayu_cell_roam_fix", &cell_roam_fix, sizeof(cell_roam_fix));
 	if (cell_roam_fix != 0) {
@@ -1972,9 +1973,11 @@ vayu_cell_data_start(struct vayu_qrtr *q)
 		}
 		data.wda_dl_agg = VAYU_CELL_QMAP;
 		{
-			uint32_t f37 = 0, f38 = 0;
+			/* f41-04: vayu_cell_failover enforces WDA DL agg=0 + 1x16384 */
+			uint32_t f37 = 0, f38 = 0, cf = 0;
 			if (PE_parse_boot_argn("vayu_f37", &f37, sizeof(f37)) && f37 != 0) data.wda_dl_agg = 0;
-			if (PE_parse_boot_argn("vayu_f38", &f38, sizeof(f38)) && f38 != 0) cell_lte_fix = 1;
+			if ((PE_parse_boot_argn("vayu_f38", &f38, sizeof(f38)) && f38 != 0) ||
+			    (PE_parse_boot_argn("vayu_cell_failover", &cf, sizeof(cf)) && cf != 0)) cell_lte_fix = 1;
 			PE_parse_boot_argn("vayu_lte_fix", &cell_lte_fix, sizeof(cell_lte_fix));
 			if (cell_lte_fix != 0) {
 				data.wda_dl_agg = 0;

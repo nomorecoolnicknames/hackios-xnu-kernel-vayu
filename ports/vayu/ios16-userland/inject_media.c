@@ -58,7 +58,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/sysctl.h>
+#include "vayu_i16_replay_cam_logic.h"
 #include <sys/ucontext.h>
+#include "cam_05x_f42_logic.h" /* f42_02_inject_media_hdr */
 #include <unistd.h>
 #include "camera_iris_fix.h" /* f38_n02_isp_livephoto */
 
@@ -1065,6 +1067,9 @@ iris_supported(id self, SEL selector)
 	return answer;
 }
 
+static bool iris_harden_f39;
+static struct vayu_iris_pair_state iris_pair_f39;
+
 static struct {
 	CMTime   first, last;
 	unsigned pictures, sounds;
@@ -1146,6 +1151,26 @@ iris_enqueue(id self, SEL selector, id request)
 	(void)iris_byte(self, "_valveDraining", &draining);
 	(void)iris_byte(self, "_emittedFirstAudio", &audio);
 	(void)iris_quad(self, "_valveOpenerSettingsID", &opener);
+	if (result != 0 && iris_harden_f39 && request != nil) {
+		enum vayu_iris_enqueue_recovery act = vayu_iris_eval_enqueue(
+		    valve, finishing, draining, opener, settings, result, 0);
+		if (act == VAYU_IRIS_ENQ_REOPEN_VALVE && original_iris_open_valve != NULL) {
+			(void)((int (*)(id, SEL, id))original_iris_open_valve)(self, sel_registerName("openValveWithIrisRequest:"), request);
+			result = ((int (*)(id, SEL, id))original_iris_enqueue)(self, selector, request);
+			say("hakios: mediaserverd: f39 Iris reopen-valve retry sid=%lld -> rc=%d\n", (long long)settings, result);
+		} else if (act == VAYU_IRIS_ENQ_SYNC_OPENER_ID) {
+			Class c;
+			for (c = object_getClass(self); c != Nil; c = class_getSuperclass(c)) {
+				Ivar iv = class_getInstanceVariable(c, "_valveOpenerSettingsID");
+				if (iv != NULL) {
+					*(int64_t *)((char *)self + ivar_getOffset(iv)) = settings;
+					break;
+				}
+			}
+			result = ((int (*)(id, SEL, id))original_iris_enqueue)(self, selector, request);
+			say("hakios: mediaserverd: f39 Iris sync-opener retry sid=%lld -> rc=%d\n", (long long)settings, result);
+		}
+	}
 	if (result == 0) {
 		say("hakios: mediaserverd: Iris request %lld taken (opener %lld, valve %d, audio begun %d)\n",
 		    (long long)settings, (long long)opener, valve, audio);
@@ -1227,7 +1252,17 @@ iris_render(id self, SEL selector, CMSampleBufferRef sample_buffer, id input)
 	CVImageBufferRef image = sample_buffer != NULL ? CMSampleBufferGetImageBuffer(sample_buffer) : NULL;
 
 	if (sample_buffer != NULL && CMTIME_IS_VALID(pts)) {
+		uint64_t pts_ns = (uint64_t)(CMTimeGetSeconds(pts) > 0.0 ? CMTimeGetSeconds(pts) * 1e9 : 0.0);
 		if (media == 1986618469 /* 'vide' */) {
+			if (iris_harden_f39) {
+				enum vayu_iris_pair_status pst = vayu_iris_pair_on_video(&iris_pair_f39, pts_ns);
+				if (pst == VAYU_IRIS_PAIR_NEED_AUDIO_PRIME && iris_pair_f39.video_frames == VAYU_IRIS_AUDIO_STARVE_FRAMES) {
+					say("hakios: mediaserverd: f39 Iris WARN: %u video frames with 0 audio buffers (starved)\n", iris_pair_f39.video_frames);
+				} else if (pst == VAYU_IRIS_PAIR_CLOCK_MISMATCH) {
+					say("hakios: mediaserverd: f39 Iris WARN: video/audio PTS clock mismatch (skew=%llu ms)\n",
+					    (unsigned long long)(iris_pair_f39.max_av_skew_ns / 1000000ULL));
+				}
+			}
 			if (staging_tally.pictures++ == 0) {
 				staging_tally.first = pts;
 			} else if (CMTIME_IS_VALID(staging_tally.last)) {
@@ -1243,6 +1278,9 @@ iris_render(id self, SEL selector, CMSampleBufferRef sample_buffer, id input)
 				staging_tally.worst_ms = 0;
 			}
 		} else {
+			if (iris_harden_f39) {
+				(void)vayu_iris_pair_on_audio(&iris_pair_f39, pts_ns);
+			}
 			staging_tally.sounds++;
 		}
 	}
@@ -1471,6 +1509,116 @@ flashlight_classes(void)
  * there is one, keeps what was there (the vendor's: given as it is wherever there is one, and where
  * there is none, ours only with the kernel's camera or flashlight).
  */
+/* f42_02_fcs_source_info_hook */
+static bool vayu_f42_fcs_fix;
+static IMP original_fcs_source_info_dicts;
+
+static void
+vayu_f42_patch_fcs_attrs(CFMutableDictionaryRef attrs)
+{
+	int dt = VAYU_F42_FCS_DEV_TYPE_DUAL_WIDE;
+	int sw = VAYU_F42_SWITCHOVER_INT;
+	int c_uw = VAYU_F42_FCS_DEV_TYPE_ULTRAWIDE;
+	int c_w = VAYU_F42_FCS_DEV_TYPE_WIDE;
+	CFNumberRef ndt = CFNumberCreate(NULL, kCFNumberIntType, &dt);
+	CFNumberRef nsw = CFNumberCreate(NULL, kCFNumberIntType, &sw);
+	CFNumberRef nuw = CFNumberCreate(NULL, kCFNumberIntType, &c_uw);
+	CFNumberRef nw = CFNumberCreate(NULL, kCFNumberIntType, &c_w);
+	if (ndt != NULL) {
+		CFDictionarySetValue(attrs, CFSTR("DeviceType"), ndt);
+		CFRelease(ndt);
+	}
+	if (nsw != NULL) {
+		const void *sw_vals[1] = { nsw };
+		CFArrayRef sw_arr = CFArrayCreate(NULL, sw_vals, 1, &kCFTypeArrayCallBacks);
+		if (sw_arr != NULL) {
+			CFDictionarySetValue(attrs, CFSTR("BravoSwitchOverVideoZoomFactors"), sw_arr);
+			CFRelease(sw_arr);
+		}
+		CFRelease(nsw);
+	}
+	if (nuw != NULL && nw != NULL) {
+		const void *c_vals[2] = { nuw, nw };
+		CFArrayRef c_arr = CFArrayCreate(NULL, c_vals, 2, &kCFTypeArrayCallBacks);
+		if (c_arr != NULL) {
+			CFDictionarySetValue(attrs, CFSTR("SupportedConstituentDeviceTypes"), c_arr);
+			CFDictionarySetValue(attrs, CFSTR("ConstituentDeviceTypes"), c_arr);
+			CFRelease(c_arr);
+		}
+	}
+	if (nuw != NULL) CFRelease(nuw);
+	if (nw != NULL) CFRelease(nw);
+}
+
+static id
+vayu_f42_fcs_source_info_dicts(id self, SEL selector)
+{
+	static bool logged_once;
+	id orig = original_fcs_source_info_dicts != NULL ?
+	    ((id (*)(id, SEL))original_fcs_source_info_dicts)(self, selector) : nil;
+	if (!vayu_f42_fcs_fix || orig == nil || CFGetTypeID((CFTypeRef)orig) != CFArrayGetTypeID()) {
+		return orig;
+	}
+	CFArrayRef arr = (CFArrayRef)orig;
+	CFIndex cnt = CFArrayGetCount(arr);
+	CFMutableArrayRef out = CFArrayCreateMutableCopy(NULL, cnt, arr);
+	if (out == NULL) return orig;
+	unsigned patched = 0;
+
+	for (CFIndex i = 0; i < cnt; i++) {
+		CFTypeRef item = CFArrayGetValueAtIndex(arr, i);
+		if (item == NULL || CFGetTypeID(item) != CFDictionaryGetTypeID()) continue;
+		CFDictionaryRef d = (CFDictionaryRef)item;
+		CFTypeRef sub = CFDictionaryGetValue(d, CFSTR("Attributes"));
+		CFDictionaryRef ad = (sub != NULL && CFGetTypeID(sub) == CFDictionaryGetTypeID()) ?
+		    (CFDictionaryRef)sub : d;
+		CFTypeRef uid_ref = CFDictionaryGetValue(d, CFSTR("UniqueID"));
+		if (uid_ref == NULL) uid_ref = CFDictionaryGetValue(ad, CFSTR("UniqueID"));
+		CFTypeRef dt_ref = CFDictionaryGetValue(ad, CFSTR("DeviceType"));
+		if (dt_ref == NULL) dt_ref = CFDictionaryGetValue(d, CFSTR("DeviceType"));
+		char ubuf[128] = "";
+		int dt_val = -1;
+		if (uid_ref != NULL && CFGetTypeID(uid_ref) == CFStringGetTypeID()) {
+			(void)CFStringGetCString((CFStringRef)uid_ref, ubuf, sizeof(ubuf), kCFStringEncodingUTF8);
+		}
+		if (dt_ref != NULL && CFGetTypeID(dt_ref) == CFNumberGetTypeID()) {
+			(void)CFNumberGetValue((CFNumberRef)dt_ref, kCFNumberIntType, &dt_val);
+		}
+		if (!logged_once && (ubuf[0] != '\0' || dt_val >= 0)) {
+			say("hakios: mediaserverd: f42 sourceInfo[%ld]: uid=%s devType=%d\n",
+			    (long)i, ubuf[0] ? ubuf : "?", dt_val);
+		}
+		if (vayu_f42_is_dualwide_fcs_dict(ubuf, dt_val)) {
+			CFMutableDictionaryRef dm = CFDictionaryCreateMutableCopy(NULL, 0, d);
+			if (dm != NULL) {
+				if (ad != d) {
+					CFMutableDictionaryRef am = CFDictionaryCreateMutableCopy(NULL, 0, ad);
+					if (am != NULL) {
+						vayu_f42_patch_fcs_attrs(am);
+						CFDictionarySetValue(dm, CFSTR("Attributes"), am);
+						CFRelease(am);
+					}
+				} else {
+					vayu_f42_patch_fcs_attrs(dm);
+				}
+				CFArraySetValueAtIndex(out, i, dm);
+				CFRelease(dm);
+				patched++;
+			}
+		}
+	}
+	if (!logged_once) {
+		logged_once = true;
+		say("hakios: mediaserverd: f42 patched %u/%ld DualWide FigCaptureSourceBackings entries (BravoSwitchOver=@[@2], DeviceType=8)\n",
+		    patched, (long)cnt);
+	}
+	if (patched == 0) {
+		CFRelease(out);
+		return orig;
+	}
+	return ((id (*)(id, SEL))objc_msgSend)((id)out, sel_registerName("autorelease"));
+}
+
 static float semantic_tone_bias(id self, SEL _cmd);
 static float semantic_warmth_bias(id self, SEL _cmd);
 static float semantic_mapped_tone_bias(id self, SEL _cmd);
@@ -1544,6 +1692,9 @@ static struct replacement {
 	  false, false, false },
 	{ "FigCaptureStillImageSettings", "outputFileType", 0, (IMP)still_output_file_type, &original_still_output_file_type, true,
 	  false, false, false },
+	/* f42_02_fcs_repl */
+	{ "FigCaptureSourceBackings", "sourceInfoDictionaries", 0, (IMP)vayu_f42_fcs_source_info_dicts,
+	  &original_fcs_source_info_dicts, true, false, false, false },
 	{ "FigCaptureMovieFileRecordingSettings", "videoSettings", 0, (IMP)movie_rec_video_settings, &original_movie_video_settings, true,
 	  false, false, false },
 };
@@ -1671,7 +1822,7 @@ static void
 hakios_media_init(void)
 {
 	const char *name = getprogname();
-	char arguments[4096] = "";
+	char arguments[VAYU_I16_BOOTARGS_MAX] = "";
 	size_t length = 0, size = sizeof(arguments) - 1;
 
 	if (name == NULL || strcmp(name, "mediaserverd") != 0) {
@@ -1693,12 +1844,26 @@ hakios_media_init(void)
 			audio_silence = true;
 			say("hakios: mediaserverd: Live Photo fixes active (vayu_cam_iris_fix=1)\n");
 		}
+		{ /* f42_02_media_bootargs */
+			struct vayu_cam_05x_f42_cfg f42m;
+			vayu_cam_05x_f42_cfg_parse(arguments, &f42m);
+			vayu_f42_fcs_fix = f42m.fcs_attr_fix;
+			if (vayu_f42_fcs_fix) {
+				say("hakios: mediaserverd: f42 DualWide FigCaptureSource attributes active (BravoSwitchOver=@[@2], DeviceType=8)\n");
+			}
+		}
 		if (strstr(arguments, "vayu_cam_photo_jpeg=1") != NULL) {
 			photo_format = 0;
 		}
 		{
 			const char *pf = strstr(arguments, "vayu_cam_photo_format=");
 			if (pf != NULL) (void)sscanf(pf + strlen("vayu_cam_photo_format="), "%d", &photo_format);
+		}
+		{
+			struct vayu_i16_replay_cfg f39_cfg;
+			vayu_i16_replay_cfg_parse(arguments, &f39_cfg);
+			iris_harden_f39 = f39_cfg.iris_harden != 0;
+			vayu_iris_pair_init(&iris_pair_f39);
 		}
 	}
 	torch = open("/dev/hakios-torch", O_WRONLY);

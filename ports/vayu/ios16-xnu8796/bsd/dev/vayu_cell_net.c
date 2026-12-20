@@ -99,6 +99,9 @@
 #include <sys/vayu_cell_probe_l3.h>
 #include <sys/vayu_cell_data.h>
 #include <sys/vayu_ipa_data.h>
+#include <sys/vayu_street_net_power_logic.h>
+extern bool vayu_net_linked(void);
+extern bool vayu_en2_isolate(void);
 
 extern void loader_log_putc(char c);
 /* The main agent's IPA transmit; it must copy the bytes before returning (the mbuf is freed below). */
@@ -232,6 +235,7 @@ static LCK_MTX_DECLARE(cell_net_lock, &cell_net_lock_group);
  * (pdp_ip0/en1); checked by bsd/netinet6/in6_ifattach.c while keeping en0 IPv4-only. */
 int vayu_cell_ipv6_override;
 static uint32_t cell_lte_fix;           /* f38 (vayu_lte_fix=1): RX MRU >= 1500 + unconditional default route reassert */
+static uint32_t cell_failover_f41;      /* f41-04 (vayu_cell_failover=1): evict stale en0/en2 default route */
 
 /* Same index line shape as vayu_cell_data.c: vayu-data: S9 EN1|PDP_IP0 IFNET: OK|ERROR ... */
 static void
@@ -590,16 +594,28 @@ cell_net_route_delete(uint32_t gateway)
 
 	ip4_masked(gateway_text, sizeof(gateway_text), gateway);
 	peer.sin_addr.s_addr = htonl(gateway);
+	bool evict_other = false;
 	{
 		struct rtentry *rt = rtalloc1_scoped((struct sockaddr *)&dst, 0, 0, IFSCOPE_NONE);
 		if (rt != NULL) {
-			bool ours = (rt->rt_ifp == cell_net.ifp);
+			bool rt_pdp = (rt->rt_ifp == cell_net.ifp);
+			bool rt_en0 = (rt->rt_ifp == ifunit("en0"));
+			bool rt_en2 = (rt->rt_ifp == ifunit("en2"));
 			rtfree(rt);
-			if (!ours) {
-				say("vayu-cell-net: default route belongs to another interface, keeping it\n");
+			if (!vayu_f41_cell_should_evict_default(cell_failover_f41 != 0, rt_pdp,
+			    rt_en0, rt_en2, vayu_net_linked(), vayu_en2_isolate())) {
+				say("vayu-cell-net: default route belongs to another active interface, keeping it\n");
 				return;
 			}
+			if (!rt_pdp) {
+				evict_other = true;
+			}
 		}
+	}
+	if (evict_other) {
+		error = rtrequest(RTM_DELETE, (struct sockaddr *)&dst, NULL, (struct sockaddr *)&mask, 0, NULL);
+		say("vayu-cell-net: vayu_cell_failover=1: evicted stale non-pdp default route (%d)\n", error);
+		return;
 	}
 	error = rtrequest(RTM_DELETE, (struct sockaddr *)&dst, (struct sockaddr *)&peer,
 	    (struct sockaddr *)&mask, RTF_UP | RTF_GATEWAY | RTF_STATIC, NULL);
@@ -1260,10 +1276,10 @@ cell_net_thread(void *argument __unused, wait_result_t wait __unused)
 		lck_mtx_unlock(&cell_net_lock);
 
 		if (do_reassert) {
-			/* f38: en0 may have overwritten kernel default route while applied.route_set stayed true. */
+			/* f38/f41-04: evict stale en0/en2 default route when Wi-Fi is down before installing pdp_ip0 */
 			if (cell_net.default_route && applied.fully_configured && applied.gateway != 0 &&
-			    (!applied.route_set || cell_lte_fix != 0)) {
-				if (cell_lte_fix != 0 && applied.route_set) {
+			    (!applied.route_set || cell_lte_fix != 0 || cell_failover_f41 != 0)) {
+				if ((cell_lte_fix != 0 && applied.route_set) || cell_failover_f41 != 0) {
 					cell_net_route_delete(applied.gateway);
 				}
 				applied.route_set = cell_net_route_add(applied.gateway);
@@ -1626,6 +1642,8 @@ vayu_cell_net_init(void)
 		{
 			uint32_t f38 = 0;
 			if (PE_parse_boot_argn("vayu_f38", &f38, sizeof(f38)) && f38 != 0) cell_lte_fix = 1;
+			PE_parse_boot_argn("vayu_cell_failover", &cell_failover_f41, sizeof(cell_failover_f41));
+			if (cell_failover_f41 != 0) cell_lte_fix = 1;
 			PE_parse_boot_argn("vayu_lte_fix", &cell_lte_fix, sizeof(cell_lte_fix));
 			if (cell_lte_fix != 0) {
 				say("vayu-cell-net: vayu_lte_fix=1: RX MRU >= 1500 B + unconditional default-route reassert\n");
@@ -1838,7 +1856,7 @@ vayu_cell_net_reassert_default(void)
 {
 	lck_mtx_lock(&cell_net_lock);
 	if (cell_net.thread_started && cell_net.default_route && cell_net.request.up &&
-	    cell_net.applied.fully_configured && (!cell_net.applied.route_set || cell_lte_fix != 0) &&
+	    cell_net.applied.fully_configured && (!cell_net.applied.route_set || cell_lte_fix != 0 || cell_failover_f41 != 0) &&
 	    cell_net.applied.gateway != 0) {
 		cell_net.route_reassert = true;
 		wakeup(&cell_net.pending);

@@ -84,6 +84,8 @@
 #include <sys/stat.h>
 #include <sys/systm.h>
 #include <sys/vayu_scm.h>
+#include <sys/vayu_street_net_power_logic.h>
+extern bool vayu_cpufreq_display_is_off(void);
 #include <vm/vm_kern.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -3287,7 +3289,7 @@ static uint32_t gpu_va_live, gpu_va_refused;
  * message 30 the bring-up sent, and the tables the GMU already has. A vote the GMU does not answer
  * leaves the speed where it is and stops the thread for the run.
  */
-static bool gpu_idle_on, gpu_idle_refused;
+static bool gpu_idle_on, gpu_idle_refused, gpu_power_save_f41;
 static uint32_t gpu_boot_speed, gpu_idle_speed = 1, gpu_idle_ms = 500;
 static uint64_t gpu_last_submit;
 /*
@@ -3733,8 +3735,14 @@ gpu_idle_thread(__unused void *arg, __unused wait_result_t wr)
 			 * frames on the panel: the first submission after a vote down finds the core at the idle
 			 * speed, and the frames of the animation that has just begun are the ones that come out late.
 			 */
-			if (gpu_last_submit != 0 && now - gpu_last_submit >= after && vayu_gpu_done(gpu_fence) &&
-			    (hakios_display_frames == NULL || !hakios_display_frames())) {
+			/* f41-04: screen-off immediate GPU idle & 1s sleep + cold-boot idle */
+			bool disp_off = gpu_power_save_f41 && vayu_cpufreq_display_is_off();
+			uint64_t cold_thresh;
+			nanoseconds_to_absolutetime(10000ULL * NSEC_PER_MSEC, &cold_thresh);
+			bool idle_due = (gpu_last_submit != 0 && now - gpu_last_submit >= after) ||
+			    (gpu_power_save_f41 && gpu_last_submit == 0 && now >= cold_thresh);
+			if ((disp_off || idle_due) && vayu_gpu_done(gpu_fence) &&
+			    (disp_off || hakios_display_frames == NULL || !hakios_display_frames())) {
 				if (gpu_vote_speed(gpu_idle_speed, "the speed wanted (idle)", true)) {
 					static uint32_t idle_down_said;
 					if (++idle_down_said <= 6) {
@@ -3748,7 +3756,7 @@ gpu_idle_thread(__unused void *arg, __unused wait_result_t wr)
 				}
 			}
 		}
-		delay_for_interval(100, NSEC_PER_MSEC);
+		delay_for_interval((gpu_power_save_f41 && vayu_cpufreq_display_is_off() && core_speed == gpu_idle_speed) ? 1000 : 100, NSEC_PER_MSEC);
 	}
 }
 
@@ -3777,6 +3785,15 @@ gpu_keep(void)
 		if (PE_parse_boot_argn("vayu_ui_f15", &ui_f15, sizeof(ui_f15)) && ui_f15 != 0) {
 			idle = 1;
 			ms = 400;
+		}
+	}
+	{
+		uint32_t f37 = 0, pwr = 0;
+		if (PE_parse_boot_argn("vayu_f37", &f37, sizeof(f37)) && f37 != 0) idle = 1;
+		if (PE_parse_boot_argn("vayu_i16_power_save", &pwr, sizeof(pwr)) && pwr != 0) {
+			idle = 1;
+			ms = 400;
+			gpu_power_save_f41 = true;
 		}
 	}
 	PE_parse_boot_argn("vayu_gpu_idle", &idle, sizeof(idle));

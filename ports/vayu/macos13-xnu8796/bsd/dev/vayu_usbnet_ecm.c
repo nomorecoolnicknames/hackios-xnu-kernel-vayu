@@ -55,6 +55,7 @@
 #include <sys/sockio.h>
 #include <sys/systm.h>
 #include <sys/vayu_usbnet.h>
+#include <sys/vayu_usbnet_mux.h> /* N08_MAC13_USB_MUX */
 
 extern void loader_log_putc(char c);
 extern void HakiosEthernetStart(const char *interface, const uint8_t *address);   /* iokit/Kernel/hakios.wlan.cpp */
@@ -278,6 +279,12 @@ usbnet_string(uint32_t index, uint8_t *out)
 		out[2] = 0x09;                  /* LANGID 0x0409: English, United States */
 		out[3] = 0x04;
 		return 4;
+	}
+	{ /* N08_MAC13_USB_MUX: Apple VID string descriptors 1..3 */
+		uint32_t mlen = vayu_usbnet_mux_string_desc(index, NULL, out, USB_EP0_DATA_MAX);
+		if (mlen != 0) {
+			return mlen;
+		}
 	}
 	text = (usbnet_ncm ? strings_ncm : strings)[index - 1];
 	length = (uint32_t)strlen(text);
@@ -527,6 +534,12 @@ ep0_setup(void)
 		number = value & 0xff;
 
 		if (kind == USB_DT_DEVICE) {
+			uint8_t dev_buf[18]; /* N08_MAC13_USB_MUX */
+			uint32_t dlen = vayu_usbnet_mux_device_desc(dev_buf, sizeof(dev_buf));
+			if (dlen != 0) {
+				ep0_data(dev_buf, dlen);
+				return;
+			}
 			ep0_data(usbnet_ncm ? usbnet_device_ncm : usbnet_device,
 			    usbnet_ncm ? sizeof(usbnet_device_ncm) : sizeof(usbnet_device));
 			return;
@@ -534,11 +547,15 @@ ep0_setup(void)
 		if (kind == USB_DT_CONFIG) {
 			const uint8_t *table = usbnet_ncm ? usbnet_config_ncm : usbnet_config;
 			uint32_t size = usbnet_ncm ? sizeof(usbnet_config_ncm) : sizeof(usbnet_config);
+			uint8_t *config = (uint8_t *)vayu_usbnet_dma_va(USB_DMA_EP0_DATA); /* N08_MAC13_USB_MUX */
 
 			/* (the one field the table cannot carry: its own length) */
-			memcpy((void *)vayu_usbnet_dma_va(USB_DMA_EP0_DATA), table, size);
-			((uint8_t *)vayu_usbnet_dma_va(USB_DMA_EP0_DATA))[2] = (uint8_t)size;
-			((uint8_t *)vayu_usbnet_dma_va(USB_DMA_EP0_DATA))[3] = (uint8_t)(size >> 8);
+			memcpy(config, table, size);
+			config[2] = (uint8_t)size;
+			config[3] = (uint8_t)(size >> 8);
+			if (vayu_usbnet_mux_fifo_ok()) {
+				size = vayu_usbnet_mux_config(config, size, USB_EP0_DATA_MAX, USB_MAXPACKET);
+			}
 			ep0_data(NULL, size);
 			return;
 		}
@@ -566,6 +583,9 @@ ep0_setup(void)
 			 * that follows is a fresh one.
 			 */
 			usbnet_data_abandon();
+			if (vayu_usbnet_mux_wanted()) { /* F41_08_MAC13_MUX_SETADDR_RESET */
+				vayu_usbnet_mux_reset();
+			}
 			ep0_configured = false;
 			usbnet_configured_ok = false;
 			usbnet_config_pending = false;
@@ -594,7 +614,10 @@ ep0_setup(void)
 					ep0_stall();    /* (the host sees the failure: no configured link over dead endpoints) */
 					return;
 				}
-				printf("vayu-usbnet: configured: the endpoints are on\n");
+				if (vayu_usbnet_mux_fifo_ok()) { /* N08_MAC13_USB_MUX */
+				(void)vayu_usbnet_mux_configure(true, USB_MAXPACKET);
+			}
+			printf("vayu-usbnet: configured: the endpoints are on\n");
 			} else {
 				/*
 				 * usbnet_resetfix=1: the configuration is answered whatever the endpoints did.
@@ -605,11 +628,15 @@ ep0_setup(void)
 				 */
 				usbnet_configured_ok = usbnet_configured();
 				usbnet_config_pending = !usbnet_configured_ok;
+				if (usbnet_configured_ok && vayu_usbnet_mux_fifo_ok()) { /* F41_08_MAC13_MUX_RESETFIX_CFG */
+					(void)vayu_usbnet_mux_configure(true, USB_MAXPACKET);
+				}
 				printf("vayu-usbnet: configuration 1: the endpoints %s\n",
 				    usbnet_configured_ok ? "are on" : "pending retry from event loop");
 			}
 		} else if (value == 0) {
 			usbnet_data_stop();
+			(void)vayu_usbnet_mux_configure(false, USB_MAXPACKET); /* N08_MAC13_USB_MUX */
 			ep0_configured = false;
 			usbnet_configured_ok = false;
 			usbnet_config_pending = false;
@@ -644,6 +671,8 @@ ep0_setup(void)
 				ep0_stall();
 				return;
 			}
+		} else if (index == 2 && value == 0 && vayu_usbnet_mux_wanted() && vayu_usbnet_mux_fifo_ok()) { /* N08_MAC13_USB_MUX */
+			/* Apple USBMux interface 2 has single alternate setting 0 */
 		} else {
 			printf("vayu-usbnet: interface %u setting %u: not here\n", index, value);
 			ep0_stall();
@@ -727,6 +756,18 @@ ep0_setup(void)
 		}
 	}
 
+	{ /* N08_MAC13_USB_MUX: Apple vendor EP0 bRequest=0x52 (kVendorRequestSelectExtendedFunction) */
+		uint32_t vlen = 0;
+		int vrc = vayu_usbnet_mux_vendor_req(type, request, value, index, ep0_wlength, answer, &vlen);
+		if (vrc > 0) {
+			ep0_data(answer, vlen);
+			return;
+		}
+		if (vrc == 0) {
+			ep0_status_only();
+			return;
+		}
+	}
 	if (type == 0x21 && request == 0x43) {                  /* CDC SET_ETHERNET_PACKET_FILTER */
 		printf("vayu-usbnet: packet filter %04x\n", value);
 		ep0_status_only();
@@ -1328,6 +1369,9 @@ usbnet_config_retry(void)
 	}
 	usbnet_config_pending = false;
 	usbnet_configured_ok = true;
+	if (vayu_usbnet_mux_fifo_ok()) { /* F41_08_MAC13_MUX_CONFIG_RETRY */
+		(void)vayu_usbnet_mux_configure(true, USB_MAXPACKET);
+	}
 	printf("vayu-usbnet: the endpoints are on (retried)\n");
 	if (ep0_configured && ep0_alt == 1 && usbnet_ifp != NULL && !data_up) {
 		usbnet_data_rings();
@@ -1844,6 +1888,10 @@ usbnet_ipv4(void)
 
 extern int hakios_ufs_bcb_get(char *out, size_t size);
 extern int hakios_ufs_bcb_set(bool recovery);
+/* F42_08_MAC13_STATUS_EXTERNS: opt-in read-only diagnostics for TCP 5141 status */
+extern void vayu_vfs_union_stats(uint64_t *clears, uint64_t *traversals, int *enabled) __attribute__((weak));
+extern uint64_t vayu_vfs_union_bulk_count(void) __attribute__((weak)); /* F42_10_MAC13_STATUS_BULK_EXTERN */
+extern void vayu_gpu_diag_counts(uint32_t *done, uint32_t *total, uint64_t *frames) __attribute__((weak));
 extern void loader_live_stop_set(void);
 extern int sync_internal(void);
 extern void IOSleep(unsigned int milliseconds);
@@ -1909,7 +1957,7 @@ usbnet_cmd_thread(__unused void *arg, __unused wait_result_t wr)
 	printf("vayu-usbnet: the command port is TCP %u on en2 (ping, bcb, recovery, reboot)\n", USBNET_CMD_PORT);
 	for (;;) {
 		struct timeval patience = { .tv_sec = 10, .tv_usec = 0 };
-		char line[64], reply[96];
+		char line[64], reply[256]; /* F42_08_MAC13_CMD_STATUS: room for status line */
 		socket_t cs = NULL;
 		size_t got = 0;
 		bool end = false;
@@ -1963,6 +2011,26 @@ usbnet_cmd_thread(__unused void *arg, __unused wait_result_t wr)
 			} else {
 				snprintf(reply, sizeof(reply), "recovery: misc NOT written (%d; bcb_reboot=1?): nothing done\n", error);
 			}
+		} else if (strcmp(line, "status") == 0) { /* F42_08_MAC13_CMD_STATUS_HANDLER + F42_10_MAC13_STATUS_BULK_FIELD */
+			uint64_t u_clr = 0, u_trav = 0, u_bulk = 0, fb_frames = 0;
+			uint32_t g_done = 0, g_tot = 0;
+			int u_en = 0;
+			if (vayu_vfs_union_stats != NULL) {
+				vayu_vfs_union_stats(&u_clr, &u_trav, &u_en);
+			}
+			if (vayu_vfs_union_bulk_count != NULL) {
+				u_bulk = vayu_vfs_union_bulk_count();
+			}
+			if (vayu_gpu_diag_counts != NULL) {
+				vayu_gpu_diag_counts(&g_done, &g_tot, &fb_frames);
+			}
+			snprintf(reply, sizeof(reply),
+			    "status: union_fix=%d clr=%llu trav=%llu bulk=%llu gpu=%u/%u frames=%llu mux=%d vid=%04x fifo=%d\n",
+			    u_en, (unsigned long long)u_clr, (unsigned long long)u_trav, (unsigned long long)u_bulk,
+			    g_done, g_tot, (unsigned long long)fb_frames,
+			    vayu_usbnet_mux_wanted() ? 1 : 0,
+			    vayu_usbnet_apple_vid_wanted() ? 0x05acu : 0x18d1u,
+			    vayu_usbnet_mux_fifo_ok() ? 1 : 0);
 		} else if (strcmp(line, "reboot") == 0) {
 			strlcpy(reply, "reboot: the run ends, the phone restarts\n", sizeof(reply));
 			end = true;
@@ -2171,6 +2239,11 @@ vayu_usbnet_ecm_reset(void)
 	vayu_usbnet_ep_cmd(USB_EP_NOTIFY, USB_DEPCMD_CLEARSTALL, 0, 0, 0);
 	vayu_usbnet_ep_cmd(USB_EP_OUT, USB_DEPCMD_CLEARSTALL, 0, 0, 0);
 	vayu_usbnet_ep_cmd(USB_EP_IN, USB_DEPCMD_CLEARSTALL, 0, 0, 0);
+	if (vayu_usbnet_mux_wanted()) { /* N08_MAC13_USB_MUX: reset */
+		vayu_usbnet_ep_cmd(USB_EP_MUX_OUT, USB_DEPCMD_CLEARSTALL, 0, 0, 0);
+		vayu_usbnet_ep_cmd(USB_EP_MUX_IN, USB_DEPCMD_CLEARSTALL, 0, 0, 0);
+		vayu_usbnet_mux_reset();
+	}
 	/* (an armed SETUP TRB lives through a bus reset, which is what ep0.c assumes; a request that was
 	 * under way is ended first, gadget.c:3360 dwc3_ep0_end_control_data) */
 	if (ep0_state != EP0_ARMED) {
@@ -2184,6 +2257,9 @@ void
 vayu_usbnet_ecm_quiesce_soft(void)
 {
 	usbnet_data_stop();
+	if (vayu_usbnet_mux_wanted()) { /* F42_08_MAC13_QUIESCE_MUX_RESET: matches i16-f12:2528 */
+		vayu_usbnet_mux_reset();
+	}
 	ep0_end();
 	ncm_state_reset();
 	ep0_configured = false;
@@ -2204,6 +2280,13 @@ vayu_usbnet_ecm_disconnect(void)
 		usbnet_data_stop();
 	} else {
 		usbnet_data_abandon();
+	}
+	if (vayu_usbnet_mux_wanted()) { /* N08_MAC13_USB_MUX: disconnect */
+		if (!usbnet_recover) {
+			vayu_usbnet_ep_cmd(USB_EP_MUX_OUT, USB_DEPCMD_CLEARSTALL, 0, 0, 0);
+			vayu_usbnet_ep_cmd(USB_EP_MUX_IN, USB_DEPCMD_CLEARSTALL, 0, 0, 0);
+		}
+		vayu_usbnet_mux_reset();
 	}
 	ncm_state_reset();
 	ep0_configured = false;
@@ -2381,6 +2464,10 @@ vayu_usbnet_ecm_ep_event(unsigned int phys, uint32_t event, uint32_t status, uin
 		}
 		lck_mtx_unlock(&usbnet_lock);
 		break;
+	case USB_EP_MUX_OUT: /* N08_MAC13_USB_MUX */
+	case USB_EP_MUX_IN:
+		vayu_usbnet_mux_ep_event(phys, event, status);
+		break;
 	default:
 		printf("vayu-usbnet: endpoint %u: event %u\n", phys, event);
 		break;
@@ -2399,6 +2486,7 @@ vayu_usbnet_ecm_counters(void)
 	if (!ep0_configured) {
 		return;
 	}
+	vayu_usbnet_mux_counters(); /* N08_MAC13_USB_MUX */
 	printf("vayu-usbnet: %llu frames in (%llu bytes), %llu out (%llu bytes), %llu dropped; %llu events\n",
 	    usbnet_count.rx_frames, usbnet_count.rx_bytes, usbnet_count.tx_frames, usbnet_count.tx_bytes,
 	    usbnet_count.drops, vayu_usbnet_events());

@@ -41,6 +41,7 @@ bool vayu_usbnet_ecm_is_configured(void);
 void vayu_usbnet_ecm_quiesce_soft(void);
 uint32_t vayu_usbnet_ip(void);          /* usbnet_ip: 10.11.0.2, one uint32 */
 uint64_t vayu_usbnet_events(void);      /* events processed, for the half-minute line */
+bool vayu_usbnet_mux_fifo_ok(void);     /* N08_MAC13_USB_MUX: true iff GTXFIFOSIZ(3) != 0 */
 
 uint32_t vayu_usbnet_rd(vm_offset_t offset);
 void vayu_usbnet_wr(vm_offset_t offset, uint32_t value);
@@ -160,13 +161,20 @@ struct vayu_usbnet_trb {
 #define USB_DMA_EP0_TRB         0x1000
 #define USB_DMA_EP0_SETUP       0x1040
 #define USB_DMA_EP0_DATA        0x1080
+#define USB_EP0_DATA_MAX        0x200       /* N08_MAC13_USB_MUX: 0x1080..0x1280 */
 #define USB_DMA_OUT_TRB         0x1280      /* 32 TRBs */
 #define USB_DMA_IN_TRB          0x1480      /* 32 TRBs */
 #define USB_DMA_NOTIFY_TRB      0x1680
 #define USB_DMA_NOTIFY_DATA     0x16c0
 #define USB_DMA_OUT_DATA        0x2000      /* 32 x 2048 */
 #define USB_DMA_IN_DATA         0x12000     /* 32 x 2048 */
-#define USB_DMA_SIZE            0x22000
+/* N08_MAC13_USB_MUX: vayu_usb_mux=1 non-overlapping DMA layout (0x22000..0x2b000) */
+#define USB_MUX_TRB_SLOTS       8
+#define USB_DMA_MUX_OUT_TRB     0x22000     /* 8 data TRBs + 1 link TRB (144 B) */
+#define USB_DMA_MUX_IN_TRB      0x22100     /* 8 data TRBs + 1 link TRB (144 B) */
+#define USB_DMA_MUX_OUT_DATA    0x23000     /* 8 x 2048 (0x4000 B) */
+#define USB_DMA_MUX_IN_DATA     0x27000     /* 8 x 2048 (0x4000 B) */
+#define USB_DMA_SIZE            0x2b000
 
 /* ---- the physical endpoints: phys = 2 * epnum + direction (IN = 1), gadget.c:700 --------------- */
 
@@ -175,6 +183,8 @@ struct vayu_usbnet_trb {
 #define USB_EP_NOTIFY           3       /* EP1 IN: the CDC notifications, 16 bytes */
 #define USB_EP_OUT              4       /* EP2 OUT: the host's frames */
 #define USB_EP_IN               5       /* EP2 IN: ours */
+#define USB_EP_MUX_OUT          6       /* N08_MAC13_USB_MUX: EP3 OUT */
+#define USB_EP_MUX_IN           7       /* N08_MAC13_USB_MUX: EP3 IN */
 
 /* DSTS.USBLNKST, bits 18-21 (vayu_usbnet.c reads it at the ULSTCNG event): 3 is U3, which in high
  * speed is the bus suspended (gadget.c: dwc3_gadget_linksts, DWC3_LINK_STATE_U3). */

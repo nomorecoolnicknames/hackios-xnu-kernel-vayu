@@ -19,6 +19,8 @@
  * adelholzener69/hakios-xnu-kernel-raphael, branch raphael, commit 3233e8371422.
  */
 #include "mini.h"
+#include "vayu_wow_gestalt.h"
+#include "vayu_i16_replay_cam_logic.h"
 #include "vayu_store_f38_logic.h" /* n03_f38_init_hdr */
 
 #define PATTERN_SIZE    300000
@@ -1384,6 +1386,51 @@ mount_writable(void)
  * out leaves what the skeleton made, and the boot goes on either way -- so a bad store cannot
  * keep the phone from starting.
  */
+/* f39 (M04): ensure DCIM/100APPLE (mobile:mobile 0755) + Control Center Screen Recording tile */
+static void
+vayu_f39_prepare_replay_cc(void)
+{
+	if (boot_number("vayu_f39", 0) == 0 && boot_number("vayu_cc_screenrec", 0) == 0) {
+		return;
+	}
+	static const char *const dirs[] = {
+		"/private/var/mobile/Media",
+		"/private/var/mobile/Media/DCIM",
+		VAYU_DCIM_100APPLE_PATH,
+		"/private/var/mobile/Library",
+		"/private/var/mobile/Library/ControlCenter",
+	};
+	for (unsigned i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+		(void)mkdir(dirs[i], 0755);
+		(void)chmod(dirs[i], 0755);
+		(void)chown(dirs[i], 501, 501);
+	}
+	{
+		char existing[16384];
+		char merged[16384];
+		size_t existing_len = 0, merged_len = 0;
+		long rd = (long)read_whole(VAYU_CC_PLIST_PATH, existing, sizeof(existing) - 1);
+		if (rd > 0) {
+			existing_len = (size_t)rd;
+			existing[existing_len] = '\0';
+		}
+		int st = vayu_cc_merge_screenrec_xml(existing_len > 0 ? existing : NULL, existing_len,
+		    merged, sizeof(merged), &merged_len);
+		if (st == VAYU_CC_MERGE_CREATED || st == VAYU_CC_MERGE_INSERTED || st == VAYU_CC_MERGE_UNHIDDEN) {
+			int fd = open(VAYU_CC_PLIST_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+			if (fd >= 0) {
+				(void)write(fd, merged, merged_len);
+				close(fd);
+				(void)chmod(VAYU_CC_PLIST_PATH, 0644);
+				(void)chown(VAYU_CC_PLIST_PATH, 501, 501);
+				printf("init: f39: ModuleConfiguration.plist updated (status=%d, %zu B)\n", st, merged_len);
+			}
+		} else {
+			printf("init: f39: ModuleConfiguration.plist unchanged (status=%d)\n", st);
+		}
+	}
+}
+
 static void
 restore_var(void)
 {
@@ -2183,15 +2230,41 @@ configure_inject(void)
 	 * whether or not it also runs the signer.
 	 */
 	inject_appleid_compat(conf, &n, sizeof(conf));
-	if (boot_number("vayu_ruca_scoped", 0) != 0) {
-		static const char ruca_group[] =
-		    ";/redwood/lib/libhakios.ruca.dylib MobileSafari SafariViewService com.apple.WebKit.Networking nsurlsessiond Sileo ruca_selftest @apps";
-		size_t rlen = sizeof(ruca_group) - 1;
-		if (n > 0 && (size_t)n + rlen < sizeof(conf)) {
-			memcpy(conf + n, ruca_group, rlen);
-			n += (long)rlen;
-			conf[n] = 0;
-			printf("init: domain-scoped Russian CA enabled (vayu_ruca_scoped=1)\n");
+	/* F42_09_INIT_RUCA_MODE_LOG: log exact vayu_ruca_scoped mode (1=RU-TLD, 2=strict RU services) */
+	{
+		long ruca_mode = boot_number("vayu_ruca_scoped", 0);
+		if (ruca_mode != 0) {
+			static const char ruca_group[] =
+			    ";/redwood/lib/libhakios.ruca.dylib MobileSafari SafariViewService com.apple.WebKit.Networking nsurlsessiond Sileo ruca_selftest @apps";
+			size_t rlen = sizeof(ruca_group) - 1;
+			if (n > 0 && (size_t)n + rlen < sizeof(conf)) {
+				memcpy(conf + n, ruca_group, rlen);
+				n += (long)rlen;
+				conf[n] = 0;
+				printf("init: domain-scoped Russian CA enabled (vayu_ruca_scoped=%ld)\n", ruca_mode);
+			}
+		}
+	}
+	/* vayu_m04_replay_inject: inject libhakios-replay.dylib into ReplayKit/media daemons */
+	if ((boot_number("vayu_f39", 0) != 0 || boot_number("vayu_replay_enc", 0) != 0) &&
+	    vayu_i16_strstr(conf, "libhakios-replay.dylib") == NULL) {
+		const char *rgroup = NULL;
+		struct stat rst;
+		if (stat("/private/var/hakios/lib/libhakios-replay.dylib", &rst) == 0) {
+			rgroup = ";/private/var/hakios/lib/libhakios-replay.dylib replayd mediaserverd ReplayKitAngel vayu_screenrec";
+		} else if (stat("/redwood/lib/libhakios-replay.dylib", &rst) == 0) {
+			rgroup = ";/redwood/lib/libhakios-replay.dylib replayd mediaserverd ReplayKitAngel vayu_screenrec";
+		}
+		if (rgroup != NULL) {
+			size_t rlen = strlen(rgroup);
+			if (n > 0 && (size_t)n + rlen < sizeof(conf)) {
+				memcpy(conf + n, rgroup, rlen);
+				n += (long)rlen;
+				conf[n] = 0;
+				printf("init: ReplayKit SW HEVC injection armed (%s)\n", rgroup + 1);
+			}
+		} else {
+			printf("init: vayu_replay_enc/vayu_f39 set, but libhakios-replay.dylib not found\n");
 		}
 	}
 	/* n03_f38_configure_inject_dedup */
@@ -3557,12 +3630,18 @@ hotspot_prepare(void)
 	struct stat st;
 
 	printf("\n-- Personal Hotspot: the data plane of the modem (t13) --\n");
-	long hf_def = boot_number("vayu_hotspot_fix", boot_number("vayu_f38", 0) != 0 ? 1 : 0);
+	/* F41_09_INIT_HOTSPOT_PREPARE: include vayu_f39_net/vayu_f41_conn + un-disable misd & log DNS */
+	long umb_hs = (boot_number("vayu_f38", 0) != 0 || boot_number("vayu_f39_net", 0) != 0 ||
+	    boot_number("vayu_f41_conn", 0) != 0) ? 1 : 0;
+	long hf_def = boot_number("vayu_hotspot_fix", umb_hs);
 	if (boot_number("vayu_hotspot", (boot_number("vayu_net_f15", 0) != 0 || hf_def != 0) ? 1 : 0) == 0) {
 		printf("  vayu_hotspot=0: nothing is changed; the hotspot is where it was\n");
 		return;
 	}
 	hotspot_clear_disabled(disabled, "com.apple.bootpd");
+	hotspot_clear_disabled(disabled, "com.apple.MobileInternetSharing");
+	printf("  /usr/sbin/mDNSResponder: %s (hotspot DNS proxy on bridge100:53)\n",
+	    stat("/usr/sbin/mDNSResponder", &st) == 0 ? "present" : "MISSING");
 	printf("  com.apple.dhcp6d: %s (left alone: the PDP interface is IPv4 only)\n",
 	    hotspot_sysctl_present("net.inet6.ip6.forwarding") ? "in the kernel" : "not in the kernel");
 	printf("  net.inet.ip.forwarding=1: %s\n",
@@ -3759,6 +3838,7 @@ main(int argc, char **argv, char **envp)
 	 */
 	printf("\n-- the shared system group containers --\n");
 	repair_system_groups();
+	vayu_f39_prepare_replay_cc();
 	repair_system_data_containers_f38();
 	test_files();
 	test_writable();
@@ -3822,6 +3902,59 @@ main(int argc, char **argv, char **envp)
 						if (mp > 0) { int mst2 = 0; (void)wait4(mp, &mst2, 0, NULL); }
 					}
 				}
+			}
+		}
+	}
+	/* f40 N06: Reversible MobileGestalt WOW unlocks BEFORE launchd starts (ZERO libhakios interpose;
+	 * all default 0; AOD NEVER auto-enabled by vayu_wow_gestalt=1; NEVER sets RingerButtonCapability) */
+	{
+		struct vayu_wow_bootargs wargs;
+		struct vayu_wow_plan wplan;
+		struct stat wst;
+
+		memset(&wargs, 0, sizeof(wargs));
+		wargs.wow_gestalt = boot_number("vayu_wow_gestalt", 0);
+		wargs.has_island = (boot_arg("vayu_wow_island") != NULL);
+		wargs.wow_island = boot_number("vayu_wow_island", 0);
+		wargs.has_stage = (boot_arg("vayu_wow_stage") != NULL);
+		wargs.wow_stage = boot_number("vayu_wow_stage", 0);
+		wargs.wow_aod = boot_number("vayu_wow_aod", 0);
+		wargs.wow_subtype = boot_number("vayu_wow_subtype", 0);
+		wargs.wow_reset = boot_number("vayu_wow_reset", 0);
+		vayu_wow_plan_build(&wargs, &wplan);
+
+		if (wplan.restore_backup) {
+			int src = open(VAYU_WOW_MG_CACHE_BACKUP, O_RDONLY, 0);
+			if (src >= 0) {
+				int dst = open(VAYU_WOW_MG_CACHE_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+				if (dst >= 0) {
+					char rbuf[4096];
+					ssize_t rn;
+					while ((rn = read(src, rbuf, sizeof(rbuf))) > 0) {
+						(void)write(dst, rbuf, (size_t)rn);
+					}
+					close(dst);
+					printf("  wow-gestalt: vayu_wow_reset=1 restored clean MobileGestalt cache\n");
+				}
+				close(src);
+			} else {
+				printf("  wow-gestalt: vayu_wow_reset=1: no .sweet-orig backup found\n");
+			}
+		} else if (wplan.action_count > 0U && vayu_wow_plan_verify(&wplan) &&
+		    stat(VAYU_WOW_MGTOOL_PATH, &wst) == 0) {
+			printf("\n-- MobileGestalt WOW unlocks (island=%d subtype=%d stage=%d aod=%d) --\n",
+			    wplan.island_enabled ? 1 : 0, wplan.subtype,
+			    wplan.stage_enabled ? 1 : 0, wplan.aod_enabled ? 1 : 0);
+			for (size_t wi = 0U; wi < wplan.action_count; wi++) {
+				const struct vayu_wow_action *wa = &wplan.actions[wi];
+				if (vayu_wow_key_is_forbidden(wa->key, wa->hash)) {
+					continue;
+				}
+				char *const a[] = { VAYU_WOW_MGTOOL_PATH, (char *)wa->op, (char *)wa->key, (char *)wa->value, NULL };
+				char *const e[] = { "PATH=/usr/bin:/bin", NULL };
+				pid_t mp = fork();
+				if (mp == 0) { execve(a[0], a, e); _exit(127); }
+				if (mp > 0) { int mst2 = 0; (void)wait4(mp, &mst2, 0, NULL); }
 			}
 		}
 	}

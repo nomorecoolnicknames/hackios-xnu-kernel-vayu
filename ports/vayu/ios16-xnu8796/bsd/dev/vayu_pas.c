@@ -2781,6 +2781,7 @@ glink_put(struct vayu_glink *g, const void *first, uint32_t first_length, const 
 	}
 	settle();
 	vayu_smem_poke(g->descriptor + GLINK_OUR_HEAD, (head + padded) % g->ours_size);
+	__atomic_add_fetch(&g->tx_seq, 1, __ATOMIC_RELEASE);
 	settle();
 	vayu_apcs_ring(g->apcs_glink);
 	g->said++;
@@ -3114,18 +3115,44 @@ vayu_glink_send(struct vayu_glink *g, struct vayu_glink_channel *channel, const 
 }
 
 /* The edge's thread: every millisecond its SMP2P item and its queue looked at; what arrived handed to the channels' inputs. */
+extern bool vayu_cpufreq_display_is_off(void);
+static int32_t glink_idle_ms_arg = -1;
+
 static void
 glink_thread(void *parameter, __unused wait_result_t result)
 {
 	struct vayu_glink *g = parameter;
-	struct smp2p last;
+	struct smp2p last, prev;
 	bool gave_up = false;
+	uint32_t idle_passes = 0;
+	uint32_t last_tx = __atomic_load_n(&g->tx_seq, __ATOMIC_ACQUIRE);
 
+	if (glink_idle_ms_arg < 0) {
+		uint32_t v = 0, f37 = 0, pwr = 0;
+		if ((PE_parse_boot_argn("vayu_f37", &f37, sizeof(f37)) && f37 != 0) ||
+		    (PE_parse_boot_argn("vayu_i16_power_save", &pwr, sizeof(pwr)) && pwr != 0)) v = 10;
+		PE_parse_boot_argn("vayu_glink_idle_ms", &v, sizeof(v));
+		if (v > 50) v = 50;
+		glink_idle_ms_arg = (int32_t)v;
+	}
 	bzero(&last, sizeof(last));
 	their_words(g->rp, &last);
 	while (g->thread_wanted) {
-		sleep_us(1000);
+		uint32_t us = 1000;
+		if (glink_idle_ms_arg > 1 && idle_passes >= 100 && now_us() >= 90ULL * 1000000ULL) {
+			uint32_t ms = (uint32_t)glink_idle_ms_arg;
+			if (vayu_cpufreq_display_is_off() && ms < 25) ms = 25;
+			us = ms * 1000u;
+		}
+		sleep_us(us);
+		prev = last;
 		smp2p_poll(g->rp, &last, &gave_up);
+		bool active = (memcmp(&prev, &last, sizeof(last)) != 0);
+		uint32_t cur_tx = __atomic_load_n(&g->tx_seq, __ATOMIC_ACQUIRE);
+		if (cur_tx != last_tx) {
+			last_tx = cur_tx;
+			active = true;
+		}
 		for (;;) {
 			struct vayu_glink_packet *packet = NULL;
 			struct vayu_glink_channel *from = NULL;
@@ -3145,6 +3172,7 @@ glink_thread(void *parameter, __unused wait_result_t result)
 			if (packet == NULL) {
 				break;
 			}
+			active = true;
 			if (from->input != NULL) {
 				from->input(from->context, packet->data, packet->length);
 			}
@@ -3152,6 +3180,11 @@ glink_thread(void *parameter, __unused wait_result_t result)
 		}
 		if (g->tick != NULL) {
 			g->tick(g->tick_context);
+		}
+		if (active) {
+			idle_passes = 0;
+		} else if (idle_passes < 1000) {
+			idle_passes++;
 		}
 	}
 	g->thread_runs = false;

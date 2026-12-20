@@ -127,6 +127,9 @@ enum {
 #define kAKSLockUnlocked        0
 #define kAKSLockLocked          1
 #define kAKSLockDisabled        3
+/* f41-03: kAKSLockBioUnlocked */
+#define kAKSLockBioUnlocked     7
+#define kAKSBioUnlockTTLNs      (15ULL * NSEC_PER_SEC)
 
 /* answers that MobileKeyBag turns into its own codes: NotReadable is -3 (a wrong passcode), NotPermitted -2 */
 #define kAKSWrongPasscode       kIOReturnNotReadable
@@ -188,6 +191,9 @@ static struct {
 	bool     locked;
 	bool     unlockedOnce;                  /* since boot */
 	uint64_t blockedUntilUptime;            /* uptime, ns; 0: no delay */
+	/* f41-03: bioUnlocked fields */
+	bool     bioUnlocked;                   /* transient sls=7 awaiting nil-passcode confirm */
+	uint64_t bioUnlockedUntilUptime;        /* uptime, ns; 0: inactive */
 } gKS;
 
 static uint64_t
@@ -458,6 +464,28 @@ bioUnlockEnabled(void)
 	return PE_parse_boot_argn("vayu_bio_unlock", &on, sizeof(on)) && on != 0;
 }
 
+/* f41-03: bioUnlockF41Enabled */
+static bool
+bioUnlockF41Enabled(void)
+{
+	uint32_t on = 0;
+	return PE_parse_boot_argn("vayu_bio_unlock_f41", &on, sizeof(on)) && on != 0;
+}
+
+static bool
+bioUnlockedActive(void)
+{
+	if (!bioUnlockF41Enabled() || !gKS.record.hasPasscode || gKS.locked || !gKS.bioUnlocked) {
+		return false;
+	}
+	if (gKS.bioUnlockedUntilUptime == 0 || uptimeNanoseconds() >= gKS.bioUnlockedUntilUptime) {
+		gKS.bioUnlocked = false;
+		gKS.bioUnlockedUntilUptime = 0;
+		return false;
+	}
+	return true;
+}
+
 /* The first call of the boot: read the record (with the key store's lock held). */
 static void
 load(void)
@@ -539,7 +567,13 @@ load(void)
 		if ((PE_parse_boot_argn("vayu_f37", &f37, sizeof(f37)) && f37 != 0) ||
 		    (PE_parse_boot_argn("vayu_f38", &f38, sizeof(f38)) && f38 != 0)) bioBfuOk = 1;
 		PE_parse_boot_argn("vayu_bio_bfu_ok", &bioBfuOk, sizeof(bioBfuOk));
-		gKS.unlockedOnce = (bioBfuOk != 0 && bioUnlockEnabled());
+		/* f41-03: load bioBfuOk */
+		if (bioUnlockF41Enabled()) {
+			uint32_t bfuOverride = 1;
+			PE_parse_boot_argn("vayu_bio_bfu_ok", &bfuOverride, sizeof(bfuOverride));
+			if (bfuOverride != 0) bioBfuOk = 1;
+		}
+		gKS.unlockedOnce = (bioBfuOk != 0 && (bioUnlockEnabled() || bioUnlockF41Enabled()));
 		if (gKS.unlockedOnce) {
 			gAKSNotifyState = true;
 		}
@@ -587,6 +621,22 @@ lockState(void)
 	return gKS.locked ? kAKSLockLocked : kAKSLockUnlocked;
 }
 
+/* f41-03: lockStateExtended */
+static uint32_t
+lockStateExtended(void)
+{
+	if (!gKS.record.hasPasscode) {
+		return kAKSLockDisabled;
+	}
+	if (gKS.locked) {
+		return kAKSLockLocked;
+	}
+	if (bioUnlockedActive()) {
+		return kAKSLockBioUnlocked;
+	}
+	return kAKSLockUnlocked;
+}
+
 /* A passcode try. *changed says whether the lock state changed, *first whether this is the first unlock. */
 static IOReturn
 tryPasscode(const uint8_t * passcode, size_t length, bool unlock, bool * changed, bool * first)
@@ -600,8 +650,20 @@ tryPasscode(const uint8_t * passcode, size_t length, bool unlock, bool * changed
 	if (secondsBlocked() > 0) {
 		return kAKSBlocked;
 	}
-	if (length == 0 || !gKS.kdfGood) {
+	/* f41-03: nil-passcode bio unlock promotion */
+	if (length == 0) {
+		if (unlock && bioUnlockedActive()) {
+			gKS.bioUnlocked = false;
+			gKS.bioUnlockedUntilUptime = 0;
+			gAKSNotifyState = true;
+			*changed = true;
+			printf("MiniAppleKeyStore: f41 nil-passcode confirmation promoted BioUnlocked(7) -> Unlocked(0)\n");
+			return kIOReturnSuccess;
+		}
 		return kAKSWrongPasscode;                        /* not counted: nothing was tried */
+	}
+	if (!gKS.kdfGood) {
+		return kAKSWrongPasscode;
 	}
 	pbkdf2(passcode, length, gKS.record.salt, sizeof(gKS.record.salt), gKS.record.iterations, derived, sizeof(derived));
 	good = sameBytes(derived, gKS.record.verifier, sizeof(derived));
@@ -627,6 +689,12 @@ tryPasscode(const uint8_t * passcode, size_t length, bool unlock, bool * changed
 		*changed = true;
 	}
 	if (unlock) {
+		/* f41-03: clear bioUnlocked on passcode unlock */
+		if (gKS.bioUnlocked) {
+			gKS.bioUnlocked = false;
+			gKS.bioUnlockedUntilUptime = 0;
+			*changed = true;
+		}
 		if (gKS.locked) {
 			gKS.locked = false;
 			*changed = true;
@@ -690,6 +758,9 @@ changeSecret(const uint8_t * oldSecret, size_t oldLength, const uint8_t * newSec
 	IODelete(next, HKRecord, 1);
 	gKS.blockedUntilUptime = 0;
 	gKS.locked = false;
+	/* f41-03: clear bioUnlocked on changeSecret */
+	gKS.bioUnlocked = false;
+	gKS.bioUnlockedUntilUptime = 0;
 	if (!gKS.unlockedOnce) {
 		gKS.unlockedOnce = true;
 		*first = true;
@@ -766,8 +837,9 @@ derSet(uint8_t * buf, size_t length)
 }
 
 /* The answer to "device state" (sls is the lock state, ss the flags, sb the seconds of delay left, sfa the failed attempts). */
+/* f41-03: deviceStateEx */
 static size_t
-deviceState(uint8_t * buf)
+deviceStateEx(uint8_t * buf, bool extended)
 {
 	size_t length = 4;
 
@@ -777,10 +849,16 @@ deviceState(uint8_t * buf)
 	length = derPut(buf, length, "sas", 0);
 	length = derPut(buf, length, "sfa", gKS.record.hasPasscode ? gKS.record.failedAttempts : 0);
 	length = derPut(buf, length, "sgs", 0);
-	length = derPut(buf, length, "sls", lockState());
+	length = derPut(buf, length, "sls", extended ? lockStateExtended() : lockState());
 	length = derPut(buf, length, "sgpe", gKS.record.hasPasscode && gKS.record.gracePeriod != 0);
 	length = derPut(buf, length, "srcd", 0);
 	return derSet(buf, length);
+}
+
+static size_t
+deviceState(uint8_t * buf)
+{
+	return deviceStateEx(buf, false);
 }
 
 static size_t
@@ -1161,6 +1239,12 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 	case kAKSLockDevice:
 	case kAKSLockDeviceNow:
 		/* at once, whatever the grace period (see the head of this file) */
+		/* f41-03: clear bioUnlocked on lock */
+		if (gKS.bioUnlocked) {
+			gKS.bioUnlocked = false;
+			gKS.bioUnlockedUntilUptime = 0;
+			changed = true;
+		}
 		if (gKS.record.hasPasscode && !gKS.locked) {
 			char procname[32] = "?";
 
@@ -1239,9 +1323,13 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		ret = kIOReturnSuccess;
 		break;
 
+	/* f41-03: split kAKSGetExtendedState */
 	case kAKSGetDeviceState:
+		ret = answer(args, der, deviceStateEx(der, false));
+		break;
+
 	case kAKSGetExtendedState:
-		ret = answer(args, der, deviceState(der));
+		ret = answer(args, der, deviceStateEx(der, true));
 		break;
 
 	case kAKSGetConfiguration:
@@ -1396,8 +1484,9 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		 * read and the lock screen stayed.  Nothing is invented here -- no match, no call, no
 		 * unlock, and the state is re-read from gKS, which the biometric path never writes.
 		 */
+		/* F42_09_AKS_NOPASS_F41: accept vayu_bio_unlock_f41=1 in no-passcode mode too */
 		if (!passcodeEnabled()) {
-			if (bioUnlockEnabled() && !gKS.record.hasPasscode) {
+			if ((bioUnlockEnabled() || bioUnlockF41Enabled()) && !gKS.record.hasPasscode) {
 				ret = kIOReturnSuccess;
 			} else {
 				ret = kIOReturnUnsupported;
@@ -1422,8 +1511,15 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		}
 		if (gKS.locked) {
 			gKS.locked = false;
+			/* f41-03: set bioUnlocked (sls=7) */
+			if (bioUnlockF41Enabled()) {
+				gKS.bioUnlocked = true;
+				gKS.bioUnlockedUntilUptime = uptimeNanoseconds() + kAKSBioUnlockTTLNs;
+				printf("MiniAppleKeyStore: unlocked by biometric (pid %d, f41 sls=7 BioUnlocked 15s)\n", proc_selfpid());
+			} else {
+				printf("MiniAppleKeyStore: unlocked by biometric (pid %d)\n", proc_selfpid());
+			}
 			changed = true;
-			printf("MiniAppleKeyStore: unlocked by biometric (pid %d)\n", proc_selfpid());
 		}
 		if (!gKS.unlockedOnce) {
 			gKS.unlockedOnce = true;

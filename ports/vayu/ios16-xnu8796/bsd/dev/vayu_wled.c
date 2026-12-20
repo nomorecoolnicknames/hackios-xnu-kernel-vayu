@@ -62,6 +62,7 @@
 #include <sys/hakios.input.h>
 #include <sys/systm.h>
 #include <sys/vayu_wled.h>
+#include <sys/vayu_wow_gestalt.h>
 #include <sys/vayu_display_power.h>
 #include <sys/vayu_ssc.h>
 
@@ -260,6 +261,9 @@ static uint8_t saved_mod_en;                            /* control 0x46 as found
 static bool use_b;                                      /* the modulator in use: B, else A */
 static bool brightness_ok;                              /* the strings agree on one enabled modulator */
 static uint32_t max_level = 0xfff;                      /* 12 bits, or 0x7fff with a 15-bit width */
+static bool g_wow_aod_enabled;                          /* f40 N06: vayu_wow_aod=1 (default 0) */
+static bool g_aod_active;                               /* f40 N06: IPS LCD AOD low-bright active */
+static uint32_t g_aod_permille = VAYU_WLED_AOD_PERMILLE_DEFAULT;
 
 static void
 give_up(const char *why)
@@ -350,7 +354,11 @@ vayu_wled_power(bool on)
 		return false;
 	}
 	if (on) {
+		g_aod_active = false;
 		vayu_display_power_wake();      /* (display_off_intf=1: the panel's stream back before the light) */
+	} else if (g_wow_aod_enabled && g_aod_active) {
+		/* f40 N06: Safe IPS LCD AOD floor -- dim instead of cutting WLED when AOD is active */
+		return vayu_wled_brightness(g_aod_permille);
 	}
 	lck_mtx_lock(&wled_lock);
 	known = spmi_read(&ctrl, 0x46, &was, 1) == NULL;
@@ -382,9 +390,16 @@ vayu_wled_brightness(uint32_t permille)
 	if (!os_atomic_load(&writes_ok, acquire) || !brightness_ok) {
 		return false;
 	}
-	permille = permille < 1 ? 1 : permille > 1000 ? 1000 : permille;
-	value = max_level * permille / 1000;
-	value = value < 1 ? 1 : value;
+	if (g_wow_aod_enabled && g_aod_active) {
+		struct vayu_wled_aod_result aod_r = vayu_wled_aod_clamp(permille,
+		    g_wow_aod_enabled, g_aod_active, g_aod_permille, max_level);
+		permille = aod_r.clamped_permille;
+		value = aod_r.hw_value;
+	} else {
+		permille = permille < 1 ? 1 : permille > 1000 ? 1000 : permille;
+		value = max_level * permille / 1000;
+		value = value < 1 ? 1 : value;
+	}
 	lck_mtx_lock(&wled_lock);
 	/* wled5_set_brightness (l.272-290), then wled5_mod_sync_toggle (l.350-370) */
 	done = put(&sink, lsb, (uint8_t)(value & 0xff)) && put(&sink, (uint8_t)(lsb + 1), (uint8_t)(value >> 8)) &&
@@ -400,6 +415,20 @@ vayu_wled_brightness(uint32_t permille)
 		said++;
 	}
 	return done;
+}
+
+bool
+vayu_wled_set_aod(bool active)
+{
+	if (!g_wow_aod_enabled) {
+		g_aod_active = false;
+		return false;
+	}
+	g_aod_active = active;
+	if (active) {
+		return vayu_wled_brightness(g_aod_permille);
+	}
+	return true;
 }
 
 /* ---- the curve (boot-args vayu_sensors_real=1 and vayu_autobright=1) ------------------------------------ */
@@ -668,6 +697,16 @@ vayu_wled_thread(void *parameter, __unused wait_result_t result)
 	os_atomic_store(&hakios_display_brightness, vayu_wled_brightness, release);
 	os_atomic_store(&hakios_display_power, vayu_wled_power, release);
 	printf("vayu-wled: writes allowed (module on/off when iOS turns the display off/on, brightness)\n");
+	{
+		uint32_t wow_aod = 0, aod_pm = 0;
+		if (PE_parse_boot_argn("vayu_wow_aod", &wow_aod, sizeof(wow_aod)) && wow_aod != 0) {
+			g_wow_aod_enabled = true;
+			PE_parse_boot_argn("vayu_aod_permille", &aod_pm, sizeof(aod_pm));
+			g_aod_permille = vayu_wled_aod_sanitize_permille(aod_pm);
+			printf("vayu-wled: wow_aod=1: IPS LCD AOD floor %u permille (bounded 5..50)\n",
+			    g_aod_permille);
+		}
+	}
 	PE_parse_boot_argn("vayu_wled_level", &start_level, sizeof(start_level));
 	if (start_level != 0) {
 		vayu_wled_brightness(start_level);

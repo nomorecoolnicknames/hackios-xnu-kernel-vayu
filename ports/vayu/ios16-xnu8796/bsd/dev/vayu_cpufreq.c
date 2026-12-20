@@ -521,9 +521,11 @@ raise_l3(bool dry)
 		tell("cpufreq: vayu: L3: read-only: would take row %u (%u MHz)\n", top.index, top.khz / 1000);
 		return;
 	}
-	uint32_t l3_low = 0, f37 = 0;
+	/* f41-04: l3_low via vayu_i16_power_save */
+	uint32_t l3_low = 0, f37 = 0, pwr = 0;
 	uint32_t l3_rest = state;
-	if (PE_parse_boot_argn("vayu_f37", &f37, sizeof(f37)) && f37 != 0) l3_low = 1;
+	if ((PE_parse_boot_argn("vayu_f37", &f37, sizeof(f37)) && f37 != 0) ||
+	    (PE_parse_boot_argn("vayu_i16_power_save", &pwr, sizeof(pwr)) && pwr != 0)) l3_low = 1;
 	PE_parse_boot_argn("vayu_l3_low", &l3_low, sizeof(l3_low));
 	if (l3_low != 0) {
 		uint32_t l3_row[3], l3_khz[3];
@@ -777,8 +779,10 @@ vote_bandwidth(bool dry)
 	tell("cpufreq: vayu: ddr: bandwidth vote %u on MC0/SH0 + ACV 0x8: %s\n", vote, done ? "done" : "NO ANSWER");
 	tell("cpufreq: vayu: ddr: CMD_STATUS %#x %#x %#x\n", status[0], status[1], status[2]);
 	if (done) {
-		uint32_t off_vote = 0, f37 = 0;
-		if (PE_parse_boot_argn("vayu_f37", &f37, sizeof(f37)) && f37 != 0) off_vote = 4096;
+		/* f41-04: ddr_off_vote via vayu_i16_power_save */
+		uint32_t off_vote = 0, f37 = 0, pwr = 0;
+		if ((PE_parse_boot_argn("vayu_f37", &f37, sizeof(f37)) && f37 != 0) ||
+		    (PE_parse_boot_argn("vayu_i16_power_save", &pwr, sizeof(pwr)) && pwr != 0)) off_vote = 4096;
 		PE_parse_boot_argn("vayu_ddr_off_vote", &off_vote, sizeof(off_vote));
 		if (off_vote > 0 && off_vote < vote) {
 			ddr_dyn.tcs = tcs;
@@ -898,6 +902,7 @@ static struct {
 	bool sensors;                           /* vayu_thermal: the TSENS/PMIC side is on */
 	bool sdp_hold;                          /* charging from a PC port (SDP, 500 mA) with the battery low: level 2 */
 	uint32_t sdp_on, sdp_below;             /* vayu_sdp_slow (default 1), vayu_sdp_below (default 50 %) */
+	uint32_t sdp_cam_exempt, sdp_batt_pct;  /* f41_02_sdp_cam: vayu_sdp_cam_exempt=1 / vayu_cam_05x_f41=1 (floor 15%) */
 	volatile bool stopped;                  /* set by vayu_cpufreq_quiesce(): no more writes */
 } thermal;
 
@@ -1155,7 +1160,9 @@ effective_level(uint32_t domain)
 {
 	uint32_t level = thermal.level;
 
-	if (thermal.sdp_hold || (governor.screen_hold && !cam_hold_active())) {
+	/* f41_02_sdp_eff: exempt active camera from 300 MHz SDP clamp when battery >= 15% */
+	if ((thermal.sdp_hold && !(thermal.sdp_cam_exempt && cam_hold_active() && thermal.sdp_batt_pct >= 15u)) ||
+	    (governor.screen_hold && !cam_hold_active())) {
 		level = 2;
 	}
 	return governor.level[domain] > level ? governor.level[domain] : level;
@@ -1740,6 +1747,7 @@ sdp_check(void)
 	plugged = (usbin & 0x10) != 0;
 	sdp = (apsd & 0x01) != 0;
 	percent = (soc[0] * 100u + 127) / 255;
+	thermal.sdp_batt_pct = percent; /* f41_02_sdp_pct */
 	if (!held && plugged && sdp && percent < thermal.sdp_below) {
 		thermal.sdp_hold = true;
 	} else if (held && (!plugged || !sdp || percent >= thermal.sdp_below + 5)) {
@@ -1943,9 +1951,14 @@ governor_power_init(void)
 		}
 	}
 	{
-		uint32_t f37 = 0;
+		/* f41-04: touch boost pct/uf via vayu_i16_power_save */
+		uint32_t f37 = 0, pwr = 0;
 		if (PE_parse_boot_argn("vayu_f37", &f37, sizeof(f37)) && f37 != 0) {
 			pct = 80;
+			uf = 0;
+		}
+		if (PE_parse_boot_argn("vayu_i16_power_save", &pwr, sizeof(pwr)) && pwr != 0) {
+			pct = 75;
 			uf = 0;
 		}
 	}
@@ -2040,9 +2053,13 @@ vayu_thermal_init(bool monitor)
 	}
 	PE_parse_boot_argn("cpufreq_touch_boost", &boost, sizeof(boost));
 	{
-		uint32_t f37 = 0;
+		/* f41-04: touch boost ms via vayu_i16_power_save */
+		uint32_t f37 = 0, pwr = 0;
 		if (PE_parse_boot_argn("vayu_f37", &f37, sizeof(f37)) && f37 != 0) {
 			boost_ms = 350;
+		}
+		if (PE_parse_boot_argn("vayu_i16_power_save", &pwr, sizeof(pwr)) && pwr != 0) {
+			boost_ms = 300;
 		}
 	}
 	PE_parse_boot_argn("cpufreq_touch_boost_ms", &boost_ms, sizeof(boost_ms));
@@ -2074,6 +2091,15 @@ vayu_thermal_init(bool monitor)
 	thermal.sdp_below = 50;
 	PE_parse_boot_argn("vayu_sdp_slow", &thermal.sdp_on, sizeof(thermal.sdp_on));
 	PE_parse_boot_argn("vayu_sdp_below", &thermal.sdp_below, sizeof(thermal.sdp_below));
+	{ /* f41_02_sdp_parse */
+		uint32_t f41_on = 0;
+		thermal.sdp_cam_exempt = 0;
+		thermal.sdp_batt_pct = 100;
+		if (PE_parse_boot_argn("vayu_cam_05x_f41", &f41_on, sizeof(f41_on)) && f41_on != 0) {
+			thermal.sdp_cam_exempt = 1;
+		}
+		PE_parse_boot_argn("vayu_sdp_cam_exempt", &thermal.sdp_cam_exempt, sizeof(thermal.sdp_cam_exempt));
+	}
 	thermal.sdp_below = thermal.sdp_below > 95 ? 95 : thermal.sdp_below;
 	if (monitor) {
 		thermal.sdp_on = 0;

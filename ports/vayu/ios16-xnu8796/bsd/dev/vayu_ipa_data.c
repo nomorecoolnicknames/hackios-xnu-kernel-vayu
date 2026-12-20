@@ -123,6 +123,7 @@
 #include <kern/cpu_number.h>
 #include <kern/locks.h>
 #include <kern/thread.h>
+#include <sys/vayu_f42_03_logic.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
@@ -2148,9 +2149,14 @@ out:
 	return accepted;
 }
 
+extern bool vayu_cpufreq_display_is_off(void);
+static volatile uint32_t ipa_tx_seq;
+static int32_t ipa_idle_ms_arg = -1;
+
 bool
 vayu_ipa_data_transmit(uint8_t mux, const void *packet, size_t length)
 {
+	__atomic_add_fetch(&ipa_tx_seq, 1, __ATOMIC_RELEASE);
 	return ipa_transmit(mux, packet, length, NULL, 0, NULL);
 }
 
@@ -2270,15 +2276,39 @@ receive_qmap(struct channel *ch,const uint8_t *buffer,uint32_t length,uint32_t c
 static void
 ipa_data_thread(void *argument __unused, wait_result_t wait __unused)
 {
+	uint32_t idle_passes = 0;
+	uint32_t last_tx = __atomic_load_n(&ipa_tx_seq, __ATOMIC_ACQUIRE);
+
+	if (ipa_idle_ms_arg < 0) {
+		uint32_t v = 0, f37 = 0, pwr = 0;
+		if ((PE_parse_boot_argn("vayu_f37", &f37, sizeof(f37)) && f37 != 0) ||
+		    (PE_parse_boot_argn("vayu_i16_power_save", &pwr, sizeof(pwr)) && pwr != 0)) v = 20;
+		PE_parse_boot_argn("vayu_ipa_idle_ms", &v, sizeof(v));
+		if (v > 50) v = 50;
+		ipa_idle_ms_arg = (int32_t)v;
+	}
 	while (!stopping) {
+		unsigned ev = 0;
 		if (ready) {
 			lck_mtx_lock(&ipa_data_lock);
-			channel_events(WAN_RX, receive_event, NULL);
-			channel_events(LAN_RX, receive_event, NULL);
-			channel_events(WAN_TX, transmit_event, NULL);
+			ev += channel_events(WAN_RX, receive_event, NULL);
+			ev += channel_events(LAN_RX, receive_event, NULL);
+			ev += channel_events(WAN_TX, transmit_event, NULL);
 			lck_mtx_unlock(&ipa_data_lock);
 		}
-		delay_for_interval(2, NSEC_PER_MSEC);
+		uint32_t cur_tx = __atomic_load_n(&ipa_tx_seq, __ATOMIC_ACQUIRE);
+		if (ev != 0 || cur_tx != last_tx) {
+			last_tx = cur_tx;
+			idle_passes = 0;
+		} else if (idle_passes < 1000) {
+			idle_passes++;
+		}
+		uint32_t ms = 2;
+		if (ipa_idle_ms_arg > 2 && idle_passes >= 25) {
+			ms = (uint32_t)ipa_idle_ms_arg;
+			if (vayu_cpufreq_display_is_off() && ms < 50) ms = 50;
+		}
+		delay_for_interval(ms, NSEC_PER_MSEC);
 	}
 	thread_running = false;
 	thread_terminate(current_thread());
@@ -2421,11 +2451,16 @@ vayu_ipa_data_prepare(void)
 		tx_diag_say("ipa-txdiag: vayu_ipa_tx_diag=1 [cell171] read-only; snapshots<=32 events<=64 MAP<=16, payload/IP addresses redacted\n");
 	}
 	PE_parse_boot_argn("vayu_ipa_flt_diag", &flt_diag, sizeof(flt_diag));
-	PE_parse_boot_argn("vayu_ipa_flt_lift", &flt_lift, sizeof(flt_lift));
-	if (flt_lift > 1) flt_lift = 0;
-	if (flt_lift) {
-		say("vayu-ipa-data: vayu_ipa_flt_lift=1: a modem filter request this AP cannot answer is "
-		    "counted and said, and it no longer closes the data path\n");
+	{
+		uint32_t cell_failover_f42 = 0, flt_lift_raw = 0;
+		bool has_flt_lift = PE_parse_boot_argn("vayu_ipa_flt_lift", &flt_lift_raw, sizeof(flt_lift_raw));
+		(void)PE_parse_boot_argn("vayu_cell_failover", &cell_failover_f42, sizeof(cell_failover_f42));
+		flt_lift = vayu_f42_ipa_resolve_flt_lift(cell_failover_f42, has_flt_lift, flt_lift_raw);
+		if (flt_lift != 0) {
+			say("vayu-ipa-data: vayu_ipa_flt_lift=1%s: a modem filter request this AP cannot answer is "
+			    "counted and said, and it no longer closes the data path\n",
+			    (!has_flt_lift && cell_failover_f42 != 0) ? " (via vayu_cell_failover=1)" : "");
+		}
 	}
 	if (flt_diag > 1) flt_diag = 0;
 	if (flt_diag) {
@@ -2596,7 +2631,15 @@ vayu_ipa_data_prepare(void)
 		return true;
 	}
 	ready = true;
-	say("vayu-ipa-data: GSI/tables READY; runtime modem filter rules still fail closed; no internet claim\n");
+	{
+		uint32_t qmi_fa = 0, qmi_va = 0;
+		char ipa_banner[256];
+		if (PE_parse_boot_argn("vayu_ipa_filter_accept", &qmi_fa, sizeof(qmi_fa)) && qmi_fa > 1) qmi_fa = 0;
+		if (PE_parse_boot_argn("vayu_ipa_qmi_vendor_acks", &qmi_va, sizeof(qmi_va)) && qmi_va > 1) qmi_va = 0;
+		(void)vayu_f42_ipa_format_banner(qmi_fa == 1, qmi_va == 1, flt_lift == 1, filter_failed,
+		    ipa_banner, sizeof(ipa_banner));
+		say("%s", ipa_banner);
+	}
 	say("vayu-data: S2 GSI CHANNELS: OK 4 channels (cmd ch4/EP5, lan-rx ch5/EP10, wan-tx ch3/EP2, "
 	    "wan-rx ch6/EP11), event rings, tables read back\n");
 	return true;
@@ -2644,7 +2687,7 @@ vayu_ipa_data_ready(void)
 void
 vayu_ipa_data_filter_error(void)
 {
-	if (flt_lift == 1) {
+	if (!vayu_f42_ipa_filter_error_should_poison(flt_lift)) {
 		/* The request is one this AP cannot answer; saying so every time would flood the log,
 		 * so the first one and every 32nd afterwards. Nothing else changes: no register, no
 		 * table, no memory, and the frame path keeps the gate it had. */

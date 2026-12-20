@@ -62,7 +62,9 @@
 #include <stdbool.h>
 #include <sys/hakios.input.h>
 #include <sys/systm.h>
+#include <sys/sysctl.h> /* F41_08_MAC13_DP_INCLUDES */
 #include <sys/vayu_display_power.h>
+#include <sys/vayu_mac_pocket_display.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void IOSleep(unsigned int milliseconds);
@@ -276,3 +278,30 @@ vayu_display_is_off(void)
 {
 	return os_atomic_load(&display_off, relaxed);
 }
+
+/* F41_08_MAC13_DP_SYSCTL: opt-in read-only SM8150 DP Alt-Mode diagnostic (default 0; 0 MMIO reads on vayu) */
+static int
+sysctl_vayu_dp_altmode SYSCTL_HANDLER_ARGS
+{
+	uint32_t on = 0;
+	vayu_dp_probe_cfg_t cfg;
+	vayu_dp_probe_result_t res;
+
+	(void)oidp;
+	(void)arg1;
+	(void)arg2;
+	if (req->newptr != USER_ADDR_NULL) {
+		return EPERM;
+	}
+	memset(&cfg, 0, sizeof(cfg));
+	cfg.enabled = (PE_parse_boot_argn("vayu_dp_altmode", &on, sizeof(on)) && on == 1u);
+	cfg.board_wired = 0u; /* POCO X3 Pro vayu Type-C is USB 2.0 HS only -> 0 MMIO reads */
+	cfg.clk_off_bit = 1u;
+	vayu_dp_probe_safe(&cfg, &res);
+	return SYSCTL_OUT(req, res.diag, strlen(res.diag) + 1u);
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, vayu_dp_altmode,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_vayu_dp_altmode, "A",
+    "HakiOS vayu safe read-only SM8150 DP Alt-Mode probe (opt-in vayu_dp_altmode=1)");

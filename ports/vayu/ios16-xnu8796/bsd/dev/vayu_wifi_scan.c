@@ -52,6 +52,8 @@
 #include <sys/vayu_wifi_scan.h>
 #include <sys/vayu_wifi_htc_connect.h>
 #include <sys/vayu_wifi_smmu.h>
+#include <sys/vayu_i16_net_f39_logic.h>
+#include <sys/vayu_street_net_power_logic.h>
 
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
 extern uint64_t kvtophys(vm_offset_t va);
@@ -218,7 +220,15 @@ static vm_offset_t tx_pool_va;
 static uint64_t tx_busy[TX_WORDS];      /* W25p: 256 slots, four words */
 static uint32_t tx_inflight_max = TX_SLOTS;     /* min(slots, CE4 source ring entries - 2) */
 static uint32_t tx_sent, tx_done, tx_fail;
-static uint32_t tx_status[8];           /* completions by the firmware's status nibble */
+static volatile uint32_t tx_consec_fail;
+static bool scan_roam_fix;
+static bool scan_f39_tx_vdev_fix;       /* f39 M08 Fix 3: isolate en0 STA tx_consec_fail */
+static uint8_t tx_slot_vdev[TX_SLOTS];
+static uint8_t tx_slot_skip_sta_fail[TX_SLOTS];
+static bool scan_f41_wifi_linkloss;     /* f41-04 (vayu_wifi_linkloss=1): unicast-only TX liveness */
+static uint8_t tx_slot_sta_unicast[TX_SLOTS];
+static uint32_t tx_status[8];
+extern void vayu_sta_note_tx_ok(void);           /* completions by the firmware's status nibble */
 /* W25n: why a frame was not sent (the numbers the 10 s line prints). */
 static uint32_t tx_drop_noslot, tx_drop_send, tx_drop_len, tx_drop_pool;
 /* W25j: every data frame gets a fresh 802.11 sequence number.  The AP's duplicate cache holds
@@ -302,6 +312,26 @@ vayu_scan_reset(int (*log)(const char *format, ...))
 	zero(&sc, (uint32_t)sizeof(sc));
 	slog = log;
 	PE_parse_boot_argn("vayu_wifi_scan", &mode, sizeof(mode));
+	{
+		uint32_t rf = 0, f37 = 0, ll = 0;
+		if (PE_parse_boot_argn("vayu_f37", &f37, sizeof(f37)) && f37 != 0) rf = 1;
+		if (PE_parse_boot_argn("vayu_wifi_linkloss", &ll, sizeof(ll)) && ll != 0) rf = 1;
+		PE_parse_boot_argn("vayu_wifi_roam_fix", &rf, sizeof(rf));
+		scan_roam_fix = (rf != 0);
+		scan_f41_wifi_linkloss = (ll != 0);
+		zero(tx_slot_sta_unicast, (uint32_t)sizeof(tx_slot_sta_unicast));
+		tx_consec_fail = 0;
+		zero(tx_slot_vdev, (uint32_t)sizeof(tx_slot_vdev));
+		zero(tx_slot_skip_sta_fail, (uint32_t)sizeof(tx_slot_skip_sta_fail));
+		{
+			uint32_t f38 = 0, f39 = 0, vf = 0;
+			bool has_vf;
+			PE_parse_boot_argn("vayu_f38", &f38, sizeof(f38));
+			PE_parse_boot_argn("vayu_f39_net", &f39, sizeof(f39));
+			has_vf = PE_parse_boot_argn("vayu_tx_fail_vdev_fix", &vf, sizeof(vf));
+			scan_f39_tx_vdev_fix = vayu_f39_resolve_flag(f38, f39, 0U, has_vf, vf) != 0U;
+		}
+	}
 	vayu_scan_mode = mode == 1 ? 1 : 0;
 	if (mode != 0 && slog != NULL) {
 		slog("vayu-wifi: w22: vayu_wifi_scan=%u%s: HTT rx ring + passive scan after WMI READY\n",
@@ -969,6 +999,7 @@ vayu_scan_htt_rx(const uint8_t *p, uint32_t len)
 		return;
 	}
 	if (p[0] == T2H_RX_IN_ORD_PADDR_IND && len >= 8 && sc.htt_va != 0 && sc.ring_n != 0) {
+		tx_consec_fail = 0;
 		htt_in_ord(p, len, true);
 		sc.in_ord_parsed = true;
 	}
@@ -1274,6 +1305,9 @@ vayu_scan_tx_frame_vdev(const uint8_t *f, uint32_t len, bool clear, uint32_t vde
 	 * slot stayed busy for good.  After ~64 such races every new frame found the pool full --
 	 * the log's "frames tx 92 ... 371 dropped". */
 	tx_busy[id >> 6] |= 1ULL << (id & 63);
+	tx_slot_vdev[id] = (uint8_t)(vdev & 0xffU);
+	tx_slot_skip_sta_fail[id] = vayu_f39_tx_should_skip_sta_fail(vdev, f, len) ? 1U : 0U;
+	tx_slot_sta_unicast[id] = vayu_f41_tx_is_sta_unicast(vdev, f, len) ? 1U : 0U;
 	pa = tx_pool_pa + (uint64_t)id * TX_SLOT_SIZE;
 	{
 		uint8_t *dst = (uint8_t *)(tx_pool_va + (vm_offset_t)(pa - tx_pool_pa));
@@ -1343,11 +1377,22 @@ vayu_scan_htt_tx_compl(const uint8_t *p, uint32_t len)
 {
 	uint32_t n = p[2], st = p[1] & 7U, i;
 
+	uint32_t sta_n = 0, sta_uc_n = 0;
+
 	lck_mtx_lock(&tx_lock);
 	for (i = 0; i < n && 4 + 2 * (i + 1) <= len; i++) {
 		uint32_t id = rd16(p + 4 + 2 * i);
 
 		if (id < TX_SLOTS) {
+			if (tx_slot_vdev[id] == 0U && tx_slot_skip_sta_fail[id] == 0U) {
+				sta_n++;
+				if (tx_slot_sta_unicast[id] != 0U) {
+					sta_uc_n++;
+				}
+			}
+			tx_slot_vdev[id] = 0U;
+			tx_slot_skip_sta_fail[id] = 0U;
+			tx_slot_sta_unicast[id] = 0U;
 			tx_busy[id >> 6] &= ~(1ULL << (id & 63));
 		}
 	}
@@ -1361,10 +1406,40 @@ vayu_scan_htt_tx_compl(const uint8_t *p, uint32_t len)
 	}
 	if (st != 0) {
 		tx_fail += n;
+		if (scan_f41_wifi_linkloss) {
+			tx_consec_fail += sta_uc_n;
+		} else if (scan_f39_tx_vdev_fix) {
+			tx_consec_fail += sta_n;
+		} else {
+			tx_consec_fail += n;
+		}
 		if (tx_fail <= 4 && slog != NULL) {
 			slog("vayu-wifi: W25 tx: ERROR %u completion(s) status %u\n", n, st);
 		}
+	} else if (n != 0) {
+		/* f41-04: multicast/broadcast TX status=0 must NOT refresh AP liveness outdoors */
+		if (scan_f41_wifi_linkloss) {
+			if (sta_uc_n != 0U) {
+				tx_consec_fail = 0;
+				vayu_sta_note_tx_ok();
+			}
+		} else if (!scan_f39_tx_vdev_fix || sta_n != 0U) {
+			tx_consec_fail = 0;
+			vayu_sta_note_tx_ok();
+		}
 	}
+}
+
+uint32_t
+vayu_scan_tx_consec_fail(void)
+{
+	return tx_consec_fail;
+}
+
+void
+vayu_scan_tx_consec_fail_reset(void)
+{
+	tx_consec_fail = 0;
 }
 
 
@@ -1543,6 +1618,7 @@ vayu_scan_again(const struct vayu_scan_ops *o)
 	/* The counters and the ended-ness go; the list stays, and this scan's beacons update it (an
 	 * access point that is no longer heard keeps the age of its last beacon).  A scan that fails
 	 * then leaves the last list to iOS rather than an empty one. */
+	uint64_t scan_started_ms = scan_now_ms();
 	lck_mtx_lock(&bss_lock);
 	sc.started = sc.done = false;
 	sc.done_event = sc.done_reason = 0;
@@ -1562,6 +1638,25 @@ vayu_scan_again(const struct vayu_scan_ops *o)
 		    "not completed in time", sc.started ? 1 : 0);
 	}
 	(void)o->wait(NULL, 200);
+	if (scan_roam_fix && sc.done && sc.done_event == SCAN_EV_COMPLETED) {
+		uint32_t keep = 0, pruned = 0;
+		lck_mtx_lock(&bss_lock);
+		for (i = 0; i < sc.nbss; i++) {
+			if (sc.bss[i].seen_ms >= scan_started_ms) {
+				if (keep != i) {
+					sc.bss[keep] = sc.bss[i];
+				}
+				keep++;
+			} else {
+				pruned++;
+			}
+		}
+		sc.nbss = keep;
+		lck_mtx_unlock(&bss_lock);
+		if (pruned != 0) {
+			o->log("vayu-wifi: W25r scan: pruned %u stale BSSID(s), %u fresh (roam_fix)\n", pruned, keep);
+		}
+	}
 	o->log("vayu-wifi: W25r scan: done: %u beacons, %u unique BSSIDs, end %#x reason %u\n",
 	    sc.beacons, sc.nbss, sc.done_event, sc.done_reason);
 	return sc.done && sc.done_event == SCAN_EV_COMPLETED ? 0 : -1;

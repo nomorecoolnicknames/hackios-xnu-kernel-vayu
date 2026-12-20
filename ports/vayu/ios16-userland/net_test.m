@@ -78,6 +78,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include "vayu_street_net_power_logic.h"
 #include <unistd.h>
 
 extern char **environ;
@@ -1269,18 +1270,49 @@ cell_ntp_sync_once(void)
 	return false;
 }
 
+static bool
+cell_net_wifi_sta_linked(void)
+{
+	char sta[384] = "";
+	size_t len = sizeof(sta) - 1;
+	if (sysctlbyname("kern.vayu_wifi_sta", sta, &len, NULL, 0) != 0) {
+		return true; /* fallback to SCDynamicStore if sysctl absent */
+	}
+	sta[len < sizeof(sta) ? len : sizeof(sta) - 1] = 0;
+	return strstr(sta, "state=4") != NULL;
+}
+
+static bool
+cell_net_dns_all_private(NSArray *addrs)
+{
+	if (![addrs isKindOfClass:NSArray.class] || addrs.count == 0) {
+		return false;
+	}
+	for (id item in addrs) {
+		uint32_t ip_h = 0;
+		if (![item isKindOfClass:NSString.class]) continue;
+		if (!vayu_f41_parse_ipv4_host([(NSString *)item UTF8String], &ip_h) ||
+		    !vayu_f41_ipv4_is_private(ip_h)) {
+			return false;
+		}
+	}
+	return true;
+}
+
 static void
 cell_net(void)
 {
 	static NSString *const kCellSvc = @"5EE7C0DE-0000-4000-8000-000000000002";
 	bool selftest = bootarg_is("vayu_cell_selftest=1");
 	bool ntp_en = bootarg_is("vayu_cell_ntp=1");
-	bool lte_fix = !bootarg_is("vayu_lte_fix=0") && (bootarg_is("vayu_lte_fix=1") || bootarg_is("vayu_f38=1"));
+	bool cell_failover_f41 = bootarg_is("vayu_cell_failover=1");
+	bool lte_fix = !bootarg_is("vayu_lte_fix=0") && (bootarg_is("vayu_lte_fix=1") || bootarg_is("vayu_f38=1") || cell_failover_f41);
 	bool ntp_done = false;
 	double ntp_last_try = -100.0;
 	bool selftest_done = false;
 	bool published = false;
 	bool use_rank_last = true;
+	enum vayu_f41_rank f41_rank = VAYU_F41_RANK_LAST;
 	NSString *lastSig = nil;
 	NSString *lastIf = @"pdp_ip0";
 	SCDynamicStoreRef st = NULL;
@@ -1334,7 +1366,7 @@ cell_net(void)
 				if (servers.count == 0) {
 					[servers addObjectsFromArray:@[ @"77.88.8.8", @"8.8.8.8" ]];
 				}
-				/* f38: check failover & Global/DNS BEFORE building sig so lastSig always matches published rank. */
+				/* f38/f41-04: check failover, Wi-Fi kernel link state & stale private DNS BEFORE building sig. */
 				if (published) {
 					NSDictionary *g4Now = CFBridgingRelease(SCDynamicStoreCopyValue(st, CFSTR("State:/Network/Global/IPv4")));
 					NSDictionary *en0Link = CFBridgingRelease(SCDynamicStoreCopyValue(st, CFSTR("State:/Network/Interface/en0/Link")));
@@ -1342,27 +1374,49 @@ cell_net(void)
 					NSString *primNow = [g4Now isKindOfClass:NSDictionary.class] ? g4Now[@"PrimaryInterface"] : nil;
 					BOOL en0Active = [en0Link isKindOfClass:NSDictionary.class] && [en0Link[@"Active"] boolValue];
 					BOOL en0HasIp = [en0V4 isKindOfClass:NSDictionary.class] && [en0V4[@"Addresses"] isKindOfClass:NSArray.class] && ((NSArray *)en0V4[@"Addresses"]).count > 0;
-					BOOL en0Lost = lte_fix ? (!en0Active || !en0HasIp) : !en0Active;
-					if (use_rank_last && (primNow == nil || ([primNow isEqualToString:@"en0"] && en0Lost))) {
-						printf("net_test: cell-net: failover triggered (prim=%s en0Active=%d en0HasIp=%d) -> promoting %s\n",
-						    primNow ? primNow.UTF8String : "(none)", en0Active ? 1 : 0, en0HasIp ? 1 : 0, ifbuf);
-						use_rank_last = false;
-						lastSig = nil;
-					} else if (!use_rank_last && en0Active && en0HasIp) {
-						printf("net_test: cell-net: en0 back active with IPv4 -> restoring %s PrimaryRank=Last\n", ifbuf);
-						use_rank_last = true;
-						lastSig = nil;
-					} else if (lte_fix && [primNow isEqualToString:ifname]) {
+					if (cell_failover_f41) {
 						NSDictionary *gdNow = CFBridgingRelease(SCDynamicStoreCopyValue(st, CFSTR("State:/Network/Global/DNS")));
 						NSArray *gdAddrs = [gdNow isKindOfClass:NSDictionary.class] ? gdNow[@"ServerAddresses"] : nil;
-						if (![gdAddrs isKindOfClass:NSArray.class] || gdAddrs.count == 0) {
-							printf("net_test: cell-net: Global/DNS empty while %s is primary -> republishing\n", ifbuf);
+						enum vayu_f41_prim_if pif = primNow == nil ? VAYU_F41_PRIM_NONE :
+						    [primNow isEqualToString:@"en0"] ? VAYU_F41_PRIM_EN0 :
+						    [primNow isEqualToString:@"en2"] ? VAYU_F41_PRIM_EN2 :
+						    [primNow isEqualToString:ifname] ? VAYU_F41_PRIM_PDP : VAYU_F41_PRIM_OTHER;
+						bool staUp = cell_net_wifi_sta_linked();
+						struct vayu_f41_failover_decision dec = vayu_f41_cell_failover_eval(
+						    true, f41_rank, pif, en0Active ? true : false, en0HasIp ? true : false,
+						    staUp, (uint32_t)(gdAddrs ? gdAddrs.count : 0),
+						    cell_net_dns_all_private(gdAddrs), (uint32_t)servers.count);
+						if (dec.force_republish || dec.target_rank != f41_rank) {
+							printf("net_test: cell-net: f41 failover (prim=%s en0Act=%d en0Ip=%d staUp=%d stalePrivDNS=%d) -> rank=%d\n",
+							    primNow ? primNow.UTF8String : "(none)", en0Active ? 1 : 0, en0HasIp ? 1 : 0,
+							    staUp ? 1 : 0, dec.stale_private_dns_detected ? 1 : 0, (int)dec.target_rank);
+							f41_rank = dec.target_rank;
+							use_rank_last = (f41_rank == VAYU_F41_RANK_LAST);
 							lastSig = nil;
+						}
+					} else {
+						BOOL en0Lost = lte_fix ? (!en0Active || !en0HasIp) : !en0Active;
+						if (use_rank_last && (primNow == nil || ([primNow isEqualToString:@"en0"] && en0Lost))) {
+							printf("net_test: cell-net: failover triggered (prim=%s en0Active=%d en0HasIp=%d) -> promoting %s\n",
+							    primNow ? primNow.UTF8String : "(none)", en0Active ? 1 : 0, en0HasIp ? 1 : 0, ifbuf);
+							use_rank_last = false;
+							lastSig = nil;
+						} else if (!use_rank_last && en0Active && en0HasIp) {
+							printf("net_test: cell-net: en0 back active with IPv4 -> restoring %s PrimaryRank=Last\n", ifbuf);
+							use_rank_last = true;
+							lastSig = nil;
+						} else if (lte_fix && [primNow isEqualToString:ifname]) {
+							NSDictionary *gdNow = CFBridgingRelease(SCDynamicStoreCopyValue(st, CFSTR("State:/Network/Global/DNS")));
+							NSArray *gdAddrs = [gdNow isKindOfClass:NSDictionary.class] ? gdNow[@"ServerAddresses"] : nil;
+							if (![gdAddrs isKindOfClass:NSArray.class] || gdAddrs.count == 0) {
+								printf("net_test: cell-net: Global/DNS empty while %s is primary -> republishing\n", ifbuf);
+								lastSig = nil;
+							}
 						}
 					}
 				}
-				NSString *sig = [NSString stringWithFormat:@"%@|%@|%@|%@|%@|%d",
-				    ifname, ip, mask, gw, [servers componentsJoinedByString:@","], use_rank_last ? 1 : 0];
+				NSString *sig = [NSString stringWithFormat:@"%@|%@|%@|%@|%@|%d|%d",
+				    ifname, ip, mask, gw, [servers componentsJoinedByString:@","], use_rank_last ? 1 : 0, (int)f41_rank];
 				/* Also verify configd still holds our key (handles configd restart). */
 				BOOL keyPresent = published && (CFBridgingRelease(SCDynamicStoreCopyValue(st, (__bridge CFStringRef)k4)) != nil);
 				if (!keyPresent || ![sig isEqualToString:lastSig]) {
@@ -1373,7 +1427,13 @@ cell_net(void)
 						@"InterfaceName" : ifname,
 						@"ConfigMethod"  : @"Manual",
 					}];
-					if (use_rank_last) {
+					if (cell_failover_f41) {
+						if (f41_rank == VAYU_F41_RANK_FIRST) {
+							ipv4[@"PrimaryRank"] = @"First";
+						} else if (f41_rank == VAYU_F41_RANK_LAST) {
+							ipv4[@"PrimaryRank"] = @"Last";
+						}
+					} else if (use_rank_last) {
 						ipv4[@"PrimaryRank"] = @"Last";
 					}
 					NSDictionary *payload = @{

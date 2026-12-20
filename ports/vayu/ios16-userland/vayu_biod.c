@@ -342,8 +342,59 @@ same_bytes(const uint8_t *a, const uint8_t *b, size_t length)
  */
 #define AKS_WRAP_KEY        0x0a
 #define AKS_UNWRAP_KEY      0x0b
+#define AKS_GET_LOCK_STATE  0x07
+#define AKS_HK_STATUS       0x102
 #define AKS_BIO_UNLOCK      0x103
+#define AKS_STATE_UNLOCKED_ONCE 0x4u
 #define BIO_PROTECTION      3
+
+/* f41-03: aks_bio_lockout_wire_state */
+#define VAYU_BIO_WIRE_LOCKOUT_NONE         0x208LL /* bit3 (token valid) | bit9 -> BK 1 -> SBUI 0 */
+#define VAYU_BIO_WIRE_LOCKOUT_AFTER_REBOOT 0x210LL /* bit4 -> BK 2 -> SBUI 4 */
+#define VAYU_BIO_WIRE_LOCKOUT_BIO_LOCKOUT  0x204LL /* bit2 -> BK 4 -> SBUI 2 */
+
+static bool
+bio_unlock_f41_enabled(void)
+{
+	return boot_arg("vayu_bio_unlock_f41") > 0;
+}
+
+static long long
+aks_bio_lockout_wire_state(void)
+{
+	if (!bio_unlock_f41_enabled()) {
+		return 0;
+	}
+	io_service_t service = IOServiceGetMatchingService(0, IOServiceMatching("AppleKeyStore"));
+	if (service == 0) {
+		return VAYU_BIO_WIRE_LOCKOUT_NONE;
+	}
+	io_connect_t connection = 0;
+	long long wire = VAYU_BIO_WIRE_LOCKOUT_NONE;
+	if (IOServiceOpen(service, mach_task_self(), 0, &connection) == KERN_SUCCESS) {
+		uint64_t st[5] = { 0 };
+		uint32_t stCount = 5;
+		uint64_t handle = 0;
+		uint64_t flags = 0;
+		uint32_t fCount = 1;
+		bool haveSt = IOConnectCallScalarMethod(connection, AKS_HK_STATUS, NULL, 0, st, &stCount) == KERN_SUCCESS && stCount >= 4;
+		bool haveFl = IOConnectCallScalarMethod(connection, AKS_GET_LOCK_STATE, &handle, 1, &flags, &fCount) == KERN_SUCCESS && fCount >= 1;
+		if (haveSt) {
+			bool hasPasscode = (st[0] != 0);
+			uint64_t secBlocked = st[3];
+			if (secBlocked > 0) {
+				wire = VAYU_BIO_WIRE_LOCKOUT_BIO_LOCKOUT;
+			} else if (hasPasscode && haveFl && (flags & AKS_STATE_UNLOCKED_ONCE) == 0) {
+				wire = VAYU_BIO_WIRE_LOCKOUT_AFTER_REBOOT;
+			} else {
+				wire = VAYU_BIO_WIRE_LOCKOUT_NONE;
+			}
+		}
+		IOServiceClose(connection);
+	}
+	IOObjectRelease(service);
+	return wire;
+}
 
 static int
 aks_call(uint32_t selector, uint32_t cls, const uint8_t *in, size_t inLength, uint8_t *out,
@@ -2194,19 +2245,21 @@ run_match(VayuBioClient *client, uint64_t targetCid, bool continuous, bool stopO
 				 * Unlocked, CredentialAdded, LockoutState. Restore truthful CredentialAdded=@(unlocked).
 				 */
 				/* f23: 20F66 BKMatchOperation requires CredentialAdded=@(unlocked) + Unlocked=@(unlocked) */
+				/* f41-03: match BKMatchDetailLockoutState */
+				long long matchLockoutWire = aks_bio_lockout_wire_state();
 				if (credentialSet != nil) {
 					details = @{
 					    @"BKMatchDetailUnlocked": @(unlocked),
 					    @"BKMatchDetailCredentialSet": credentialSet,
 					    @"BKMatchDetailCredentialAdded": @(unlocked),
-					    @"BKMatchDetailLockoutState": @0,
+					    @"BKMatchDetailLockoutState": @(matchLockoutWire),
 					    @"BKMatchDetailResult": @0,
 					};
 				} else {
 					details = @{
 					    @"BKMatchDetailUnlocked": @(unlocked),
 					    @"BKMatchDetailCredentialAdded": @(unlocked),
-					    @"BKMatchDetailLockoutState": @0,
+					    @"BKMatchDetailLockoutState": @(matchLockoutWire),
 					    @"BKMatchDetailResult": @0,
 					};
 				}
@@ -2230,7 +2283,7 @@ run_match(VayuBioClient *client, uint64_t targetCid, bool continuous, bool stopO
 			 * only sends setStopOnSuccess:1 to BKMatchPearlOperation (nil on Touch ID), so stop on
 			 * first real delivered lock-screen match when !extendEnroll.
 			 */
-			if (stopOnSuccess || !continuous || (!extendEnroll && delivered)) {
+			if ((!extendEnroll && (stopOnSuccess || delivered)) || !continuous) {
 				break;
 			}
 			/*
@@ -2285,7 +2338,13 @@ run_match(VayuBioClient *client, uint64_t targetCid, bool continuous, bool stopO
 				if (extendEnroll) {
 					usleep((extendStep == 0 ? 450 : 80) * 1000);
 				}
-				notify_delegate_cid(client, targetCid, @"matchResult:details:client:", nil, @{});
+				/* f41-03: nomatch BKMatchDetailLockoutState */
+				NSDictionary *noMatchDetails = bio_unlock_f41_enabled() ? @{
+				    @"BKMatchDetailLockoutState": @(aks_bio_lockout_wire_state()),
+				    @"BKMatchDetailUnlocked": @NO,
+				    @"BKMatchDetailCredentialAdded": @NO,
+				} : @{};
+				notify_delegate_cid(client, targetCid, @"matchResult:details:client:", nil, noMatchDetails);
 				if (extendEnroll) {
 					usleep(80 * 1000);
 				}
@@ -2432,21 +2491,31 @@ run_match(VayuBioClient *client, uint64_t targetCid, bool continuous, bool stopO
 				send_reply(reply, nil, NO, 0);
 				return;
 			}
+			/* f41-03: availability + lockout + isXARTAvailable */
 			if ([selector hasPrefix:@"getBiometryAvailability"]) {
 				long long avail = biometry_available();
+				if (bio_unlock_f41_enabled() && avail == 0) {
+					avail = 2; /* 20F66 BKDevice rejects 0; valid enum values are 1, 2, 3 */
+				}
 				bdlog("availability for pid %d (client=%llu): err=0 avail=%lld", pid,
 				    (unsigned long long)client->clientId, avail);
 				send_reply_iq(reply, 0, avail);
 				return;
 			} else if ([selector hasPrefix:@"getBioLockoutState"]) {
-				bdlog("lockout state for pid %d: err=0 state=0", pid);
-				send_reply_iq(reply, 0, 0);
+				long long lstate = aks_bio_lockout_wire_state();
+				bdlog("lockout state for pid %d: err=0 state=0x%llx", pid, (unsigned long long)lstate);
+				send_reply_iq(reply, 0, lstate);
 				return;
 			} else if ([selector hasPrefix:@"getMaxIdentityCount"]) {
 				bdlog("max identity count for pid %d: 5", pid);
 				send_reply(reply, nil, NO, 5);
 				return;
-			} else if ([selector hasPrefix:@"isXARTAvailable"] ||
+			} else if ([selector hasPrefix:@"isXARTAvailable"]) {
+				long xart = bio_unlock_f41_enabled() ? (biometry_available() ? 1 : 0) : 0;
+				bdlog("%s for pid %d: %ld", selector.UTF8String, pid, xart);
+				send_reply(reply, nil, NO, xart);
+				return;
+			} else if (
 			    [selector hasPrefix:@"getSensorCalibrationStatus"] ||
 			    [selector hasPrefix:@"registerDelegate"] ||
 			    [selector hasPrefix:@"enableBackgroundFdet"] ||
@@ -2503,6 +2572,10 @@ run_match(VayuBioClient *client, uint64_t targetCid, bool continuous, bool stopO
 				NSData *cred = [client->lastMatchCredSet retain];
 				if (!client->matchActive && mcid != 0) {
 					uint64_t myGen = ++client->matchGen;
+					/* f41-03: reset matchUnlockedGen on startNewMatchAttempt */
+					if (bio_unlock_f41_enabled()) {
+						client->matchUnlockedGen = 0;
+					}
 					client->matchCancelled = false;
 					client->matchClientId = mcid;
 					client->matchActive = true;     /* from here on, a cancel finds the operation */
@@ -2604,6 +2677,10 @@ run_match(VayuBioClient *client, uint64_t targetCid, bool continuous, bool stopO
 				uint64_t mcid = callCid != 0 ? callCid : client->clientId;
 				bool cont = extendEnroll || client->matchAutoRetry;
 				uint64_t myGen = ++client->matchGen;
+				/* f41-03: reset matchUnlockedGen on match */
+				if (bio_unlock_f41_enabled()) {
+					client->matchUnlockedGen = 0;
+				}
 				client->matchCancelled = false;
 				client->matchClientId = mcid;
 				client->lastMatchExtend = extendEnroll;
@@ -2636,6 +2713,11 @@ run_match(VayuBioClient *client, uint64_t targetCid, bool continuous, bool stopO
 							client->matchGen++;
 							client->matchActive = false;
 						} else {
+							/* f41-03: cancel clears stale matchActive after unlock */
+							if (bio_unlock_f41_enabled()) {
+								client->matchActive = false;
+								client->matchUnlockedGen = 0;
+							}
 							cancelMatch = false;
 						}
 					}

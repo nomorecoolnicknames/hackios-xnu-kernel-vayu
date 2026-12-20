@@ -38,6 +38,7 @@
 #include <stdbool.h>
 #include <sys/systm.h>
 #include <sys/vayu_usbnet.h>
+#include <sys/vayu_usbnet_mux.h> /* N08_MAC13_USB_MUX */
 #include <vm/vm_kern.h>
 
 #ifndef VM_WIMG_WCOMB
@@ -419,6 +420,8 @@ static uint64_t usb_events;             /* how many events have been processed *
 static uint32_t usb_link_state = 0xffffffffu;  /* the last USBLNKST said */
 static volatile bool usb_taken;         /* this kernel has the controller: quiesce has work */
 static volatile bool usb_quiesced;      /* ... and must not be touched any more */
+static bool usb_mux_fifo_ready;         /* N08_MAC13_USB_MUX: GTXFIFOSIZ(3) != 0 */
+static bool usb_mux_rsc_ready;          /* F41_08_MAC13_MUX_RSC_VAR: EP6/EP7 SETTRANSFRESOURCE ok */
 
 uint32_t
 vayu_usbnet_level(void)
@@ -436,6 +439,12 @@ uint64_t
 vayu_usbnet_events(void)
 {
 	return usb_events;
+}
+
+bool
+vayu_usbnet_mux_fifo_ok(void)
+{
+	return usb_mux_fifo_ready; /* N08_MAC13_USB_MUX */
 }
 
 uint32_t
@@ -746,6 +755,22 @@ dwc3_endpoints(void)
 			return false;
 		}
 	}
+	usb_mux_rsc_ready = false; /* F41_08_MAC13_MUX_RSC_TRACK */
+	if (vayu_usbnet_mux_wanted()) { /* N08_MAC13_USB_MUX */
+		static const unsigned int mux_phys[] = { USB_EP_MUX_OUT, USB_EP_MUX_IN };
+		bool mux_rsc_ok = true;
+		for (unsigned int i = 0; i < sizeof(mux_phys) / sizeof(mux_phys[0]); i++) {
+			if (vayu_usbnet_ep_cmd(mux_phys[i], USB_DEPCMD_SETTRANSFRESOURCE, 1, 0, 0) != 0) {
+				printf("vayu-usbnet: ep%u (USBMux) has no transfer resource; failing closed\n", mux_phys[i]);
+				mux_rsc_ok = false;
+				break;
+			}
+		}
+		usb_mux_rsc_ready = mux_rsc_ok;
+		if (mux_rsc_ok) {
+			printf("vayu-usbnet: USBMux endpoints 3 OUT/IN (phys 6/7) have their transfer resources\n");
+		}
+	}
 	reg_write_logged("DALEPENA", USB_DALEPENA,
 	    vayu_usbnet_rd(USB_DALEPENA) | (1u << USB_EP_EP0OUT) | (1u << USB_EP_EP0IN));
 	return true;
@@ -854,6 +879,16 @@ dwc3_take_internal(bool is_recovery)
 	printf("vayu-usbnet: GTXFIFOSIZ 1 %08x, 2 %08x%s\n", rd(dwc3, GTXFIFOSIZ(1)), rd(dwc3, GTXFIFOSIZ(2)),
 	    rd(dwc3, GTXFIFOSIZ(1)) != 0 && rd(dwc3, GTXFIFOSIZ(2)) != 0 ? "" :
 	    ": NOT ALLOCATED, the notify and bulk IN endpoints will not move");
+	{ /* F41_08_MAC13_TXFIFO3_GUARD: fixes N08 marker collision so usb_mux_fifo_ready is actually evaluated */
+		uint32_t txfifo3 = rd(dwc3, GTXFIFOSIZ(3));
+		usb_mux_fifo_ready = vayu_usbnet_mux_wanted() && usb_mux_rsc_ready &&
+		    (txfifo3 != 0) && ((txfifo3 & 0xffffu) != 0);
+		if (vayu_usbnet_mux_wanted()) {
+			printf("vayu-usbnet: GTXFIFOSIZ 3 %08x%s\n", txfifo3,
+			    usb_mux_fifo_ready ? " (USBMux EP3 IN ready)" :
+			    ": NOT ALLOCATED or no EP6/EP7 rsc, USBMux failing closed (CDC-ECM untouched)");
+		}
+	}
 
 	/* (7) one SETUP TRB waiting (ep0.c: dwc3_ep0_out_start) */
 	ep0_setup_active = false;
@@ -1035,6 +1070,7 @@ event_loop(void)
 			interval = usb_unplugged_ms;
 		}
 		vayu_usbnet_ecm_tick();
+		vayu_usbnet_mux_tick(); /* N08_MAC13_USB_MUX */
 		usb_recovery_poll();
 		said += interval;
 		if (said >= 30000) {
