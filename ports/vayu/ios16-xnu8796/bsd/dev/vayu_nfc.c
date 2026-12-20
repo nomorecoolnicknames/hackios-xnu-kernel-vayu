@@ -284,6 +284,19 @@ static uint32_t nfc_fast_i2c;                           /* vayu_nfc_fast_i2c=1: 
 static uint32_t nfc_hce_fast;                           /* vayu_nfc_hce_fast=1: skip 1 ms post-write sleep during active RF */
 static uint32_t nfc_owner_fix;                          /* vayu_nfc_owner_fix=1: deterministic nfcd vs raw NCI arbitration */
 static unsigned bridge_owner;
+/* n06-f38: vayu_nfc_rf_active_and_transit */
+static volatile uint64_t bridge_last_abs;
+static volatile bool bridge_rf_active;                  /* kept fast during active RF/Listen even when idle_ms=50 */
+static uint8_t transit_selected;
+void vayu_nfc_bridge_rf_active(bool active);
+void
+vayu_nfc_bridge_rf_active(bool active)
+{
+	bridge_rf_active = active;
+	if (active) {
+		bridge_last_abs = mach_absolute_time();
+	}
+}
 static bool irq_is_fast(void);
 static uint32_t nfc_tag_hce;                            /* vayu_nfc_tag_hce=MASK: the tag side, bit 0 read, 1 write, 2 card */
 static uint32_t nfc_nci_user;                           /* vayu_nfc_nci_user=1: the raw NCI channel of userland */
@@ -3343,6 +3356,7 @@ hce_set_uri(const char *uri)
 /* ---- EMV L2 demo card (vayu_nfc_hce_card & HCE_CARD_EMV) --------------------------------------- */
 #define HCE_CARD_NDEF           0x1u
 #define HCE_CARD_EMV            0x2u
+#define HCE_CARD_TRANSIT        0x4u
 #define EMV_AID_MAX             3u
 #define EMV_AID_LENGTH          7u
 #define EMV_BUF                 240u
@@ -3600,6 +3614,43 @@ hce_command(const uint8_t *apdu, unsigned length, uint8_t *response, unsigned ca
 			return emv;
 		}
 		*response_length = 0;
+	}
+	if ((nfc_hce_profile & HCE_CARD_TRANSIT) != 0 && length >= 4) {
+		static const uint8_t aid_desfire[7] = { 0xd2, 0x76, 0x00, 0x00, 0x85, 0x01, 0x00 };
+		static const uint8_t aid_mifare[8]  = { 0xa0, 0x00, 0x00, 0x03, 0x96, 0x56, 0x43, 0x41 };
+		static const uint8_t aid_troika[7]  = { 0xf0, 0x54, 0x52, 0x4f, 0x49, 0x4b, 0x41 };
+		static const uint8_t fci_tr[14] = {
+			0x6f, 0x0c, 0x84, 0x07, 0xf0, 0x54, 0x52, 0x4f, 0x49, 0x4b, 0x41, 0xa5, 0x01, 0x01
+		};
+		static const uint8_t tkt_bin[16] = {
+			'H', 'K', 'T', 'R', 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x20, 0x26, 0x12, 0x31
+		};
+		if (apdu[0] == 0x00 && apdu[1] == 0xa4 && apdu[2] == 0x04 && length > 5) {
+			unsigned tlc = apdu[4];
+			if (5u + tlc <= length &&
+			    ((tlc == sizeof(aid_desfire) && memcmp(apdu + 5, aid_desfire, tlc) == 0) ||
+			     (tlc == sizeof(aid_mifare)  && memcmp(apdu + 5, aid_mifare,  tlc) == 0) ||
+			     (tlc == sizeof(aid_troika)  && memcmp(apdu + 5, aid_troika,  tlc) == 0))) {
+				transit_selected = 1;
+				if (sizeof(fci_tr) <= capacity) {
+					memcpy(response, fci_tr, sizeof(fci_tr));
+					*response_length = (unsigned)sizeof(fci_tr);
+					say("hce: transit SELECT -> %u B\n", (unsigned)sizeof(fci_tr));
+					return SW_OK;
+				}
+			}
+		} else if (apdu[0] == 0x00 && apdu[1] == 0xb0 && transit_selected != 0) {
+			unsigned toff = ((unsigned)apdu[2] << 8) | apdu[3];
+			unsigned tle = (length >= 5 && apdu[4] != 0) ? apdu[4] : (unsigned)sizeof(tkt_bin);
+			if (toff < sizeof(tkt_bin)) {
+				if (tle > sizeof(tkt_bin) - toff) tle = (unsigned)sizeof(tkt_bin) - toff;
+				if (tle <= capacity) {
+					memcpy(response, tkt_bin + toff, tle);
+					*response_length = tle;
+					return SW_OK;
+				}
+			}
+		}
 	}
 	if (apdu[0] != APDU_CLA_ISO) {
 		return SW_CLA_NOT_SUPPORTED;
@@ -4825,6 +4876,11 @@ vayu_nfc_init(void)
 		nfc_tag_hce = TAG_HCE_CARD;
 		nfc_hce_profile = HCE_CARD_NDEF | HCE_CARD_EMV;
 	}
+	if (PE_parse_boot_argn("vayu_f38", &value, sizeof(value)) && value != 0) {
+		nfc_frame_max = NFC_FRAME_MAX_NCI;
+		nfc_tag_fix = 1;
+		nfc_ndef = 1;
+	}
 	if (PE_parse_boot_argn("vayu_nfc_frame258", &value, sizeof(value))) {
 		nfc_frame_max = value != 0 ? NFC_FRAME_MAX_NCI : NFC_FRAME_MAX_OLD;
 	}
@@ -4882,7 +4938,10 @@ vayu_nfc_init(void)
 		nfc_hce_fwi = value;
 	}
 	if (PE_parse_boot_argn("vayu_nfc_hce_card", &value, sizeof(value))) {
-		nfc_hce_profile = value & (HCE_CARD_NDEF | HCE_CARD_EMV);
+		nfc_hce_profile = value & (HCE_CARD_NDEF | HCE_CARD_EMV | HCE_CARD_TRANSIT);
+	}
+	if (PE_parse_boot_argn("vayu_nfc_hce_transit", &value, sizeof(value)) && value != 0) {
+		nfc_hce_profile |= HCE_CARD_TRANSIT;
 	}
 	{
 		char hhex[2 * sizeof(nfc_hce_uid) + 1];
@@ -5062,10 +5121,10 @@ bridge_thread(void *parameter, __unused wait_result_t result_thread)
 					rx(packet, length);
 				}
 			}
-		} else if (irq_is_fast()) {
+		} else if (irq_is_fast() || bridge_rf_active) {
 			failures = 0;
 			backoff_ms = 10;
-			delay_for_interval(IRQ_FAST_US, NSEC_PER_USEC);    /* the card's side, vayu_nfc_listen */
+			delay_for_interval(IRQ_FAST_US, NSEC_PER_USEC);    /* Listen / active CoreNFC RF */
 		} else if (bridge_idle_ms != 0 && mach_absolute_time() > bridge_last_abs + bridge_idle_after_abs) {
 			delay_for_interval(bridge_idle_ms, NSEC_PER_MSEC);
 		} else {
@@ -5117,8 +5176,9 @@ vayu_nfc_bridge_start(vayu_nfc_rx_fn rx)
 	}
 
 	{
-		uint32_t idle = 0, after = 1000;
-
+		uint32_t idle = 0, after = 1000, f37 = 0, f38 = 0;
+		if ((PE_parse_boot_argn("vayu_f37", &f37, sizeof(f37)) && f37 != 0) ||
+		    (PE_parse_boot_argn("vayu_f38", &f38, sizeof(f38)) && f38 != 0)) idle = 50;
 		PE_parse_boot_argn("vayu_nfc_idle_ms", &idle, sizeof(idle));
 		PE_parse_boot_argn("vayu_nfc_idle_after_ms", &after, sizeof(after));
 		bridge_idle_ms = idle == 0 ? 0 : idle < 3 ? 3 : idle > 100 ? 100 : idle;

@@ -283,6 +283,29 @@ vayu_gpu_fair_skip_flush(vayu_gpu_fair * fair, vayu_gpu_fair_flush * flush, int 
 	return 0;
 }
 
+/* n06-f38: vayu_gpu_fair_skip_flush_guarded */
+/* Safe selective flush: NEVER skip command buffers or CPU-mapped/cross-proc surfaces
+ * whose seed moved or age exceeded periodic refresh. Only opt-in when sel_flush >= 2. */
+static inline int
+vayu_gpu_fair_skip_flush_guarded(vayu_gpu_fair * fair, vayu_gpu_fair_flush * flush,
+    int is_cmdbuf, int is_surface, int cpu_mapped, uint32_t cur_seed, uint32_t * last_seed,
+    int read_only, uint64_t bytes)
+{
+	int changed = 0;
+	if (fair == NULL || flush == NULL || fair->sel_flush < 2) {
+		return 0;
+	}
+	if (is_cmdbuf || cpu_mapped) {
+		changed = 1;
+	} else if (is_surface) {
+		if (last_seed == NULL || *last_seed != cur_seed) {
+			changed = 1;
+			if (last_seed != NULL) *last_seed = cur_seed;
+		}
+	}
+	return vayu_gpu_fair_skip_flush(fair, flush, read_only, changed, bytes);
+}
+
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 
 /* Both append and give the new end; `room` itself means "it did not fit" and no more is written after it. */

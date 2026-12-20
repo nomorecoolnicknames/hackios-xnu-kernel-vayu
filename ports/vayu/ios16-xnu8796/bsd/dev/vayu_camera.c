@@ -427,6 +427,7 @@
 #include <sys/systm.h>
 #include <sys/uio.h>
 #include <sys/vayu_camera.h>
+#include <sys/vayu_cpufreq.h>
 #include <sys/vayu_pas.h>
 #include <sys/vayu_sm8150_tlmm.h>
 
@@ -5463,6 +5464,28 @@ static const struct cam_source cam_fake_synthetic = {
 
 static struct cam_stream_state cam_real_stream;
 static uint32_t g_fast_still;            /* vayu_cam_fast_still=1: warm same-sensor mode switch */
+static uint32_t g_cam_session_fix;       /* f38 (vayu_cam_session_fix=1): post-start idle reset + ioctl heartbeat */
+static uint32_t g_cam_ddr_hold;          /* f38 (vayu_cam_ddr_hold=1): hold DDR/L3/CPU during active camera session */
+static uint32_t g_cam_idle_ms;           /* f38 (vayu_cam_idle_ms=N): idle timeout ms (default 3000 when session_fix=1) */
+static uint32_t g_cam_switch_ms;         /* f38 (vayu_cam_switch_ms=N): ioctl switch timeout ms (default 8000 when session_fix=1) */
+
+static inline uint32_t
+cam_effective_idle_ms(void)
+{
+	if (g_cam_idle_ms != 0) {
+		return g_cam_idle_ms;
+	}
+	return g_cam_session_fix != 0 ? 3000u : CAM_FAKE_IDLE_MS;
+}
+
+static inline void
+cam_touch_last_read_locked(void)
+{
+	uint64_t now = cam_fake_ms();
+	if (now > cam_fake_last_read) {
+		cam_fake_last_read = now;
+	}
+}
 static bool cam_real_warm;
 static uint64_t cam_real_frame_ns;
 static uint32_t cam_real_timeout_ms, cam_real_timeouts;
@@ -7071,8 +7094,8 @@ cam_session(const struct cam_abi_sensor *s, const struct cam_source *src)
 {
 	uint32_t lines, gain, frame_lines, failures;
 	const char *why;
-	uint64_t made, given, reads;
-	bool failed = false, broken_now, fell_back = false;
+	uint64_t made, given, reads, start_t0 = 0;
+	bool failed = false, broken_now, fell_back = false, ddr_held = false;
 
 	lck_mtx_lock(&cam_fake_lock);
 	/*
@@ -7121,19 +7144,37 @@ cam_session(const struct cam_abi_sensor *s, const struct cam_source *src)
 	cam_fake_last_read = cam_fake_ms();
 	lck_mtx_unlock(&cam_fake_lock);
 
+	if (g_cam_ddr_hold != 0 && src == &cam_fake_real) {
+		vayu_cpufreq_camera_hold(true);
+		ddr_held = true;
+	}
+	start_t0 = cam_fake_ms();
 	if (!src->start(s, lines, gain, frame_lines)) {
 		failed = true;
 		cam_fake_failed_why = "the bring-up failed";
+	} else if (g_cam_session_fix != 0) {
+		uint64_t start_elapsed = cam_fake_ms() - start_t0;
+		lck_mtx_lock(&cam_fake_lock);
+		cam_touch_last_read_locked();
+		lck_mtx_unlock(&cam_fake_lock);
+		if (start_elapsed >= 500) {
+			printf("vayu-camera: %s: bring-up took %llu ms (idle clock reset after start)\n",
+			    src->step, (unsigned long long)start_elapsed);
+		}
 	}
 
 	while (!failed && cam_fake_open && cam_fake_switch_to == 0 && !cam_fake_broken) {
 		struct cam_frame_out out;
 		int p = -1, rc;
+		uint32_t idle_limit = cam_effective_idle_ms();
 
 		lck_mtx_lock(&cam_fake_lock);
-		if (cam_fake_ms() - cam_fake_last_read > CAM_FAKE_IDLE_MS) {
-			lck_mtx_unlock(&cam_fake_lock);
-			break;
+		{
+			uint64_t now_ms = cam_fake_ms();
+			if (now_ms > cam_fake_last_read && now_ms - cam_fake_last_read > idle_limit) {
+				lck_mtx_unlock(&cam_fake_lock);
+				break;
+			}
 		}
 		/* (this frame's number is frames_done + 1: a change asked for at frame N starts at N + 2) */
 		if (!src->fixed_exposure && cam_fake_next.from != 0 &&
@@ -7209,6 +7250,10 @@ cam_session(const struct cam_abi_sensor *s, const struct cam_source *src)
 	}
 
 	src->stop();
+	if (ddr_held) {
+		vayu_cpufreq_camera_hold(false);
+		ddr_held = false;
+	}
 	lck_mtx_lock(&cam_fake_lock);
 	cam_fake_streaming = false;
 	for (int i = 0; i < CAM_FAKE_RING; i++) {
@@ -7547,12 +7592,21 @@ cam_fake_dev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
  */
 #define CAM_SWITCH_MS           5000
 
+static inline uint32_t
+cam_effective_switch_ms(void)
+{
+	if (g_cam_switch_ms != 0) {
+		return g_cam_switch_ms;
+	}
+	return g_cam_session_fix != 0 ? 8000u : CAM_SWITCH_MS;
+}
+
 static int
 cam_fake_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused struct proc *p)
 {
 	struct hakios_camera_switch *want = (struct hakios_camera_switch *)data;
 	const struct cam_abi_sensor *row;
-	uint32_t entries = 0, wanted_frames, generation;
+	uint32_t entries = 0, wanted_frames, generation, switch_limit;
 	uint64_t start;
 
 	if (cmd != HAKIOS_CAMERA_SWITCH) {
@@ -7572,10 +7626,14 @@ cam_fake_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int ff
 		return EINVAL;
 	}
 	wanted_frames = want->frames != 0 ? want->frames : 1;
+	switch_limit = cam_effective_switch_ms();
 	start = cam_fake_ms();
 	lck_mtx_lock(&cam_fake_lock);
 	if (cam_fake_streaming && cam_fake_now == row && cam_fake_switch_to == 0 &&
 	    cam_fake_frames_done >= wanted_frames) {
+		if (g_cam_session_fix != 0) {
+			cam_touch_last_read_locked();
+		}
 		want->waited_ms = 0;
 		want->started = 1;
 		lck_mtx_unlock(&cam_fake_lock);
@@ -7589,19 +7647,29 @@ cam_fake_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int ff
 	 */
 	cam_fake_switch_to = CAM_SWITCH(want->sensor, want->mode);
 	cam_fake_wanted = true;
+	if (g_cam_session_fix != 0) {
+		cam_touch_last_read_locked();
+	}
 	generation = cam_fake_generation;
 	lck_mtx_unlock(&cam_fake_lock);
 	wakeup(&cam_fake_open);
 	printf("vayu-camera: step 6: ioctl: sensor %u mode %u (%ux%u) asked, waited for\n",
 	    want->sensor, want->mode, row->width, row->height);
 	for (;;) {
-		bool up, failed;
+		bool up, failed, ended = false;
 		uint32_t waited;
 
 		lck_mtx_lock(&cam_fake_lock);
+		if (g_cam_session_fix != 0) {
+			cam_touch_last_read_locked();
+		}
 		up = cam_fake_generation != generation && cam_fake_now == row && cam_fake_switch_to == 0 &&
 		    cam_fake_streaming && cam_fake_frames_done >= wanted_frames;
 		failed = cam_fake_generation != generation && cam_fake_failed;
+		if (g_cam_session_fix != 0) {
+			ended = !up && !failed && cam_fake_generation != generation &&
+			    !cam_fake_streaming && !cam_fake_wanted && cam_fake_switch_to == 0;
+		}
 		lck_mtx_unlock(&cam_fake_lock);
 		waited = (uint32_t)(cam_fake_ms() - start);
 		want->waited_ms = waited;
@@ -7617,10 +7685,16 @@ cam_fake_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int ff
 			    want->sensor, want->mode);
 			return EIO;
 		}
-		if (waited >= CAM_SWITCH_MS) {
+		if (ended) {
+			want->started = 0;
+			printf("vayu-camera: step 6: ioctl: sensor %u mode %u: session ended before %u frame(s) (%u ms)\n",
+			    want->sensor, want->mode, wanted_frames, waited);
+			return EIO;
+		}
+		if (waited >= switch_limit) {
 			want->started = 0;
 			printf("vayu-camera: step 6: ioctl: sensor %u mode %u did not come up in %u ms\n",
-			    want->sensor, want->mode, CAM_SWITCH_MS);
+			    want->sensor, want->mode, switch_limit);
 			return ETIMEDOUT;
 		}
 		lck_mtx_lock(&cam_fake_lock);
@@ -8002,6 +8076,29 @@ vayu_camera_init(void)
 	PE_parse_boot_argn("vayu_cam_fast_still", &g_fast_still, sizeof(g_fast_still));
 	if (g_fast_still != 0) {
 		printf("vayu-camera: vayu_cam_fast_still=%u: warm same-sensor mode switch enabled\n", g_fast_still);
+	}
+	{
+		uint32_t f38 = 0;
+		if (PE_parse_boot_argn("vayu_f38", &f38, sizeof(f38)) && f38 != 0) {
+			g_cam_session_fix = 1;
+			g_cam_ddr_hold = 1;
+		}
+		PE_parse_boot_argn("vayu_cam_session_fix", &g_cam_session_fix, sizeof(g_cam_session_fix));
+		PE_parse_boot_argn("vayu_cam_ddr_hold", &g_cam_ddr_hold, sizeof(g_cam_ddr_hold));
+		PE_parse_boot_argn("vayu_cam_idle_ms", &g_cam_idle_ms, sizeof(g_cam_idle_ms));
+		if (g_cam_idle_ms != 0) {
+			if (g_cam_idle_ms < 500) g_cam_idle_ms = 500;
+			if (g_cam_idle_ms > 30000) g_cam_idle_ms = 30000;
+		}
+		PE_parse_boot_argn("vayu_cam_switch_ms", &g_cam_switch_ms, sizeof(g_cam_switch_ms));
+		if (g_cam_switch_ms != 0) {
+			if (g_cam_switch_ms < 1000) g_cam_switch_ms = 1000;
+			if (g_cam_switch_ms > 30000) g_cam_switch_ms = 30000;
+		}
+		if (g_cam_session_fix != 0 || g_cam_ddr_hold != 0 || g_cam_idle_ms != 0 || g_cam_switch_ms != 0) {
+			printf("vayu-camera: f38: session_fix=%u ddr_hold=%u idle_ms=%u switch_ms=%u\n",
+			    g_cam_session_fix, g_cam_ddr_hold, cam_effective_idle_ms(), cam_effective_switch_ms());
+		}
 	}
 	if (g_ae_long != 0) {
 		printf("vayu-camera: vayu_cam_ae_long=%u: stills sessions honor AE 0x0340 long frame\n", g_ae_long);

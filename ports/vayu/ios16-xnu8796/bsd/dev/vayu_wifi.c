@@ -5153,9 +5153,27 @@ vayu_wifi_start(struct vayu_qrtr *q, uint32_t listen_s)
 	PE_parse_boot_argn("vayu_wifi_wlan", &wifi_wlan, sizeof(wifi_wlan));
 	PE_parse_boot_argn("vayu_wifi_cal_report", &wifi_cal_report, sizeof(wifi_cal_report));
 	PE_parse_boot_argn("vayu_wifi_probe", &wifi_probe, sizeof(wifi_probe));
+	/* f38: vayu_hotspot_fix / vayu_f38 enables SoftAP ap1 unless vayu_wifi_ap=0. */
+	{
+		uint32_t f38 = 0, hf = 0;
+		(void)PE_parse_boot_argn("vayu_f38", &f38, sizeof(f38));
+		hf = f38 != 0 ? 1u : 0u;
+		(void)PE_parse_boot_argn("vayu_hotspot_fix", &hf, sizeof(hf));
+		if (hf != 0) vayu_ap_mode = 1;
+	}
 	PE_parse_boot_argn("vayu_wifi_ap", &vayu_ap_mode, sizeof(vayu_ap_mode));
 	if (vayu_ap_mode != 0) {
 		say("vayu-wifi: ap: vayu_wifi_ap=%u (WCN3990 SoftAP vdev %u)\n", vayu_ap_mode, VAYU_AP_VDEV_ID);
+	}
+	{
+		uint32_t f38 = 0, awdl_tx = 0;
+		PE_parse_boot_argn("vayu_airdrop_f38", &f38, sizeof(f38));
+		awdl_tx = f38 != 0 ? 1U : 0U;
+		PE_parse_boot_argn("vayu_awdl_tx", &awdl_tx, sizeof(awdl_tx));
+		if (f38 != 0 || awdl_tx != 0) {
+			say("vayu-wifi: awdl: f38=%u awdl_tx=%u (64B WMI mgmt, 71B Sync TLV, Election v2, DECAP_NATIVE_WIFI, IPv6 fe80::)\n",
+			    f38, awdl_tx);
+		}
 	}
 	PE_parse_boot_argn("vayu_wifi_reattach", &wifi_reattach, sizeof(wifi_reattach));
 	PE_parse_boot_argn("vayu_wifi_reattach_wait", &wifi_reattach_wait_ms,

@@ -396,6 +396,30 @@ static struct {
 #define VAYU_L3_UP_HYST_MS 500
 static uint32_t gL3Hyst;
 static bool gL3HystRead;
+static int32_t g_cam_ddr_hold_opt = -1; /* f38 (vayu_cam_ddr_hold=1 / vayu_f38=1) */
+static volatile uint32_t g_cam_hold_refs;
+
+static bool
+cam_hold_enabled(void)
+{
+	int32_t opt = __atomic_load_n(&g_cam_ddr_hold_opt, __ATOMIC_ACQUIRE);
+	if (opt < 0) {
+		uint32_t v = 0, f38 = 0;
+		if (PE_parse_boot_argn("vayu_f38", &f38, sizeof(f38)) && f38 != 0) {
+			v = 1;
+		}
+		PE_parse_boot_argn("vayu_cam_ddr_hold", &v, sizeof(v));
+		opt = v != 0 ? 1 : 0;
+		__atomic_store_n(&g_cam_ddr_hold_opt, opt, __ATOMIC_RELEASE);
+	}
+	return opt != 0;
+}
+
+static inline bool
+cam_hold_active(void)
+{
+	return __atomic_load_n(&g_cam_hold_refs, __ATOMIC_ACQUIRE) != 0 && cam_hold_enabled();
+}
 
 static void
 l3_hyst_configure(void)
@@ -428,7 +452,7 @@ l3_should_write(uint32_t row)
 		l3_raised.pending_valid = false;
 		return false;
 	}
-	if (gL3Hyst != 0 && row == l3_raised.top) {
+	if (gL3Hyst != 0 && row == l3_raised.top && !cam_hold_active()) {
 		absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
 		if (!l3_raised.pending_valid || l3_raised.pending_row != row) {
 			l3_raised.pending_row = row;
@@ -497,8 +521,20 @@ raise_l3(bool dry)
 		tell("cpufreq: vayu: L3: read-only: would take row %u (%u MHz)\n", top.index, top.khz / 1000);
 		return;
 	}
+	uint32_t l3_low = 0, f37 = 0;
+	uint32_t l3_rest = state;
+	if (PE_parse_boot_argn("vayu_f37", &f37, sizeof(f37)) && f37 != 0) l3_low = 1;
+	PE_parse_boot_argn("vayu_l3_low", &l3_low, sizeof(l3_low));
+	if (l3_low != 0) {
+		uint32_t l3_row[3], l3_khz[3];
+		thermal_rows(base, rows, true, &top, l3_row, l3_khz);
+		l3_rest = l3_row[2];
+		tell("cpufreq: vayu: L3: vayu_l3_low=1: idle/rest row %u (%u MHz) instead of boot row %u (%u MHz)\n",
+		    l3_rest, l3_khz[2] / 1000, state, now.khz / 1000);
+	}
 	l3_raised.base = base;
-	l3_raised.was = l3_raised.rest = state;
+	l3_raised.was = state;
+	l3_raised.rest = l3_rest;
 	l3_raised.top = top.index;
 	l3_raised.written = top.index;
 	l3_raised.wrote = true;
@@ -523,6 +559,15 @@ raise_l3(bool dry)
  * bit 3, 0x8 (msm_bus_arb_rpmh.c:31 BCM_TCS_CMD_ACV_APPS, used at l.501-502; sm8150.c:1283-1285).
  */
 #define VAYU_CMD_DB_PHYS        0x85f20000UL    /* mainline sm8150.dtsi; boot-arg vayu_cmd_db */
+
+static struct {
+	bool ready;
+	vm_offset_t tcs;
+	uint32_t mc0, sh0, acv;
+	uint32_t active_vote;
+	uint32_t off_vote;
+	uint32_t current_vote;
+} ddr_dyn;
 #define VAYU_CMD_DB_SIZE        0x20000UL
 #define VAYU_CMD_DB_BCM         5               /* the kind of resource in a slave's id: bus clock managers (cmd-db.h:14) */
 
@@ -731,6 +776,61 @@ vote_bandwidth(bool dry)
 	}
 	tell("cpufreq: vayu: ddr: bandwidth vote %u on MC0/SH0 + ACV 0x8: %s\n", vote, done ? "done" : "NO ANSWER");
 	tell("cpufreq: vayu: ddr: CMD_STATUS %#x %#x %#x\n", status[0], status[1], status[2]);
+	if (done) {
+		uint32_t off_vote = 0, f37 = 0;
+		if (PE_parse_boot_argn("vayu_f37", &f37, sizeof(f37)) && f37 != 0) off_vote = 4096;
+		PE_parse_boot_argn("vayu_ddr_off_vote", &off_vote, sizeof(off_vote));
+		if (off_vote > 0 && off_vote < vote) {
+			ddr_dyn.tcs = tcs;
+			ddr_dyn.mc0 = mc0;
+			ddr_dyn.sh0 = sh0;
+			ddr_dyn.acv = acv;
+			ddr_dyn.active_vote = vote;
+			ddr_dyn.off_vote = off_vote;
+			ddr_dyn.current_vote = vote;
+			ddr_dyn.ready = true;
+			tell("cpufreq: vayu: ddr: vayu_ddr_off_vote=%u armed (screen-off drops %u -> %u)\n",
+			    off_vote, vote, off_vote);
+		}
+	}
+}
+
+static void
+ddr_apply_vote(uint32_t target)
+{
+	uint32_t address[3], data[3], status[3] = { 0 };
+	enum vayu_rsc_tcs_result held;
+	bool done;
+	if (!ddr_dyn.ready || target == __atomic_load_n(&ddr_dyn.current_vote, __ATOMIC_ACQUIRE) ||
+	    target == 0 || target > 0x3fff) {
+		return;
+	}
+	address[0] = ddr_dyn.mc0;
+	address[1] = ddr_dyn.sh0;
+	address[2] = ddr_dyn.acv;
+	data[0] = BCM_VOTE(target, target);
+	data[1] = BCM_VOTE(target, target);
+	data[2] = BCM_VOTE(0, BCM_ACV_APPS);
+	held = vayu_rsc_tcs_lock("cpufreq");
+	if (held == VAYU_RSC_TCS_FAILED) {
+		return;
+	}
+	if (target == __atomic_load_n(&ddr_dyn.current_vote, __ATOMIC_ACQUIRE)) {
+		if (held == VAYU_RSC_TCS_HELD) {
+			vayu_rsc_tcs_unlock();
+		}
+		return;
+	}
+	done = rpmh_vote(ddr_dyn.tcs, address, data, 3, status);
+	if (done) {
+		__atomic_store_n(&ddr_dyn.current_vote, target, __ATOMIC_RELEASE);
+	}
+	if (held == VAYU_RSC_TCS_HELD) {
+		vayu_rsc_tcs_unlock();
+	}
+	if (done) {
+		tell("cpufreq: vayu: ddr: dynamic vote -> %u\n", target);
+	}
 }
 
 /*
@@ -1055,7 +1155,7 @@ effective_level(uint32_t domain)
 {
 	uint32_t level = thermal.level;
 
-	if (thermal.sdp_hold || governor.screen_hold) {
+	if (thermal.sdp_hold || (governor.screen_hold && !cam_hold_active())) {
 		level = 2;
 	}
 	return governor.level[domain] > level ? governor.level[domain] : level;
@@ -1108,7 +1208,7 @@ vayu_cpufreq_rows(uint32_t row[OSM_DOMAINS], uint32_t mhz[OSM_DOMAINS])
 static uint32_t
 applied_signature(void)
 {
-	uint32_t signature = (thermal.sdp_hold ? 1 : 0) + 1;
+	uint32_t signature = (thermal.sdp_hold ? 1u : 0u) + (cam_hold_active() ? 2u : 0u) + 1u;
 
 	for (uint32_t domain = 0; domain < OSM_DOMAINS; domain++) {
 		signature = signature * 4 + effective_level(domain);
@@ -1144,6 +1244,55 @@ vayu_cpufreq_display(bool on)
 		governor.display_off_at = now_ns();
 	}
 	governor.display_off = !on;
+}
+
+bool
+vayu_cpufreq_display_is_off(void)
+{
+	return governor.display_off;
+}
+
+/* n06-f38: vayu_cpufreq_bio_wake */
+void
+vayu_cpufreq_bio_wake(void)
+{
+	if (governor.on && governor.prop) {
+		uint64_t until = now_ns() + 500ULL * NSEC_PER_MSEC;
+		if (until > governor.pressure_until) {
+			governor.pressure_until = until;
+		}
+	}
+	if (ddr_dyn.ready && ddr_dyn.current_vote != ddr_dyn.active_vote) {
+		ddr_apply_vote(ddr_dyn.active_vote);
+	}
+}
+
+void
+vayu_cpufreq_camera_hold(bool active)
+{
+	if (!cam_hold_enabled()) {
+		return;
+	}
+	if (active) {
+		uint32_t prev = __atomic_fetch_add(&g_cam_hold_refs, 1, __ATOMIC_ACQ_REL);
+		if (prev == 0) {
+			tell("cpufreq: vayu: camera hold ON (vayu_cam_ddr_hold=1: DDR active vote, L3 top, screen-off hold paused)\n");
+			if (ddr_dyn.ready) {
+				ddr_apply_vote(ddr_dyn.active_vote);
+			}
+		}
+	} else {
+		uint32_t cur = __atomic_load_n(&g_cam_hold_refs, __ATOMIC_ACQUIRE);
+		while (cur > 0) {
+			if (__atomic_compare_exchange_n(&g_cam_hold_refs, &cur, cur - 1, 0,
+			    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+				if (cur == 1) {
+					tell("cpufreq: vayu: camera hold off\n");
+				}
+				break;
+			}
+		}
+	}
 }
 
 void
@@ -1558,7 +1707,11 @@ thermal_apply(void)
 		if (!any) {
 			level = thermal.level;
 		}
-		row = level == 2 ? l3_raised.rest : l3_raised.top;
+		if (cam_hold_active() && thermal.level < 2) {
+			row = l3_raised.top;
+		} else {
+			row = level == 2 ? l3_raised.rest : l3_raised.top;
+		}
 		if (l3_should_write(row)) {
 			tell("thermal: vayu: L3 -> row %u\n", row);
 		}
@@ -1729,6 +1882,10 @@ thermal_thread(__unused void *arg, __unused wait_result_t wr)
 				tell("cpufreq: vayu: screen off hold %s\n", hold ? "ON: the slowest rows while iOS has the display off" :
 				    "off: the display is back");
 			}
+			if (ddr_dyn.ready) {
+				bool ddr_off = governor.screen_hold && !cam_hold_active() && now_ns() >= 90ULL * NSEC_PER_SEC;
+				ddr_apply_vote(ddr_off ? ddr_dyn.off_vote : ddr_dyn.active_vote);
+			}
 		}
 		{
 			uint32_t signature = applied_signature();
@@ -1747,7 +1904,7 @@ thermal_thread(__unused void *arg, __unused wait_result_t wr)
 		polls++;
 		{
 			uint32_t wait_ms = tick;
-			if (thermal_idle_tick_ms != 0 && governor.display_off &&
+			if (thermal_idle_tick_ms != 0 && governor.display_off && !cam_hold_active() &&
 			    thermal.have && thermal.temp < thermal.hot - thermal_idle_margin) {
 				wait_ms = thermal_idle_tick_ms;
 			}
@@ -1783,6 +1940,13 @@ governor_power_init(void)
 			pct = 85;
 			latch = 400;
 			pressure = 250;
+		}
+	}
+	{
+		uint32_t f37 = 0;
+		if (PE_parse_boot_argn("vayu_f37", &f37, sizeof(f37)) && f37 != 0) {
+			pct = 80;
+			uf = 0;
 		}
 	}
 	PE_parse_boot_argn("cpufreq_touch_boost_pct", &pct, sizeof(pct));
@@ -1875,6 +2039,12 @@ vayu_thermal_init(bool monitor)
 		}
 	}
 	PE_parse_boot_argn("cpufreq_touch_boost", &boost, sizeof(boost));
+	{
+		uint32_t f37 = 0;
+		if (PE_parse_boot_argn("vayu_f37", &f37, sizeof(f37)) && f37 != 0) {
+			boost_ms = 350;
+		}
+	}
 	PE_parse_boot_argn("cpufreq_touch_boost_ms", &boost_ms, sizeof(boost_ms));
 	governor.on = !monitor && gov != 0;
 	governor.touch_boost = boost != 0;

@@ -319,6 +319,12 @@ struct isp {
 	uint32_t        antiband_us;            /* the half period's multiple last asked for, in us (0: none) */
 	bool            scurve;                 /* vayu_cam_scurve=1 (default 0: the gamma table as it was) */
 	uint8_t         scurve_lut[256];        /* the S-curve over the gamma table's codes (cam_scurve_lut_build()) */
+	/* f38_n02_isp_livephoto */
+	bool            pro_isp;                /* vayu_cam_pro_isp=1 (default 0): f38 Pro ISP pipeline */
+	uint32_t        pro_sensor;             /* active sensor ID (1=IMX582, 2=S5K3T2, 3=OV8856) */
+	float           pro_gain;               /* last frame analog gain for ISO-adaptive tone curve */
+	bool            pro_lcon_ready;         /* precomputed local contrast map (avoids 8x redundant scan) */
+	uint8_t         pro_lcon_map[25][33];   /* shared 33x25 local contrast grid for still_job_render */
 };
 
 void isp_init(struct isp *isp);
@@ -349,6 +355,12 @@ void isp_set_natural_look(struct isp *isp, bool on);
 void isp_set_f31(struct isp *isp, int antiband_hz, bool scurve);
 /* the same out of the boot arguments: vayu_cam_antiband=50|60 and vayu_cam_scurve=1, each default 0 */
 void isp_f31_boot(struct isp *isp, const char *arguments);
+/* f38: Pro ISP + umbrella boot-arg wiring (vayu_f38=1, vayu_cam_pro_isp=1, antiband, scurve) */
+void isp_set_pro(struct isp *isp, bool on, uint32_t sensor);
+void isp_f38_boot(struct isp *isp, const char *arguments, uint32_t sensor);
+void isp_pro_prepare_lcon(struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw);
+void isp_pro_still_postprocess(uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
+    uint32_t width, uint32_t height, float gain, void *queue);
 /* how the last photograph's time went, in ms (0 when the look was off); the counters are emptied */
 struct isp_still_timing {
 	double          nr_ms, sharpen_ms, lcon_ms, conv_ms, skin_ms;

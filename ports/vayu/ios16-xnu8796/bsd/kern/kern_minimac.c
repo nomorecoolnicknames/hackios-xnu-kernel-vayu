@@ -102,7 +102,12 @@ vayu_blastdoor(void)
 	uint32_t on = 0;
 
 	if (state == 0) {
-		state = (PE_parse_boot_argn(VAYU_SANDBOX_BLASTDOOR_BOOTARG, &on, sizeof(on)) && on == 1) ? 2 : 1;
+		uint32_t _f38 = 0;
+		if (PE_parse_boot_argn("vayu_f38", &_f38, sizeof(_f38)) && _f38 != 0) {
+			on = 1;
+		}
+		(void)PE_parse_boot_argn(VAYU_SANDBOX_BLASTDOOR_BOOTARG, &on, sizeof(on));
+		state = (on == 1) ? 2 : 1;
 	}
 	return state == 2;
 }

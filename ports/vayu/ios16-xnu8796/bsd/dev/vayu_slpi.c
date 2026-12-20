@@ -458,10 +458,16 @@ vayu_slpi_init(void)
 		 * unanswered. */
 		glink.channels = 2;
 	}
-	say("vayu-slpi: vayu_slpi=%u vayu_sensors_real=%u vayu_slpi_wait=%u vayu_slpi_listen=%u vayu_slpi_secs=%u "
-	    "vayu_ssc_secs=%u vayu_slpi_rails=%u vayu_pause=%u vayu_frpc=%u vayu_slpi_ssc_wait=%u "
-	    "vayu_slpi_frpc_reg=%u vayu_slpi_keep=%u\n", level, slpi_sensors_real, wait_s, listen_s, secs, ssc_secs,
-	    rails, pause, frpc, ssc_wait_s, frpc_reg, keep_slpi);
+	/* n06-f38: vayu_slpi_smmu_note */
+	{
+		uint32_t f38 = 0, frpc_smmu = 0;
+		if (PE_parse_boot_argn("vayu_f38", &f38, sizeof(f38)) && f38 != 0) frpc_smmu = 1;
+		(void)PE_parse_boot_argn("vayu_frpc_smmu", &frpc_smmu, sizeof(frpc_smmu));
+		say("vayu-slpi: vayu_slpi=%u vayu_sensors_real=%u vayu_slpi_wait=%u vayu_slpi_listen=%u vayu_slpi_secs=%u "
+		    "vayu_ssc_secs=%u vayu_slpi_rails=%u vayu_pause=%u vayu_frpc=%u vayu_frpc_smmu=%u vayu_slpi_ssc_wait=%u "
+		    "vayu_slpi_frpc_reg=%u vayu_slpi_keep=%u\n", level, slpi_sensors_real, wait_s, listen_s, secs, ssc_secs,
+		    rails, pause, frpc, frpc_smmu, ssc_wait_s, frpc_reg, keep_slpi);
+	}
 	if (kernel_thread_start(slpi_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}

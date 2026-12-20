@@ -423,6 +423,7 @@
 #include <sys/vayu_bt.h>
 #include <sys/vayu_bt_audio.h>
 #include <sys/vayu_bt_leinit.h>
+#include <sys/vayu_bt_adv_bridge.h>
 #include <sys/vayu_bt_baud.h>
 #include <sys/vayu_pas.h>
 #include <sys/vayu_sm8150_tlmm.h>
@@ -756,6 +757,10 @@ static bool g_leinit_sent, g_leinit_addr_valid;
 static volatile bool g_leinit_reset_pending;
 static uint8_t g_leinit_random_addr[6];
 static struct vayu_bt_leinit_rx g_leinit_rx;
+static uint32_t g_adv_bridge_mode;      /* vayu_bt_adv_bridge=1|2 (or vayu_airdrop_f38=1) */
+static struct vayu_bt_adv_bridge g_adv_bridge;
+static volatile bool g_adv_bridge_reset_pending;
+static uint32_t g_adv_bridge_logs;
 static uint32_t g_fw_rom = 0x21;        /* step 6's fw_rom: the crbtfw/crnv names; default 0x21 */
 
 static bool g_step8_done = false;       /* "step 8 done" was printed: step 9 may run */
@@ -806,7 +811,10 @@ bt_ble_fix_enabled(void)
 			g_leinit_enabled = true;        /* real Scan Enable(0) + Random Address before 0x200b */
 			g_lelegacy_enabled = true;      /* keep bluetoothd on legacy adv/scan HCI */
 			g_leanswer_enabled = false;     /* lelegacy requires real controller replies */
-			if (g_randaddr_mode == 0 || g_randaddr_mode == 2) {
+			if (g_adv_bridge_mode >= 2) {
+				/* N04_AIRDROP_F38_RANDADDR2: mode 2 returns instance 0 for 0xfd48 */
+				g_randaddr_mode = 2;
+			} else if (g_randaddr_mode == 0 || g_randaddr_mode == 2) {
 				g_randaddr_mode = 1;    /* honest mode 1: translate 0xfd48 -> 0x2005, no fake inst */
 			}
 			printf("vayu-bt: ble_pay/fix: on (leinit=1 lelegacy=1 randaddr=%u; 64KB kctl, "
@@ -3762,6 +3770,7 @@ bt_kctl_disconnect(kern_ctl_ref kctlref, u_int32_t unit, __unused void *unitinfo
 
 	if (ours) {
 		g_leinit_reset_pending = true; /* the io thread resets at its next clean boundary */
+		g_adv_bridge_reset_pending = true;
 		g_randaddr_reset_pending = true;
 		g_inject_reset_pending = true;  /* answers queued for this client are not the next one's */
 		g_a2dp_reset_pending = true;    /* forget stale ACL/SCO/A2DP link state across restarts */
@@ -4737,6 +4746,21 @@ bt_h4_rx_feed(const uint8_t *bytes, uint32_t count, uint8_t *out, bool *wake_ack
 			} else {
 				out[kept++] = bytes[i];
 			}
+		}
+	}
+	if (g_adv_bridge_mode != 0 && (vayu_bt_adv_bridge_has_pending(&g_adv_bridge) || g_adv_bridge.rx_held != 0)) {
+		uint8_t ab_evts = 0;
+		uint8_t ab_filtered[BT_TTY_IO_SIZE + 8];
+		kept = (uint32_t)vayu_bt_adv_bridge_rx_filter(&g_adv_bridge, out, kept,
+		    ab_filtered, sizeof(ab_filtered), &ab_evts);
+		memcpy(out, ab_filtered, kept);
+		g_ble_adv_on = g_adv_bridge.hw_adv_on;
+		if (ab_evts != 0 && g_adv_bridge_logs < 64) {
+			g_adv_bridge_logs++;
+			printf("vayu-bt: adv_bridge: controller CC %#06x status %#x (real, hidden; adv=%u ok=%u err=%u)\n",
+			    (unsigned)g_adv_bridge.last_cc_opcode, (unsigned)g_adv_bridge.last_cc_status,
+			    g_adv_bridge.hw_adv_on ? 1u : 0u, (unsigned)g_adv_bridge.rx_cc_ok,
+			    (unsigned)g_adv_bridge.rx_cc_err);
 		}
 	}
 	if (g_leinit_rx.active) {
@@ -6923,6 +6947,15 @@ bt_randaddr_tx(struct bt_vsc_tx *tx, uint8_t *out, uint32_t *out_len)
 	}
 	memcpy(g_randaddr_addr, tx->pkt + 5, 6);
 	memcpy(cmd + 4, g_randaddr_addr, 6);
+	if (g_adv_bridge_mode != 0) {
+		uint8_t pause_buf[16];
+		uint32_t pause_len = 0;
+		if (vayu_bt_adv_bridge_before_randaddr(&g_adv_bridge, g_randaddr_addr,
+		    pause_buf, &pause_len, sizeof(pause_buf)) && pause_len != 0) {
+			bt_vsc_tx_emit(out, out_len, pause_buf, pause_len);
+			g_ble_adv_on = g_adv_bridge.hw_adv_on;
+		}
+	}
 	g_randaddr_pending = true;
 	g_randaddr_sent_us = bt_now_us();
 	bt_vsc_tx_emit(out, out_len, cmd, sizeof(cmd));
@@ -7037,6 +7070,36 @@ bt_vsc_tx_feed(struct bt_vsc_tx *tx, const uint8_t *bytes, uint32_t count,
 			if (!tx->streaming) {
 				bt_le_cmd_log(tx);
 			}
+			if (!tx->streaming && g_adv_bridge_mode != 0) {
+				uint8_t ab_cmds[VAYU_BT_ADV_OUT_MAX];
+				uint32_t ab_len = 0;
+				uint8_t ab_res = vayu_bt_adv_bridge_handle_cmd(&g_adv_bridge,
+				    tx->pkt, tx->got, ab_cmds, &ab_len, sizeof(ab_cmds));
+				if ((ab_res & VAYU_BT_ADV_RES_ACK_OK) != 0) {
+					uint16_t ab_op = bt_le16(tx->pkt + 1);
+					if ((ab_res & VAYU_BT_ADV_RES_EMITTED) != 0 && ab_len != 0) {
+						bt_vsc_tx_emit(out, out_len, ab_cmds, ab_len);
+						g_ble_adv_on = g_adv_bridge.hw_adv_on;
+						if (g_adv_bridge_logs < 64) {
+							g_adv_bridge_logs++;
+							printf("vayu-bt: adv_bridge: %#06x/sub %#04x -> %uB legacy LE HCI "
+							    "(adv=%u ad_len=%u continuity=%s)\n",
+							    (unsigned)ab_op, tx->got > 4 ? (unsigned)tx->pkt[4] : 0u,
+							    (unsigned)ab_len, g_adv_bridge.hw_adv_on ? 1u : 0u,
+							    (unsigned)g_adv_bridge.adv_data_len,
+							    g_adv_bridge.last_continuity_type >= 0 ?
+							    bt_continuity_name(g_adv_bridge.last_continuity_type) : "none");
+						}
+					}
+					/* Empty CC status 0 satisfies _BCM_SubOpcodeChecker (bcm_vsc.c) */
+					bt_vsc_answer(ab_op, BT_VSC_CC, 0, 0, NULL);
+					tx->got = 0;
+					tx->want = 0;
+					tx->streaming = false;
+					continue;
+				}
+				vayu_bt_adv_bridge_note_host_cmd(&g_adv_bridge, tx->pkt, tx->got);
+			}
 			if (!tx->streaming && bt_randaddr_tx(tx, out, out_len)) {
 				/* sent as a real 0x2005; the answer comes from the RX side */
 			} else if (!tx->streaming &&
@@ -7096,6 +7159,10 @@ vayu_bt_io_thread(__unused void *parameter, __unused wait_result_t result)
 				    "stream starts at the next boundary\n");
 			}
 		}
+		if (g_adv_bridge_reset_pending) {
+			g_adv_bridge_reset_pending = false;
+			vayu_bt_adv_bridge_reset(&g_adv_bridge, (uint8_t)g_adv_bridge_mode);
+		}
 		if (g_leinit_reset_pending) {
 			vayu_bt_leinit_rx_reset(&g_leinit_rx);
 			g_leinit_reset_pending = false;
@@ -7122,7 +7189,7 @@ vayu_bt_io_thread(__unused void *parameter, __unused wait_result_t result)
 			g_tty_tx_wanted = false;
 			tty_unlock(tp);
 			if (queued != 0) {
-				if (g_vsc_mode == 0 && !g_leinit_enabled && g_randaddr_mode == 0 && g_olympic_all_bytes == 0) {
+				if (g_vsc_mode == 0 && !g_leinit_enabled && g_randaddr_mode == 0 && g_olympic_all_bytes == 0 && g_adv_bridge_mode == 0) {
 					for (uint32_t i = 0; i < queued; i++) {
 						bt_h4_tx_byte(in[i], "tty");
 					}
@@ -7151,7 +7218,7 @@ vayu_bt_io_thread(__unused void *parameter, __unused wait_result_t result)
 			    BT_BLE_PAY_IO_CHUNK : BT_KCTL_IO_SIZE);
 
 			if (queued != 0) {
-				if (g_vsc_mode == 0 && !g_leinit_enabled && g_randaddr_mode == 0 && g_olympic_all_bytes == 0) {
+				if (g_vsc_mode == 0 && !g_leinit_enabled && g_randaddr_mode == 0 && g_olympic_all_bytes == 0 && g_adv_bridge_mode == 0) {
 					for (uint32_t i = 0; i < queued; i++) {
 						bt_h4_tx_byte(in[i], "kctl");
 					}
@@ -7767,6 +7834,22 @@ vayu_bt_init(void)
 	value = 0;
 	if (PE_parse_boot_argn("vayu_bt_randaddr", &value, sizeof(value))) {
 		g_randaddr_mode = value > 2 ? 2 : value;
+	}
+	{
+		uint32_t f38 = 0, ab = 0;
+		if (PE_parse_boot_argn("vayu_airdrop_f38", &f38, sizeof(f38)) && f38 != 0) {
+			ab = 1;
+		}
+		PE_parse_boot_argn("vayu_bt_adv_bridge", &ab, sizeof(ab));
+		g_adv_bridge_mode = ab > 2 ? 2 : ab;
+		vayu_bt_adv_bridge_reset(&g_adv_bridge, (uint8_t)g_adv_bridge_mode);
+		if (g_adv_bridge_mode != 0) {
+			if (g_adv_bridge_mode >= 2 && g_randaddr_mode < 2) {
+				g_randaddr_mode = 2;
+			}
+			printf("vayu-bt: adv_bridge: mode %u (0xfce9/0xfd54 -> legacy LE 0x2006/0x2008/0x200a; "
+			    "vayu_airdrop_f38=%u)\n", (unsigned)g_adv_bridge_mode, (unsigned)f38);
+		}
 	}
 	value = 0;
 	if (PE_parse_boot_argn("vayu_bt_le_trace", &value, sizeof(value))) {

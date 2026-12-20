@@ -185,6 +185,12 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 #define FRPC_SMMU_FSR_ALL       0xc00001feu
 #define FRPC_SMMU_PTE           (3ull | (1ull << 6) | (2ull << 8) | (1ull << 10) | (1ull << 11))
 #define FRPC_IOVA_BASE          0x10000000ull   /* 128 KB: slot 0 @ 0x10000000, slot 1 @ 0x10010000 */
+/* n06-f38: frpc_smmu_harden */
+#define FRPC_GCC_TBU2_GDSCR     0x17d048UL      /* ANOC2 TBU (SIDs 0x400..0x7ff, incl. 0x5a0..0x5a3) */
+#define FRPC_GDSC_SW_COLLAPSE   (1u << 0)
+#define FRPC_GDSC_PWR_ON        (1u << 31)
+#define FRPC_PTE_PA_MASK        0x0000fffffffff000ull
+static uint32_t frpc_tbu_mode;                  /* vayu_frpc_tbu=1 (or vayu_f38=1): ensure ANOC2 TBU on */
 
 /* --------------------------------------------------------------------------------------- */
 /* Numbers from the wire format (all cited in the comment above)                           */
@@ -678,6 +684,20 @@ frpc_smmu_cb_up(void)
 	uint32_t sees_masked, sees_exact, sees_used = 0;
 	bool smr_ok = false;
 
+	if (frpc_tbu_mode != 0) {
+		vm_offset_t gcc = ml_io_map(FRPC_GCC_TBU2_GDSCR & ~(vm_offset_t)0xfffu, 0x1000);
+		if (gcc != 0) {
+			uint32_t off = (uint32_t)(FRPC_GCC_TBU2_GDSCR & 0xfffu);
+			uint32_t gdsc = frpc_mmio_rd(gcc + off);
+			if ((gdsc & FRPC_GDSC_PWR_ON) == 0u) {
+				frpc_mmio_wr(gcc + off, gdsc & ~FRPC_GDSC_SW_COLLAPSE);
+				for (unsigned w = 0; w < 100u && (frpc_mmio_rd(gcc + off) & FRPC_GDSC_PWR_ON) == 0u; w++) {
+					IOSleep(1);
+				}
+				say("vayu-frpc: smmu-cb: ANOC2 TBU GDSC %#x -> %#x\n", gdsc, frpc_mmio_rd(gcc + off));
+			}
+		}
+	}
 	lck_mtx_lock(&hakios_smmu_lock);
 	if (frpc_cb_smmu.base == 0) {
 		frpc_cb_smmu.base = ml_io_map(FRPC_SMMU_PHYS, 0x2000);
@@ -707,7 +727,9 @@ frpc_smmu_cb_up(void)
 		uint32_t s2cr = frpc_mmio_rd(frpc_cb_smmu.base + FRPC_SMMU_S2CR(n));
 		if (smr >> 31) {
 			uint32_t st = smr & 0x7fffu, mk = (smr >> 16) & 0x7fffu;
-			used[s2cr & 0xffu] = true;
+			if (((s2cr >> 16) & 3u) == 0u) {
+				used[s2cr & 0xffu] = true;
+			}
 			if (((st ^ FRPC_SID) & ~(mk | FRPC_SID_MASK)) == 0) {
 				lck_mtx_unlock(&hakios_smmu_lock);
 				say("vayu-frpc: smmu-cb: SMR %u already covers %#x/%#x (smr %#x s2cr %#x); leaving alone\n",
@@ -772,7 +794,16 @@ frpc_smmu_cb_up(void)
 		}
 	}
 	frpc_cache_clean_inv(tables, 3 * FRPC_PAGE);
-	table_root = kvtophys(tables) | ((uint64_t)ctx << 48);
+	{
+		uint64_t tpa = kvtophys(tables);
+		if (tpa == 0 || (tpa & FRPC_PTE_PA_MASK) != tpa) {
+			say("vayu-frpc: smmu-cb: invalid tables PA %#llx\n", (unsigned long long)tpa);
+			kmem_free(kernel_map, tables, 3 * FRPC_PAGE);
+			lck_mtx_unlock(&hakios_smmu_lock);
+			return false;
+		}
+		table_root = tpa | ((uint64_t)ctx << 48);
+	}
 
 	frpc_mmio_wr(cb_va + FRPC_SMMU_CB_SCTLR, 0);
 	frpc_mmio_wr(second_va + FRPC_SMMU_CBA2R(ctx), FRPC_SMMU_CBA2R_64_BIT);
@@ -800,28 +831,33 @@ frpc_smmu_cb_up(void)
 	}
 	frpc_mmio_wr(cb_va + FRPC_SMMU_CB_SCTLR, FRPC_SMMU_SCTLR_ON);
 
-	sees_masked = (1u << 31) | ((uint32_t)(FRPC_SID_MASK & 0x7fffu) << 16) | (FRPC_SID & 0x7fffu);
-	sees_exact = (1u << 31) | ((FRPC_SID | (frpc_cb & 0xfu)) & 0x7fffu);
-	frpc_mmio_wr(frpc_cb_smmu.base + FRPC_SMMU_S2CR(match), ctx);
-	frpc_mmio_wr(frpc_cb_smmu.base + FRPC_SMMU_SMR(match), sees_masked);
-	if (frpc_mmio_rd(frpc_cb_smmu.base + FRPC_SMMU_SMR(match)) == sees_masked &&
-	    (frpc_mmio_rd(frpc_cb_smmu.base + FRPC_SMMU_S2CR(match)) & 0x300ffu) == ctx &&
-	    (frpc_mmio_rd(cb_va + FRPC_SMMU_CB_SCTLR) & 1u) != 0 &&
-	    frpc_mmio_rd(cb_va + FRPC_SMMU_CB_TTBR0) == (uint32_t)table_root) {
-		smr_ok = true;
-		sees_used = sees_masked;
-	} else {
-		say("vayu-frpc: smmu-cb: masked SMR %#x readback smr=%#x s2cr=%#x; retrying exact SID %#x\n",
-		    sees_masked, frpc_mmio_rd(frpc_cb_smmu.base + FRPC_SMMU_SMR(match)),
-		    frpc_mmio_rd(frpc_cb_smmu.base + FRPC_SMMU_S2CR(match)), sees_exact);
+	{
+		uint32_t exact_cb = (frpc_cb & 0xfu) != 0u ? (frpc_cb & 0xfu) : 1u;
+		bool cb_regs_ok = (frpc_mmio_rd(cb_va + FRPC_SMMU_CB_SCTLR) & 1u) != 0 &&
+		    (frpc_mmio_rd(second_va + FRPC_SMMU_CBAR(ctx)) & 0x30000u) == (FRPC_SMMU_CBAR_STAGE_1 & 0x30000u) &&
+		    frpc_mmio_rd(cb_va + FRPC_SMMU_CB_TTBR0) == (uint32_t)table_root &&
+		    frpc_mmio_rd(cb_va + FRPC_SMMU_CB_TTBR0 + 4) == (uint32_t)(table_root >> 32);
+		sees_masked = (1u << 31) | ((uint32_t)(FRPC_SID_MASK & 0x7fffu) << 16) | (FRPC_SID & 0x7fffu);
+		sees_exact = (1u << 31) | ((FRPC_SID | exact_cb) & 0x7fffu);
 		frpc_mmio_wr(frpc_cb_smmu.base + FRPC_SMMU_S2CR(match), ctx);
-		frpc_mmio_wr(frpc_cb_smmu.base + FRPC_SMMU_SMR(match), sees_exact);
-		if (frpc_mmio_rd(frpc_cb_smmu.base + FRPC_SMMU_SMR(match)) == sees_exact &&
-		    (frpc_mmio_rd(frpc_cb_smmu.base + FRPC_SMMU_S2CR(match)) & 0x300ffu) == ctx &&
-		    (frpc_mmio_rd(cb_va + FRPC_SMMU_CB_SCTLR) & 1u) != 0 &&
-		    frpc_mmio_rd(cb_va + FRPC_SMMU_CB_TTBR0) == (uint32_t)table_root) {
+		frpc_mmio_wr(frpc_cb_smmu.base + FRPC_SMMU_SMR(match), sees_masked);
+		if (cb_regs_ok &&
+		    frpc_mmio_rd(frpc_cb_smmu.base + FRPC_SMMU_SMR(match)) == sees_masked &&
+		    (frpc_mmio_rd(frpc_cb_smmu.base + FRPC_SMMU_S2CR(match)) & 0x300ffu) == ctx) {
 			smr_ok = true;
-			sees_used = sees_exact;
+			sees_used = sees_masked;
+		} else {
+			say("vayu-frpc: smmu-cb: masked SMR %#x readback smr=%#x s2cr=%#x; retrying exact SID %#x\n",
+			    sees_masked, frpc_mmio_rd(frpc_cb_smmu.base + FRPC_SMMU_SMR(match)),
+			    frpc_mmio_rd(frpc_cb_smmu.base + FRPC_SMMU_S2CR(match)), sees_exact);
+			frpc_mmio_wr(frpc_cb_smmu.base + FRPC_SMMU_S2CR(match), ctx);
+			frpc_mmio_wr(frpc_cb_smmu.base + FRPC_SMMU_SMR(match), sees_exact);
+			if (cb_regs_ok &&
+			    frpc_mmio_rd(frpc_cb_smmu.base + FRPC_SMMU_SMR(match)) == sees_exact &&
+			    (frpc_mmio_rd(frpc_cb_smmu.base + FRPC_SMMU_S2CR(match)) & 0x300ffu) == ctx) {
+				smr_ok = true;
+				sees_used = sees_exact;
+			}
 		}
 	}
 	if (!smr_ok) {
@@ -2331,7 +2367,16 @@ vayu_fastrpc_start(struct vayu_glink *g, struct vayu_glink_channel *channel, uin
 	}
 	PE_parse_boot_argn("vayu_frpc_cb", &frpc_cb, sizeof(frpc_cb));
 	frpc_smmu_mode = 0;
+	frpc_tbu_mode = 0;
+	{
+		uint32_t f38 = 0;
+		if (PE_parse_boot_argn("vayu_f38", &f38, sizeof(f38)) && f38 != 0) {
+			frpc_smmu_mode = 1;
+			frpc_tbu_mode = 1;
+		}
+	}
 	(void)PE_parse_boot_argn("vayu_frpc_smmu", &frpc_smmu_mode, sizeof(frpc_smmu_mode));
+	(void)PE_parse_boot_argn("vayu_frpc_tbu", &frpc_tbu_mode, sizeof(frpc_tbu_mode));
 	frpc_glink = g;
 	frpc_channel = channel;
 	frpc_level = level;

@@ -34,6 +34,7 @@
 #include <sys/stat.h>
 #include "camera_isp.h"
 #include "camera_isp_f31.h"
+#include "camera_isp_pro.h" /* f38_n02_isp_livephoto */
 #include "camera_style.h"
 
 static unsigned long long now_ns(void);
@@ -73,6 +74,11 @@ static unsigned long long now_ns(void);
 static void
 build_gamma(const struct isp *isp, uint8_t *table, bool still)
 {
+	if (isp->pro_isp) {
+		float g = still ? (isp->pro_gain > 1.0f ? isp->pro_gain : 1.0f) : 1.0f;
+		cam_pro_tone_lut_build(table, LUT_WHITE, g, isp->scurve, isp->scurve ? isp->scurve_lut : NULL);
+		return;
+	}
 	double rolloff = still ? (double)isp->look.rolloff : 0;
 	double knee = still && isp->beauty ? 0.85 : 0.9;
 
@@ -284,33 +290,45 @@ isp_set_f31(struct isp *isp, int antiband_hz, bool scurve)
 void
 isp_f31_boot(struct isp *isp, const char *arguments)
 {
-	const char *at;
-	char *end = NULL;
-	int hz = 0;
-	bool scurve = false;
+	struct cam_f38_cfg cfg;
 
 	if (isp == NULL) {
 		return;
 	}
-	if (arguments != NULL) {
-		at = strstr(arguments, "vayu_cam_antiband=");
-		if (at != NULL) {
-			long v = strtol(at + 18, &end, 10);
+	cam_f38_boot_parse(arguments, &cfg);
+	isp_set_f31(isp, cfg.antiband_hz, cfg.scurve);
+}
 
-			if (end != at + 18 && (v == CAM_ANTIBAND_HZ50 || v == CAM_ANTIBAND_HZ60)) {
-				hz = (int)v;
-			}
-		}
-		at = strstr(arguments, "vayu_cam_scurve=");
-		if (at != NULL) {
-			long v = strtol(at + 16, &end, 10);
-
-			if (end != at + 16 && v != 0) {
-				scurve = true;
-			}
-		}
+void
+isp_set_pro(struct isp *isp, bool on, uint32_t sensor)
+{
+	if (isp == NULL) {
+		return;
 	}
-	isp_set_f31(isp, hz, scurve);
+	isp->pro_isp = on;
+	isp->pro_sensor = sensor;
+	isp->pro_gain = 1.0f;
+	isp->pro_lcon_ready = false;
+	if (on) {
+		float m[9];
+		cam_pro_ccm_for_sensor(sensor, 5000.0f, 1.0f, m);
+		isp_set_ccm(isp, m);
+		build_gamma(isp, isp->gamma, false);
+		build_gamma(isp, isp->gamma_still, true);
+	}
+}
+
+void
+isp_f38_boot(struct isp *isp, const char *arguments, uint32_t sensor)
+{
+	struct cam_f38_cfg cfg;
+
+	if (isp == NULL) {
+		return;
+	}
+	cam_f38_boot_parse(arguments, &cfg);
+	isp_set_f31(isp, cfg.antiband_hz, cfg.scurve);
+	isp_set_pro(isp, cfg.pro_isp, sensor);
 }
 
 /* the photographs' HDR (cam_hdr=1); NULL, or off, and a photograph is the one frame it was made of */
@@ -489,7 +507,7 @@ isp_measure(const struct isp *isp, const struct hakios_camera_frame *f, const ui
 					 * white balance as it is -- a face, not a lamp or a wall. The beauty white balance
 					 * keeps to it, so that a face does not take the colour of the light it is in.
 					 */
-					if (isp->beauty && wr > 1.08f && wr < 1.45f && wb > 0.72f && wb < 1.0f) {
+					if ((isp->beauty || isp->pro_isp) && wr > 1.06f && wr < 1.48f && wb > 0.68f && wb < 0.99f) {
 						skin[0] += wr;
 						skin[1] += wb;
 						s->skin_cells++;
@@ -581,7 +599,10 @@ isp_antiband(struct isp *isp, const struct hakios_camera_frame *f, uint32_t *lin
 	min_us = (uint32_t)((double)lo * (double)f->line_ns / 1000.0 + 0.5);
 	max_us = (uint32_t)((double)hi * (double)f->line_ns / 1000.0);
 	q_us = cam_quantize_antiband_hold_us(exp_us, isp->antiband_hz, min_us, max_us, isp->antiband_us);
-	isp->antiband_us = q_us != exp_us ? q_us : 0;   /* (a multiple to hold, or none: daylight) */
+	{
+		uint32_t half = isp->antiband_hz == CAM_ANTIBAND_HZ50 ? CAM_ANTIBAND_HALF50_US : CAM_ANTIBAND_HALF60_US;
+		isp->antiband_us = (q_us >= half && (q_us % half == 0)) ? q_us : 0;
+	}
 	q_lines = (uint32_t)((double)q_us * 1000.0 / (double)f->line_ns + 0.5);
 	q_lines = q_lines < lo ? lo : q_lines > hi ? hi : q_lines;
 	*lines = q_lines;
@@ -650,7 +671,7 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 	 * (cam_beauty=1: the cells already near white, before they clip -- the top of green's histogram at
 	 * the gain the picture is given -- take the step down as well; the 1 % cell above only sees one.)
 	 */
-	if (isp->beauty && s->cells > 0) {
+	if ((isp->beauty || isp->pro_isp) && s->cells > 0) {
 		double dg = isp->digital > 0 ? isp->digital : 1;
 		int b0 = (int)(0.95 * WHITE / dg) >> 4, above = 0;
 
@@ -745,8 +766,14 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 			gain = gain > f->gain_max ? f->gain_max : gain < unity ? unity : gain;
 		}
 	}
-	/* (f31: vayu_cam_antiband=50|60 snaps it to the light's half period; off, the ladder's own) */
-	isp_antiband(isp, f, &lines, &frame_lines, fast, longest);
+	/* (f31/f38: vayu_cam_antiband=50|60 snaps exposure; pro_isp re-balances gain to keep brightness flat) */
+	{
+		uint32_t pre_lines = lines;
+		isp_antiband(isp, f, &lines, &frame_lines, fast, longest);
+		if (isp->pro_isp && lines != pre_lines && lines > 0) {
+			cam_pro_antiband_compensate(want, lines, unity, f->gain_max, &gain, &digital);
+		}
+	}
 	isp->digital = (float)digital;
 	isp->asked_lines = lines;
 	isp->asked_gain = gain;
@@ -833,6 +860,49 @@ isp_cct(const struct isp *isp)
 void
 isp_awb(struct isp *isp, const struct isp_stats *s)
 {
+	if (isp->pro_isp) {
+		struct cam_pro_awb_in ai;
+		struct cam_pro_awb_out ao;
+		float raw_r = 0, raw_b = 0;
+		memset(&ai, 0, sizeof(ai));
+		ai.sensor = isp->pro_sensor;
+		ai.cur_r = isp->wb[0];
+		ai.cur_b = isp->wb[2];
+		ai.awb_r = isp->awb_r;
+		ai.awb_b = isp->awb_b;
+		ai.settled = isp->awb_settled;
+		ai.cells = s->cells;
+		ai.neutral_cells = s->neutral_cells;
+		ai.grey_cells = s->grey_cells;
+		ai.skin_cells = s->skin_cells;
+		memcpy(ai.mean, s->mean, sizeof(ai.mean));
+		memcpy(ai.neutral, s->neutral, sizeof(ai.neutral));
+		memcpy(ai.grey, s->grey, sizeof(ai.grey));
+		memcpy(ai.skin, s->skin, sizeof(ai.skin));
+		if (s->neutral_cells * 32 >= s->cells && s->neutral[0] > 0.05 && s->neutral[1] > 0.05) {
+			raw_r = (float)(1.0 / s->neutral[0]); raw_b = (float)(1.0 / s->neutral[1]);
+		} else if (s->grey_cells * 16 >= s->cells && s->grey[0] > 0.05 && s->grey[1] > 0.05) {
+			raw_r = (float)(1.0 / s->grey[0]); raw_b = (float)(1.0 / s->grey[1]);
+		}
+		if (isp->tuning != NULL && isp->tuning->refs >= 2 && raw_r > 0.1f && raw_b > 0.1f) {
+			const struct isp_tuning *t = isp->tuning;
+			uint32_t seg = 0;
+			float u = 0;
+			on_reference_line(t, 1.0f / raw_r, 1.0f / raw_b, &seg, &u);
+			ai.has_ref = true;
+			ai.ref_r = 1.0f / expf(logf(t->ref[seg][0]) + u * (logf(t->ref[seg + 1][0]) - logf(t->ref[seg][0])));
+			ai.ref_b = 1.0f / expf(logf(t->ref[seg][1]) + u * (logf(t->ref[seg + 1][1]) - logf(t->ref[seg][1])));
+		}
+		ao = cam_pro_awb_step(&ai);
+		if (ao.valid) {
+			isp->wb[0] = ao.wb_r;
+			isp->wb[2] = ao.wb_b;
+			isp->awb_r = ao.wb_r;
+			isp->awb_b = ao.wb_b;
+			isp->awb_settled = ao.settled;
+		}
+		return;
+	}
 	/*
 	 * The nearly grey cells, when there are enough of them (1 in 32); else every cell neither near
 	 * white nor near black, when there are enough of those (1 in 16); else every cell's light.
@@ -2632,7 +2702,7 @@ uv_put(uint8_t *uv, uint32_t x, int cb, int cr, float vibrance, bool beauty, boo
 static void
 look_out_row(struct look_rows *r, uint32_t row, uint32_t lo, uint32_t hi, float amount, float thresh, float lcon,
     const uint8_t map[LOOK_LCON_H][LOOK_LCON_W], uint32_t width, uint32_t fh, bool turned, bool video_range,
-    bool use_skin, bool halo_clamp, uint8_t *dst)
+    bool use_skin, bool halo_clamp, bool midtone_lcon, uint8_t *dst)
 {
 	const uint8_t *const *in = (const uint8_t *const *)(use_skin ? r->skin : r->nr);
 	const uint8_t *a = in[look_slot(clamp_row((int)row - 1, lo, hi))];
@@ -2701,7 +2771,8 @@ look_out_row(struct look_rows *r, uint32_t row, uint32_t lo, uint32_t hi, float 
 				int blur = (mrow[x0] * (256 - tx) + mrow[x0 + 1] * tx + 128) >> 8;
 				int cur = (int)dst[x];
 				int diff = cur - blur;
-				int out = cur + ((lcon_q8 * diff + (diff >= 0 ? 128 : -128)) >> 8);
+				int lc = midtone_lcon ? ((lcon_q8 * cam_pro_lcon_weight(cur) + 128) >> 8) : lcon_q8;
+				int out = cur + ((lc * diff + (diff >= 0 ? 128 : -128)) >> 8);
 				dst[x] = (uint8_t)(out < 0 ? 0 : out > 255 ? 255 : out);
 			}
 		} else {
@@ -2712,7 +2783,8 @@ look_out_row(struct look_rows *r, uint32_t row, uint32_t lo, uint32_t hi, float 
 				int blur = (mrow[x0] * (256 - tx) + mrow[x0 + 1] * tx + 128) >> 8;
 				int cur = (int)dst[x];
 				int diff = cur - blur;
-				int out = cur + ((lcon_q8 * diff + (diff >= 0 ? 128 : -128)) >> 8);
+				int lc = midtone_lcon ? ((lcon_q8 * cam_pro_lcon_weight(cur) + 128) >> 8) : lcon_q8;
+				int out = cur + ((lc * diff + (diff >= 0 ? 128 : -128)) >> 8);
 				out = clamp_int(out, 0, 255);
 				out = 16 + ((out * 219 + 127) / 255);
 				dst[x] = (uint8_t)clamp_int(out, 16, 235);
@@ -2804,7 +2876,7 @@ look_chroma_push(struct look_rows *r, const uint8_t *rgb0, const uint8_t *rgb1, 
 /* one chroma row out: the 5x5 box of the rows around (clamped into the piece), the vibrance, the range */
 static void
 look_uv_row(const struct look_rows *r, uint32_t pair, uint32_t lo, uint32_t hi, uint32_t cw, bool nr, float vibrance,
-    bool video_range, uint8_t *uv)
+    bool skin_protect, bool video_range, uint8_t *uv)
 {
 	unsigned long long began = now_ns();
 
@@ -2824,7 +2896,7 @@ look_uv_row(const struct look_rows *r, uint32_t pair, uint32_t lo, uint32_t hi, 
 			cb = r->cb[look_slot(pair)][x];
 			cr = r->cr[look_slot(pair)][x];
 		}
-		uv_put(uv, x, cb, cr, vibrance, false, video_range);
+		uv_put(uv, x, cb, cr, vibrance, skin_protect, video_range);
 	}
 	look_add(0, now_ns() - began);
 }
@@ -3389,7 +3461,8 @@ look_render(struct still_gen *g, uint8_t *y, size_t y_stride, uint8_t *uv, size_
 	float amount, thresh, lcon, vibrance = isp->look.vibrance;
 	bool nr = isp->look.nr > 0;
 	bool beauty = isp->beauty;
-	bool cnr = beauty || isp->cnr;
+	/* f38 pro_isp runs full 2D edge-preserving 7x7 chroma NR in isp_pro_still_postprocess: skip redundant 3x3 here */
+	bool cnr = !isp->pro_isp && (beauty || isp->cnr);
 	bool halo_clamp = beauty || isp->cnr;
 	bool skin = beauty && isp->beauty_knobs.skin > 0;
 	gain = gain < 1 ? 1 : gain > 16 ? 16 : gain;
@@ -3417,7 +3490,11 @@ look_render(struct still_gen *g, uint8_t *y, size_t y_stride, uint8_t *uv, size_
 	if (lcon > 0) {
 		float sx_at = 2.0f * g->x0 + 0.5f * g->sx_step - 0.5f;
 
-		lcon_map(isp, g->f, g->raw, lut, map);
+		if (isp->pro_lcon_ready) {
+			memcpy(map, isp->pro_lcon_map, sizeof(map));
+		} else {
+			lcon_map(isp, g->f, g->raw, lut, map);
+		}
 		/* (the map's place across, the same for every row: the columns are the picture's, not the row's) */
 		for (uint32_t x = 0; x < width; x++) {
 			float uf = (g->fw > 1 ? (sx_at + (float)x * g->sx_step) / (g->fw - 1) : 0.0f) * (LOOK_LCON_W - 1);
@@ -3461,12 +3538,12 @@ look_render(struct still_gen *g, uint8_t *y, size_t y_stride, uint8_t *uv, size_
 		}
 		while (have_skin && next_out + 1 <= skin_hi) {
 			look_out_row(rows, next_out, lo, skin_hi, amount, thresh, lcon, map, width, g->f->height, isp->turned,
-			    video_range, true, true, y + (size_t)next_out * y_stride);
+			    video_range, true, true, isp->pro_isp, y + (size_t)next_out * y_stride);
 			next_out++;
 		}
 		while (!skin && have_nr && next_out + 1 <= nr_hi) {
 			look_out_row(rows, next_out, lo, nr_hi, amount, thresh, lcon, map, width, g->f->height, isp->turned,
-			    video_range, false, halo_clamp, y + (size_t)next_out * y_stride);
+			    video_range, false, halo_clamp, isp->pro_isp, y + (size_t)next_out * y_stride);
 			next_out++;
 		}
 		while (next_uv + 2 <= uv_hi) {
@@ -3474,7 +3551,7 @@ look_render(struct still_gen *g, uint8_t *y, size_t y_stride, uint8_t *uv, size_
 				look_uv_row_fast_cnr(rows, next_uv, lo / 2, uv_hi, (width + 1) / 2, cramp, vibrance,
 				    video_range, uv + (size_t)next_uv * uv_stride);
 			} else {
-				look_uv_row(rows, next_uv, lo / 2, uv_hi, (width + 1) / 2, nr, vibrance, video_range,
+				look_uv_row(rows, next_uv, lo / 2, uv_hi, (width + 1) / 2, nr, vibrance, isp->pro_isp, video_range,
 				    uv + (size_t)next_uv * uv_stride);
 			}
 			next_uv++;
@@ -3494,12 +3571,12 @@ look_render(struct still_gen *g, uint8_t *y, size_t y_stride, uint8_t *uv, size_
 	}
 	while (have_skin && next_out <= hi) {
 		look_out_row(rows, next_out, lo, hi, amount, thresh, lcon, map, width, g->f->height, isp->turned, video_range,
-		    true, true, y + (size_t)next_out * y_stride);
+		    true, true, isp->pro_isp, y + (size_t)next_out * y_stride);
 		next_out++;
 	}
 	while (!skin && have_nr && next_out <= hi) {
 		look_out_row(rows, next_out, lo, nr_hi, amount, thresh, lcon, map, width, g->f->height, isp->turned, video_range,
-		    false, halo_clamp, y + (size_t)next_out * y_stride);
+		    false, halo_clamp, isp->pro_isp, y + (size_t)next_out * y_stride);
 		next_out++;
 	}
 	while (next_uv <= hi / 2) {
@@ -3507,10 +3584,30 @@ look_render(struct still_gen *g, uint8_t *y, size_t y_stride, uint8_t *uv, size_
 			look_uv_row_fast_cnr(rows, next_uv, lo / 2, hi / 2, (width + 1) / 2, cramp, vibrance,
 			    video_range, uv + (size_t)next_uv * uv_stride);
 		} else {
-			look_uv_row(rows, next_uv, lo / 2, hi / 2, (width + 1) / 2, nr, vibrance, video_range,
+			look_uv_row(rows, next_uv, lo / 2, hi / 2, (width + 1) / 2, nr, vibrance, isp->pro_isp, video_range,
 			    uv + (size_t)next_uv * uv_stride);
 		}
 		next_uv++;
+	}
+}
+
+void
+isp_pro_prepare_lcon(struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw)
+{
+	if (isp == NULL || f == NULL || raw == NULL || !isp->pro_isp) {
+		return;
+	}
+	{
+		float g = f->gain_unity > 0 ? (float)f->gain / (float)f->gain_unity : 1.0f;
+		isp->pro_gain = g < 1.0f ? 1.0f : g > 16.0f ? 16.0f : g;
+		build_gamma(isp, isp->gamma_still, true);
+	}
+	if (isp->look.lcon > 0) {
+		const uint8_t *lut = isp->look.rolloff > 0 ? isp->gamma_still : isp->gamma;
+		lcon_map(isp, f, raw, lut, isp->pro_lcon_map);
+		isp->pro_lcon_ready = true;
+	} else {
+		isp->pro_lcon_ready = false;
 	}
 }
 
@@ -3756,11 +3853,23 @@ isp_tune(struct isp *isp, float lux_index, float cct)
 	const int grid = LSC_H * LSC_W;
 
 	if (t == NULL) {
+		if (isp->pro_isp) {
+			float sc[9];
+			cam_pro_ccm_for_sensor(isp->pro_sensor, cct, isp->pro_gain, sc);
+			isp_set_ccm(isp, sc);
+		}
 		return;
 	}
 	isp->tune_gen++;
 	tune_blend(&t->ccm, lux_index, cct, 9, m);
-	isp_set_ccm(isp, m);
+	if (isp->pro_isp) {
+		float sc[9], blended[9];
+		cam_pro_ccm_for_sensor(isp->pro_sensor, cct, isp->pro_gain, sc);
+		cam_pro_ccm_blend(m, sc, 0.35f, blended);
+		isp_set_ccm(isp, blended);
+	} else {
+		isp_set_ccm(isp, m);
+	}
 	tune_blend(&t->lsc, lux_index, cct, 4 * (size_t)grid, g);
 	for (int gy = 0; gy < LSC_H; gy++) {
 		for (int gx = 0; gx < LSC_W; gx++) {

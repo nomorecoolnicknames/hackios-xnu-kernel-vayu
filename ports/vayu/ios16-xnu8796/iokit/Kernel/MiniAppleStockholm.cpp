@@ -147,6 +147,7 @@ void vayu_nfc_bridge_stop(void);
 #define VAYU_NFC_OWNER_USER  2u
 int vayu_nfc_bridge_open(unsigned owner, vayu_nfc_rx_fn rx);
 void vayu_nfc_bridge_close(unsigned owner);
+void vayu_nfc_bridge_rf_active(bool active);
 }
 
 #include "MiniDrivers.h"
@@ -540,8 +541,14 @@ static uint32_t gNfcVerbose = 1;        /* vayu_nfc_verbose=0: suppress per-fram
 static uint32_t gNfcOwnerFix;           /* vayu_nfc_owner_fix=1: propagate EBUSY & use owner API */
 static uint32_t gNfcVse;                /* vayu_nfc_vse=1: Virtual NFCEE (com.vayu.vse) */
 static uint32_t gNfcCoreNfc;            /* vayu_nfc_corenfc=1: 41 02 02 00 00; =2: RSP+empty NTF; =3: cache 21 01 and echo in 61 02 */
+/* n06-f38: vayu_nfc_rf_guard */
+static uint32_t gNfcRfGuard;            /* vayu_nfc_rf_guard=1: RF state tracker, disconnect deact, duplicate 21 03 guard */
+static uint8_t  gNfcRfState;            /* 0=IDLE, 1=DISCOVERY, 2=POLL_ACTIVE, 3=LISTEN_ACTIVE */
+static bool     gNfcRfListen;
 static uint8_t  gCoreNfcRtBuf[252];
 static uint8_t  gCoreNfcRtLen;
+static uint16_t gCoreNfcRtEntries;
+static bool     gCoreNfcRtBuilding;
 static uint32_t gNfcFwVer;              /* vayu_nfc_fwver=1: answer 20 03 A01A/A01B/A01C locally (never allow SetDownloadRequest) */
 static uint8_t  gNfcVseId = 0x01;       /* Virtual NFCEE ID (0x01 or 0xc0) */
 static uint8_t  gNfcVseConn = 0x03;
@@ -1709,6 +1716,13 @@ filter(const uint8_t * packet, unsigned length)
 		switch (oid) {
 		case 0x00:                      /* CORE_RESET */
 			gCoreNfcRtLen = 0;
+			gCoreNfcRtEntries = 0;
+			gCoreNfcRtBuilding = false;
+			if (gNfcRfGuard != 0) {
+				gNfcRfState = 0;
+				gNfcRfListen = false;
+				vayu_nfc_bridge_rf_active(false);
+			}
 			/*
 			 * N8: only NCI's two defined payloads go through: 0x00 keep configuration,
 			 * 0x01 reset configuration. Anything else (download/PN553 test modes) is
@@ -1752,12 +1766,52 @@ filter(const uint8_t * packet, unsigned length)
 	if (gid == 1) {                         /* RF management */
 		if (gNfcCoreNfc >= 3 && oid == 0x01 && length >= 5 &&
 		    packet[2] == (uint8_t)(length - 3) && packet[2] <= sizeof(gCoreNfcRtBuf)) {
-			/* NCI 1.0 sec 6.3.2: cache RF_SET_LISTEN_MODE_ROUTING_CMD payload for readback via 21 02 */
-			gCoreNfcRtLen = packet[2];
-			memcpy(gCoreNfcRtBuf, packet + 3, gCoreNfcRtLen);
+			/* NCI 1.0 sec 6.3.2: accumulate single or multi-segment (more=1 -> more=0) 21 01 routing table */
+			uint8_t more = packet[3], num = packet[4];
+			unsigned body = (unsigned)packet[2] - 2u;
+			if (!gCoreNfcRtBuilding) {
+				gCoreNfcRtLen = 2;
+				gCoreNfcRtBuf[0] = 0;
+				gCoreNfcRtEntries = 0;
+				gCoreNfcRtBuilding = true;
+			}
+			if ((unsigned)gCoreNfcRtLen + body <= sizeof(gCoreNfcRtBuf) && gCoreNfcRtEntries + num <= 255u) {
+				if (body != 0) {
+					memcpy(gCoreNfcRtBuf + gCoreNfcRtLen, packet + 5, body);
+					gCoreNfcRtLen = (uint8_t)(gCoreNfcRtLen + body);
+				}
+				gCoreNfcRtEntries = (uint16_t)(gCoreNfcRtEntries + num);
+				gCoreNfcRtBuf[1] = (uint8_t)gCoreNfcRtEntries;
+			}
+			if (more == 0) gCoreNfcRtBuilding = false;
 			stockholmLog("MiniAppleStockholm: corenfc=3: cached RF_SET_LISTEN_MODE_ROUTING (%u B, more=%u entries=%u)\n",
-			    gCoreNfcRtLen, gCoreNfcRtBuf[0], gCoreNfcRtBuf[1]);
+			    gCoreNfcRtLen, more, gCoreNfcRtEntries);
 			/* Still forward 21 01 to PN553 so real hardware applies & answers 41 01 01 00 */
+		}
+		if (gNfcRfGuard != 0 && oid == 0x03 && length >= 4) {
+			/* Guard against duplicate RF_DISCOVER while PN553 is non-idle (avoids 0x09 hang) */
+			if (gNfcRfState != 0) {
+				static const uint8_t deact_idle[4] = { 0x21, 0x06, 0x01, 0x00 };
+				stockholmLog("MiniAppleStockholm: rf_guard: RF_DISCOVER while state=%u -> pre-deactivate IDLE\n", gNfcRfState);
+				(void)vayu_nfc_bridge_send(deact_idle, sizeof(deact_idle));
+				IOSleep(10);
+			}
+			bool has_listen = false;
+			for (unsigned ri = 0; ri < packet[3] && (4u + ri * 2u) < length; ri++) {
+				if (packet[4u + ri * 2u] >= 0x80u) has_listen = true;
+			}
+			gNfcRfState = 1;
+			gNfcRfListen = has_listen;
+			vayu_nfc_bridge_rf_active(has_listen);
+		} else if (gNfcRfGuard != 0 && oid == 0x06 && length >= 4) {
+			if (packet[3] == 0x00) {
+				gNfcRfState = 0;
+				gNfcRfListen = false;
+				vayu_nfc_bridge_rf_active(false);
+			} else if (packet[3] == 0x03) {
+				gNfcRfState = 1;
+				vayu_nfc_bridge_rf_active(gNfcRfListen);
+			}
 		}
 		if (gNfcCoreNfc >= 3 && oid == 0x02 && length == 3 && packet[2] == 0x00) {
 			/* NCI 1.0 sec 6.3.3: RF_GET_LISTEN_MODE_ROUTING_RSP (41 02 01 00) + NTF (61 02 <cached>) */
@@ -2422,6 +2476,26 @@ bridgeRx(const uint8_t * packet, unsigned length)
 		ndefWatchRx(packet, length);
 	}
 	if (ref == NULL) return;
+	if (gNfcRfGuard != 0 && length >= 4) {
+		if (packet[0] == 0x61 && packet[1] == 0x05 && length >= 7) {
+			gNfcRfState = packet[6] >= 0x80u ? 3 : 2;
+			vayu_nfc_bridge_rf_active(true);
+		} else if (packet[0] == 0x61 && packet[1] == 0x06) {
+			if (packet[3] == 0x00) {
+				gNfcRfState = 0; gNfcRfListen = false;
+				vayu_nfc_bridge_rf_active(false);
+			} else if (packet[3] == 0x03) {
+				gNfcRfState = 1;
+				vayu_nfc_bridge_rf_active(gNfcRfListen);
+			}
+		} else if (packet[0] == 0x41 && packet[1] == 0x03 && packet[3] != 0x00 && packet[3] != 0x09) {
+			gNfcRfState = 0; gNfcRfListen = false;
+			vayu_nfc_bridge_rf_active(false);
+		} else if (packet[0] == 0x60 && packet[1] == 0x00) {
+			gNfcRfState = 0; gNfcRfListen = false;
+			vayu_nfc_bridge_rf_active(false);
+		}
+	}
 	if (gNfcRfLog != 0 && length >= 4) {
 		if (packet[0] == 0x61 && packet[1] == 0x03 && length >= 7) {
 			stockholmLog("MiniAppleStockholm: rf: RF_DISCOVER_NTF id=%u proto=%u tech=0x%02x n=%u\n",
@@ -2600,6 +2674,15 @@ ctlDisconnect(kern_ctl_ref kctlref, u_int32_t unit, void * unitinfo)
 	proc_selfname(procname, sizeof(procname));
 	stockholmLog("MiniAppleStockholm: %s[%d] disconnected unit %u\n", procname, proc_selfpid(), unit);
 	if (gIosLevel >= 2) {
+		if (gNfcRfGuard != 0 && gNfcRfState != 0) {
+			static const uint8_t deact_idle[4] = { 0x21, 0x06, 0x01, 0x00 };
+			stockholmLog("MiniAppleStockholm: rf_guard: disconnect in RF state %u -> RF_DEACTIVATE(IDLE)\n", gNfcRfState);
+			(void)vayu_nfc_bridge_send(deact_idle, sizeof(deact_idle));
+			IOSleep(10);
+		}
+		gNfcRfState = 0;
+		gNfcRfListen = false;
+		vayu_nfc_bridge_rf_active(false);
 		if (gNfcOwnerFix != 0) {
 			vayu_nfc_bridge_close(VAYU_NFC_OWNER_NFCD);
 		} else {
@@ -2859,6 +2942,14 @@ MiniAppleStockholmStart(void)
 			gNfcOwnerFix = 1;
 			stockholmLog("MiniAppleStockholm: f20: vayu_f20=1 umbrella presets applied (individual args override)\n");
 		}
+		uint32_t f38 = 0;
+		if (PE_parse_boot_argn("vayu_f38", &f38, sizeof(f38)) && f38 != 0) {
+			gNfcCoreNfc = 3;
+			gNfcNdef = 1;
+			gNfcFwVer = 1;
+			gNfcRfGuard = 1;
+			stockholmLog("MiniAppleStockholm: f38: vayu_f38=1 CoreNFC/NDEF/RF-guard presets applied (individual args override)\n");
+		}
 	}
 	(void)PE_parse_boot_argn("vayu_nfc_hwspoof", &gHwSpoof, sizeof(gHwSpoof));
 	/*
@@ -2982,6 +3073,7 @@ MiniAppleStockholmStart(void)
 	(void)PE_parse_boot_argn("vayu_nfc_vse", &gNfcVse, sizeof(gNfcVse));
 	(void)PE_parse_boot_argn("vayu_nfc_corenfc", &gNfcCoreNfc, sizeof(gNfcCoreNfc));
 	(void)PE_parse_boot_argn("vayu_nfc_fwver", &gNfcFwVer, sizeof(gNfcFwVer));
+	(void)PE_parse_boot_argn("vayu_nfc_rf_guard", &gNfcRfGuard, sizeof(gNfcRfGuard));
 	if (gNfcCoreNfc != 0 || gNfcFwVer != 0) {
 		stockholmLog("MiniAppleStockholm: f21: corenfc=%u fwver=%u\n", gNfcCoreNfc, gNfcFwVer);
 	}

@@ -534,6 +534,8 @@ HakiosGPUStart(void)
 		IOLog("HakiosGPU: evict_unlocked=%d poll_free=%d\n", gGPUEvictUnlocked ? 1 : 0, gGPUPollFree ? 1 : 0);
 	}
 	/* (both 0 unless the boot arguments are there: with them off not one branch below changes anything) */
+/* n06-f38: gpu_fair_f38 */
+	{ uint32_t f38_g = 0; if (PE_parse_boot_argn("vayu_f38", &f38_g, sizeof(f38_g)) && f38_g != 0) fair_ms = 30; }
 	(void) PE_parse_boot_argn("vayu_gpu_fair_ms", &fair_ms, sizeof(fair_ms));
 	(void) PE_parse_boot_argn("vayu_gpu_sel_flush", &sel_flush, sizeof(sel_flush));
 	vayu_gpu_fair_init(&gGPUFair, fair_ms, sel_flush != 0, gpuFairNow, gpuFairDone, NULL);

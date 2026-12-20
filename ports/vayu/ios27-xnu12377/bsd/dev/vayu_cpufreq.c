@@ -569,6 +569,16 @@ raise_l3(bool dry)
 	}
 	l3_raised.base = base;
 	l3_raised.was = l3_raised.rest = state;
+	{
+		uint32_t _f38 = 0, _l3low = 0;
+		(void)PE_parse_boot_argn("vayu_i27_f38", &_f38, sizeof(_f38));
+		_l3low = (_f38 != 0) ? 1u : 0u;
+		(void)PE_parse_boot_argn("vayu_l3_low", &_l3low, sizeof(_l3low));
+		if (_l3low != 0) {
+			l3_raised.rest = 0;
+			tell("cpufreq: vayu: L3: vayu_l3_low=1: idle/rest row 0 instead of boot row %u\n", state);
+		}
+	}
 	l3_raised.top = top.index;
 	l3_raised.written = top.index;
 	l3_raised.wrote = true;

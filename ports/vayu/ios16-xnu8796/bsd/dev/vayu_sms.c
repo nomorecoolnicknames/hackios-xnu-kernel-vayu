@@ -214,6 +214,11 @@ struct sms_state {
 	uint32_t last_result, last_error, last_message, last_gsm_cause, last_failure;
 	uint8_t mr;
 	uint32_t real;                          /* vayu_sms_real=1: the whole SMS path, see the header */
+	uint32_t sms_fix;                       /* f38 (vayu_sms_fix=1): skip error-47 sweep storm, 5s retry, quiet 0-msg dedupe */
+	bool store_not_ready;                   /* last List failed with QMI error 47 (DEVICE_NOT_READY) */
+	uint32_t not_ready_retries;
+	uint32_t list_last_count;               /* last logged count for quiet refresh dedupe */
+	bool list_count_logged;
 	uint32_t segments_sent, parts, joined, reports;  /* what vayu_sms_real=1 did (STATUS) */
 	uint32_t reports_delivered, reports_failed;      /* reports by what their TP-ST says */
 	uint32_t memory_full, memory_full_active;       /* WMS 0x003F: decoded, and still full */
@@ -1068,6 +1073,7 @@ sms_refresh_store(uint8_t storage, bool quiet)
 	static const struct sms_dump list_dump = { .response = true };
 	uint8_t tags[2];
 	uint32_t tag_count = 0, found = 0;
+	bool any_listed = false;
 
 	if (sms.list_mode == 1) {
 		tags[tag_count++] = VAYU_SMS_QMI_TAG_MT_NOT_READ;
@@ -1142,8 +1148,17 @@ sms_refresh_store(uint8_t storage, bool quiet)
 				say("vayu-sms: list messages: the modem uses TLV 0x%02x for the list\n",
 				    (unsigned int)list_id);
 			}
-			say("vayu-sms: list messages: tag %u answered; storage %u lists %u message(s)\n",
-			    (unsigned int)tags[attempt], (unsigned int)storage, (unsigned int)list.count);
+			any_listed = true;
+			sms.store_not_ready = false;
+			sms.not_ready_retries = 0;
+			/* f38: suppress 60 s log spam on quiet refreshes when storage count stays 0. */
+			if (!sms.sms_fix || !quiet || !sms.list_count_logged ||
+			    list.count != 0 || sms.list_last_count != list.count) {
+				say("vayu-sms: list messages: tag %u answered; storage %u lists %u message(s)\n",
+				    (unsigned int)tags[attempt], (unsigned int)storage, (unsigned int)list.count);
+				sms.list_last_count = list.count;
+				sms.list_count_logged = true;
+			}
 			for (uint32_t i = 0; i < list.count; i++) {
 				if (sms.stop) {
 					break;
@@ -1156,8 +1171,26 @@ sms_refresh_store(uint8_t storage, bool quiet)
 					listed_now++;
 				}
 			}
+			/* f38: on initial/explicit sweep with list_mode==0 and 0 unread, also check tag 0 (MT_READ). */
+			if (sms.sms_fix != 0 && !quiet && sms.list_mode == 0 && list.count == 0 &&
+			    attempt + 1 < tag_count) {
+				continue;
+			}
 			return listed_now;
+		} else if (sms.sms_fix != 0 && response.result.error == 47) {
+			sms.store_not_ready = true;
+			break;
 		}
+	}
+	if (any_listed) {
+		return 0;
+	}
+	if (sms.sms_fix != 0 && sms.store_not_ready) {
+		if (!quiet) {
+			say("vayu-sms: storage %u not ready yet (QMI error 47, USIM initializing); "
+			    "skipping Raw Read sweep, retrying in 5 s\n", (unsigned int)storage);
+		}
+		return 0;
 	}
 	if (!quiet) {
 		say("vayu-sms: list messages is not answered; sweeping the first %u indices of storage %u\n",
@@ -1998,7 +2031,12 @@ sms_thread(void *argument __unused, wait_result_t wait __unused)
 	sms_configure_events();
 	/* stored messages can be read whether or not the event report was accepted */
 	(void)sms_refresh_store((uint8_t)sms.store, false);
-	sms.next_refresh_ms = now_ms() + (uint64_t)sms.refresh_s * 1000;
+	if (sms.sms_fix != 0 && sms.store_not_ready && sms.not_ready_retries < 6) {
+		sms.not_ready_retries++;
+		sms.next_refresh_ms = now_ms() + 5000;
+	} else {
+		sms.next_refresh_ms = now_ms() + (uint64_t)sms.refresh_s * 1000;
+	}
 	sms.next_config_ms = now_ms() + 20000;
 
 	for (;;) {
@@ -2039,8 +2077,14 @@ sms_thread(void *argument __unused, wait_result_t wait __unused)
 			continue;
 		}
 		if (sms.refresh_s != 0 && now_ms() >= sms.next_refresh_ms) {
-			sms.next_refresh_ms = now_ms() + (uint64_t)sms.refresh_s * 1000;
 			(void)sms_refresh_store((uint8_t)sms.store, true);
+			/* f38: continue 5 s retry until USIM ready */
+			if (sms.sms_fix != 0 && sms.store_not_ready && sms.not_ready_retries < 6) {
+				sms.not_ready_retries++;
+				sms.next_refresh_ms = now_ms() + 5000;
+			} else {
+				sms.next_refresh_ms = now_ms() + (uint64_t)sms.refresh_s * 1000;
+			}
 			continue;
 		}
 		delay_for_interval(200, NSEC_PER_MSEC);
@@ -2827,6 +2871,19 @@ vayu_sms_start(struct vayu_qrtr *q)
 		PE_parse_boot_argn("vayu_sms_strict", &strict, sizeof(strict));
 		sms.strict = strict == 1;
 		sms.real = real;
+		{
+			uint32_t f38 = 0, sf = 0;
+			if (PE_parse_boot_argn("vayu_f38", &f38, sizeof(f38)) && f38 != 0) sf = 1;
+			PE_parse_boot_argn("vayu_sms_fix", &sf, sizeof(sf));
+			sms.sms_fix = sf;
+			sms.store_not_ready = false;
+			sms.not_ready_retries = 0;
+			sms.list_last_count = 0;
+			sms.list_count_logged = false;
+			if (sms.sms_fix != 0) {
+				say("vayu-sms: vayu_sms_fix=1: error-47 5s retry, quiet 0-msg dedupe, tag-0 check\n");
+			}
+		}
 		if ((level == 1 || level == 2) && qmux != 0 && coexist != 1) {
 			say("vayu-sms: vayu_sms=%u with vayu_qmux=%u: CommCenter is the WMS client through the bridge, so "
 			    "the kernel's is not started (taken as vayu_sms=3; vayu_sms_coexist=1 keeps both)\n", level, qmux);

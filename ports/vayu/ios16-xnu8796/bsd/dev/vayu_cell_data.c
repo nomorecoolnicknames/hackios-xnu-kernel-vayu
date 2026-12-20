@@ -475,6 +475,8 @@ data_request(const char *what, uint32_t node, uint32_t port, uint16_t message,
 	return data_request_ms(what, node, port, message, req_ei, req, resp_ei, resp, result, DATA_REPLY_MS);
 }
 
+static uint32_t cell_roam_fix;          /* f37 (vayu_cell_roam_fix=1): reset sub_done, WDS 0x22 ind, recover DATA_FAILED */
+static uint32_t cell_lte_fix;           /* f38 (vayu_lte_fix=1): clean WDA DL agg=0 params & benign 0x3f note */
 #include "vayu_cell_session.inc"
 #include "vayu_cell_policy.inc"
 
@@ -586,6 +588,9 @@ data_cleanup(void)
 		return;
 	}
 	data.cleanup = false;
+	if (cell_roam_fix != 0) {
+		data.sub_done = false;
+	}
 	if (data.restart && !data.session_uncertain) {
 		data.stage = DATA_DPM;
 		data.stage_attempts = 0;
@@ -692,14 +697,16 @@ data_wda_say_applied(const char *tag, const struct vayu_cell_wda_set_format_req 
 		    "%u\n", resp->dl_datagrams, req->downlink_max_datagrams);
 	}
 	if (resp->dl_size_valid && resp->dl_size != req->downlink_max_size) {
-		/* 0x3f is what m2's reply carried for a request of 0x3800, and no IPv4 packet fits in
-		 * it: with a bound like that the modem can only hand the AP pieces, which is what the
-		 * EP11 buffers held (4..28 bytes, no whole packet).  Not a guess about the modem -- the
-		 * two numbers are printed and the run that wants one element per buffer asks for it. */
-		say("vayu-cell-data: WDA: the modem applied downlink max size %#x, the request was %#x%s; "
-		    "a buffer limit below an MTU cannot carry a whole packet, and vayu_cell_wda_dl_agg=0 "
-		    "asks for one element per buffer instead\n", resp->dl_size, req->downlink_max_size,
-		    resp->dl_size < 1500 ? " (below an Ethernet MTU)" : "");
+		if (cell_lte_fix != 0 && resp->dl_valid && resp->dl == 0) {
+			say("vayu-cell-data: WDA: modem returned TLV 0x16=%#x with DL agg=0 (asked %#x): "
+			    "DL agg=0 delivers unaggregated bare IP frames up to WAN_RX buffer size (16384 B)\n",
+			    resp->dl_size, req->downlink_max_size);
+		} else {
+			say("vayu-cell-data: WDA: the modem applied downlink max size %#x, the request was %#x%s; "
+			    "a buffer limit below an MTU cannot carry a whole packet, and vayu_cell_wda_dl_agg=0 "
+			    "asks for one element per buffer instead\n", resp->dl_size, req->downlink_max_size,
+			    resp->dl_size < 1500 ? " (below an Ethernet MTU)" : "");
+		}
 	}
 }
 
@@ -1601,7 +1608,36 @@ data_round(void)
 		}
 		return;
 	}
-	if (data.stage == DATA_FAILED || data.stage == DATA_PORT) {
+	if (data.stage == DATA_PORT) {
+		return;
+	}
+	if (data.stage == DATA_FAILED) {
+		if (cell_roam_fix != 0 && !data.stop && data.wds_there) {
+			struct vayu_cell_wds_pss_resp pss = { 0 };
+			int pret = data_request("WDS Get Packet Service Status (roam recovery)",
+			    data.wds_node, data.wds_port, VAYU_CELL_WDS_GET_PACKET_SERVICE_STATUS,
+			    NULL, NULL, vayu_cell_wds_pss_resp_ei, &pss, &pss.result);
+			if (pret == 0 && pss.status_valid && pss.status == 1) {
+				say("vayu-cell-data: roam recovery: WDS reports DISCONNECTED -> clearing "
+				    "session_uncertain and restarting PDN\n");
+				data.session_uncertain = false;
+				data.wds_handle = 0;
+				data.sub_done = false;
+				data.stop_attempts = 0;
+				data.stage = DATA_DPM;
+				data.stage_attempts = 0;
+				data.next_ms = now_ms() + 2000;
+			} else if (pret == 0 && pss.status_valid && pss.status == VAYU_CELL_WDS_CONNECTED) {
+				say("vayu-cell-data: roam recovery: WDS reports CONNECTED -> adopting settings\n");
+				data.session_uncertain = false;
+				data.stop_attempts = 0;
+				data.stage = DATA_SETTINGS;
+				data.stage_attempts = 0;
+				data.next_ms = now_ms();
+			} else {
+				data.next_ms = now_ms() + 10000;
+			}
+		}
 		return;
 	}
 	if (!vayu_ipa_ready() || (!data_packet_path_ready() && !(data.lte && data.control_only))) {
@@ -1672,7 +1708,8 @@ data_thread(void *argument __unused, wait_result_t wait __unused)
 	uint64_t waited_ms = 0;
 	int ret;
 
-	ret = qmi_handle_init(&data.qmi, DATA_HANDLE_MAX, &data_qmi_ops, cell_session_diag == 1 ? session_handlers : NULL);
+	ret = qmi_handle_init(&data.qmi, DATA_HANDLE_MAX, &data_qmi_ops,
+	    (cell_session_diag == 1 || cell_roam_fix != 0) ? session_handlers : NULL);
 	if (ret < 0) {
 		say("vayu-cell-data: qmi_handle_init: %d\n", ret);
 		goto out;
@@ -1845,6 +1882,14 @@ vayu_cell_data_start(struct vayu_qrtr *q)
 	PE_parse_boot_argn("vayu_cell_wda_get_first", &cell_wda_get_first, sizeof(cell_wda_get_first));
 	if (cell_wda_get_first > 1) cell_wda_get_first = 0;
 	PE_parse_boot_argn("vayu_cell_session_diag", &cell_session_diag, sizeof(cell_session_diag));
+	{
+		uint32_t f37 = 0;
+		if (PE_parse_boot_argn("vayu_f37", &f37, sizeof(f37)) && f37 != 0) cell_roam_fix = 1;
+	}
+	PE_parse_boot_argn("vayu_cell_roam_fix", &cell_roam_fix, sizeof(cell_roam_fix));
+	if (cell_roam_fix != 0) {
+		say("vayu-cell-data: vayu_cell_roam_fix=1: sub_done reset + WDS 0x22 auto-reconnect + DATA_FAILED recovery\n");
+	}
 	PE_parse_boot_argn("vayu_ipa_dl_observe", &cell_dl_observe, sizeof(cell_dl_observe));
 	if (cell_session_diag > 1) cell_session_diag = 0;
 	if (cell_dl_observe > 1) cell_dl_observe = 0;
@@ -1864,8 +1909,8 @@ vayu_cell_data_start(struct vayu_qrtr *q)
 	data.lte = want_lte || want_wds;
 	data.wds = want_wds;
 	{
-		uint32_t watch = 0;
-
+		uint32_t watch = 0, f37 = 0;
+		if (PE_parse_boot_argn("vayu_f37", &f37, sizeof(f37)) && f37 != 0) watch = 1;
 		PE_parse_boot_argn("vayu_cell_data_watch", &watch, sizeof(watch));
 		data.watch_up = watch == 1;
 		watch = 0;
@@ -1926,7 +1971,23 @@ vayu_cell_data_start(struct vayu_qrtr *q)
 			data.wda_ul_agg = 0;
 		}
 		data.wda_dl_agg = VAYU_CELL_QMAP;
-		v = VAYU_CELL_QMAP;
+		{
+			uint32_t f37 = 0, f38 = 0;
+			if (PE_parse_boot_argn("vayu_f37", &f37, sizeof(f37)) && f37 != 0) data.wda_dl_agg = 0;
+			if (PE_parse_boot_argn("vayu_f38", &f38, sizeof(f38)) && f38 != 0) cell_lte_fix = 1;
+			PE_parse_boot_argn("vayu_lte_fix", &cell_lte_fix, sizeof(cell_lte_fix));
+			if (cell_lte_fix != 0) {
+				data.wda_dl_agg = 0;
+				uint32_t tmp = 0;
+				if (!PE_parse_boot_argn("vayu_cell_wda_dl_datagrams", &tmp, sizeof(tmp))) {
+					data.wda_dl_datagrams = 1;
+				}
+				if (!PE_parse_boot_argn("vayu_cell_wda_dl_size", &tmp, sizeof(tmp))) {
+					data.wda_dl_size = VAYU_BBQ_WDA_DL_SIZE_FIX;
+				}
+			}
+		}
+		v = data.wda_dl_agg;
 		if (PE_parse_boot_argn("vayu_cell_wda_dl_agg", &v, sizeof(v)) && v <= 0x11) {
 			data.wda_dl_agg = v;
 		}

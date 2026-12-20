@@ -534,7 +534,15 @@ load(void)
 		uint32_t delay = 0;
 
 		gKS.locked = true;
-		gKS.unlockedOnce = false;
+		/* n06-f38: gAKSNotifyState sync */
+		uint32_t bioBfuOk = 0, f37 = 0, f38 = 0;
+		if ((PE_parse_boot_argn("vayu_f37", &f37, sizeof(f37)) && f37 != 0) ||
+		    (PE_parse_boot_argn("vayu_f38", &f38, sizeof(f38)) && f38 != 0)) bioBfuOk = 1;
+		PE_parse_boot_argn("vayu_bio_bfu_ok", &bioBfuOk, sizeof(bioBfuOk));
+		gKS.unlockedOnce = (bioBfuOk != 0 && bioUnlockEnabled());
+		if (gKS.unlockedOnce) {
+			gAKSNotifyState = true;
+		}
 		if (gKS.record.blockedUntil > now) {
 			uint64_t left = gKS.record.blockedUntil - now;
 			uint32_t most = delayAfter(gKS.record.failedAttempts);
@@ -628,6 +636,7 @@ tryPasscode(const uint8_t * passcode, size_t length, bool unlock, bool * changed
 			gKS.unlockedOnce = true;
 			*first = true;
 		}
+		gAKSNotifyState = true;
 	}
 	return kIOReturnSuccess;
 }
@@ -1421,6 +1430,7 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 			first = true;
 			changed = true;
 		}
+		gAKSNotifyState = true;
 		ret = kIOReturnSuccess;
 		break;
 

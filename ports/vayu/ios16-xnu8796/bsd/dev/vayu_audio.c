@@ -107,6 +107,10 @@ extern void loader_log_putc(char c);
 
 static uint32_t level, want_i2c, xnu_tlmm;
 static uint32_t mic_ios;                /* vayu_mic=1: /dev/hakios-mic for iOS's audio plug-in */
+static uint32_t call_mic_share;         /* f37 (vayu_call_mic_share=1): pause /dev/hakios-mic during voice calls */
+static uint32_t call_audio_fast_stop;   /* f38 (vayu_calls_fix=1): honor hangup immediately during START VOICE retry */
+static volatile bool mic_paused_for_call;
+static volatile bool call_conv_rearm;
 static bool jack_mic_wanted;            /* vayu_jack_mic=1: TRRS headset mic (AMIC2/MICBIAS2) */
 static uint32_t mic_order = 1;          /* 1: the codec's TX first, then AFE 0x4001 (R15); 0: the AFE port first (test9) */
 static uint32_t mic_words_once;         /* the ASM read command's words, said once per boot */
@@ -4680,7 +4684,7 @@ mic_feed(void)
 		 * R18: iOS closing the node ends the feed here and now (the caller takes the path down and the
 		 * next open re-initialises it). R17 kept it up for 30 minutes on this check alone.
 		 */
-		if (!ios_wants || mic_stopping) {
+		if (!ios_wants || mic_stopping || mic_paused_for_call) {
 			break;
 		}
 		/*
@@ -4890,7 +4894,7 @@ ios_mic_thread(__unused void *parameter, __unused wait_result_t result)
 		bool ok = true;
 		unsigned rebuilds = 0;
 
-		while (!ios_wants && !mic_stopping) {
+		while ((!ios_wants || mic_paused_for_call) && !mic_stopping) {
 			delay_for_interval(20, NSEC_PER_MSEC);
 		}
 		if (mic_stopping) {
@@ -4914,6 +4918,10 @@ ios_mic_thread(__unused void *parameter, __unused wait_result_t result)
 		if (mic_stopping) {
 			lck_mtx_unlock(&mic_lock);
 			break;
+		}
+		if (mic_paused_for_call) {
+			lck_mtx_unlock(&mic_lock);
+			continue;
 		}
 		mic_recordings++;
 		mic_say("iOS records (%u): the path up\n", mic_recordings);
@@ -4948,8 +4956,8 @@ ios_mic_thread(__unused void *parameter, __unused wait_result_t result)
 				ok = true;
 				break;
 			}
-			if (result == MIC_FEED_FAILED || rebuilds >= MIC_REBUILDS || !ios_wants || mic_stopping) {
-				ok = result == MIC_FEED_OK;
+			if (result == MIC_FEED_FAILED || rebuilds >= MIC_REBUILDS || !ios_wants || mic_stopping || mic_paused_for_call) {
+				ok = (result == MIC_FEED_OK) || mic_paused_for_call;
 				break;
 			}
 			rebuilds++;
@@ -5927,10 +5935,19 @@ voice_begin(uint32_t mode, struct voice_parms *p)
 	    mode == 4 ? "the passive sessions only, no START VOICE" :
 	    "the AFE's own loopback only (no voice services)", p->secs, p->topo != 0 ? "EC/NS + default" : "pass-through");
 	if (mic_ios) {
-		voice_say("vayu_mic=1 owns the microphone's port %#x: vayu_voice is not done (drop vayu_mic)\n", mic_port_id);
-		return false;
+		if (call_mic_share == 0) {
+			voice_say("vayu_mic=1 owns the microphone's port %#x: vayu_voice is not done (drop vayu_mic)\n", mic_port_id);
+			return false;
+		}
+		mic_paused_for_call = true;
+		for (unsigned ms = 0; ms < 600 && mic_active; ms += 5) {
+			delay_for_interval(5, NSEC_PER_MSEC);
+		}
+		voice_say("vayu_call_mic_share=1: paused /dev/hakios-mic (active=%u) so q6voice owns AFE %#x\n",
+		    mic_active ? 1u : 0u, mic_port_id);
 	}
 	if (!vayu_jack_ready()) {
+		mic_paused_for_call = false;
 		voice_say("the codec is not up: vayu_voice needs vayu_jack>=2 (the microphones are its SLIMbus TX)\n");
 		return false;
 	}
@@ -5953,6 +5970,7 @@ voice_begin(uint32_t mode, struct voice_parms *p)
 		voice_say("FAILED: the voice path is not up (see the line above)\n");
 		voice_destroy();
 		voice_ports_down(p->tx_port);
+		mic_paused_for_call = false;
 		return false;
 	}
 	if (p->afe_loop || mode == 5) {
@@ -6152,6 +6170,9 @@ vayu_audio_call_audio_conversation(int on)
 		return;
 	}
 	if (on != 0) {
+		if (call_mic_share != 0) {
+			call_conv_rearm = true;
+		}
 		if (call_route_want == 0) {
 			call_route_want = 1;
 		}
@@ -6513,20 +6534,37 @@ call_audio_thread(void *arg __unused, wait_result_t wr __unused)
 		call_route_leg();
 		call_route_apply();
 		call_level_apply(p.dvc);
-		if (!voice.started && (mode == 2 || mode == 3) && !gave_up_said) {
+		if (call_conv_rearm) {
+			call_conv_rearm = false;
+			if (!voice.started && gave_up_said) {
+				gave_up_said = false;
+				p.began = mach_absolute_time();
+				voice_say("vayu_call_mic_share=1: CONVERSATION arrived after ring timeout -> re-arming START VOICE\n");
+			}
+		}
+		if (!(call_audio_fast_stop != 0 && call_audio_pending == 2) &&
+		    !voice.started && (mode == 2 || mode == 3) && !gave_up_said) {
 			if (voice_start_give_up(&p, call_audio_retry)) {
 				voice_say("vayu_call_audio=1: START VOICE was not taken in %u s: the path stays up "
 				    "without it (the call's state is the modem's)\n", call_audio_retry);
 				gave_up_said = true;
 			} else {
-				delay_for_interval(2, NSEC_PER_SEC);
-				if (voice_start()) {
-					uint64_t ns;
-					absolutetime_to_nanoseconds(mach_absolute_time() - p.began, &ns);
-					voice_say("vayu_call_audio=1: START VOICE taken on the retry, %llu ms into the call's path\n",
-					    ns / NSEC_PER_MSEC);
+				if (call_audio_fast_stop != 0) {
+					for (unsigned w = 0; w < 20 && call_audio_pending != 2; w++) {
+						delay_for_interval(100, NSEC_PER_MSEC);
+					}
+				} else {
+					delay_for_interval(2, NSEC_PER_SEC);
 				}
-				continue;
+				if (!(call_audio_fast_stop != 0 && call_audio_pending == 2)) {
+					if (voice_start()) {
+						uint64_t ns;
+						absolutetime_to_nanoseconds(mach_absolute_time() - p.began, &ns);
+						voice_say("vayu_call_audio=1: START VOICE taken on the retry, %llu ms into the call's path\n",
+						    ns / NSEC_PER_MSEC);
+					}
+					continue;
+				}
 			}
 		}
 		if (!ready_said && (voice.started || gave_up_said)) {
@@ -6561,6 +6599,8 @@ call_audio_thread(void *arg __unused, wait_result_t wr __unused)
 				voice_say("vayu_call_audio=1: the call's path is down to come back as vayu_voice=%u\n", next);
 			} else {
 				call_route_want = 0;
+				mic_paused_for_call = false;
+				call_conv_rearm = false;
 				voice_say("vayu_call_audio=1: the call is over: the voice path is down\n");
 			}
 			continue;
@@ -7190,6 +7230,22 @@ vayu_audio_init(void)
 		{ uint32_t nf15 = 0; if (PE_parse_boot_argn("vayu_net_f15", &nf15, sizeof(nf15)) && nf15 != 0) { call_route_arg = 1; call_route_fb = 1; } }
 		PE_parse_boot_argn("vayu_call_route", &call_route_arg, sizeof(call_route_arg));
 		PE_parse_boot_argn("vayu_call_route_fb", &call_route_fb, sizeof(call_route_fb));
+		{
+			uint32_t f37 = 0;
+			if (PE_parse_boot_argn("vayu_f37", &f37, sizeof(f37)) && f37 != 0) call_mic_share = 1;
+		}
+		PE_parse_boot_argn("vayu_call_mic_share", &call_mic_share, sizeof(call_mic_share));
+		if (call_mic_share != 0) {
+			say("vayu-audio: vayu_call_mic_share=1: /dev/hakios-mic pauses cleanly during q6voice calls\n");
+		}
+		{
+			uint32_t f38 = 0;
+			if (PE_parse_boot_argn("vayu_f38", &f38, sizeof(f38)) && f38 != 0) call_audio_fast_stop = 1;
+		}
+		PE_parse_boot_argn("vayu_calls_fix", &call_audio_fast_stop, sizeof(call_audio_fast_stop));
+		if (call_audio_fast_stop != 0) {
+			say("vayu-audio: vayu_calls_fix=1: immediate q6voice teardown on hangup during ringing/dialing\n");
+		}
 		if (call_route_fb != 0) {
 			say("vayu-audio: vayu_call_route_fb=1: an amplifier that does not come up leaves the "
 			    "call on the loudspeaker and the record's route says 2 (the chip that plays)\n");

@@ -215,6 +215,7 @@ static struct {
 	char    name[IFNAMSIZ];         /* "en1" or "pdp_ip0", decided once by the boot arg */
 	struct cell_net_request request;
 	bool     pending;
+	bool     route_reassert;
 	uint32_t request_generation;    /* the last request copied into `request` */
 	struct cell_net_applied applied;
 	uint32_t applied_generation;
@@ -230,6 +231,7 @@ static LCK_MTX_DECLARE(cell_net_lock, &cell_net_lock_group);
 /* vayu_cell_ipv6=1: explicit opt-in override of vayu_ipv4_only=1 for the cellular interface
  * (pdp_ip0/en1); checked by bsd/netinet6/in6_ifattach.c while keeping en0 IPv4-only. */
 int vayu_cell_ipv6_override;
+static uint32_t cell_lte_fix;           /* f38 (vayu_lte_fix=1): RX MRU >= 1500 + unconditional default route reassert */
 
 /* Same index line shape as vayu_cell_data.c: vayu-data: S9 EN1|PDP_IP0 IFNET: OK|ERROR ... */
 static void
@@ -1246,19 +1248,35 @@ cell_net_thread(void *argument __unused, wait_result_t wait __unused)
 	for (;;) {
 		struct cell_net_applied applied;
 
-		while (!cell_net.pending) {
+		bool do_reassert;
+		while (!cell_net.pending && !cell_net.route_reassert) {
 			msleep(&cell_net.pending, &cell_net_lock, PZERO, "vayu-cell-net", NULL);
 		}
+		do_reassert = cell_net.route_reassert && !cell_net.pending;
+		cell_net.route_reassert = false;
 		request = cell_net.request;
 		cell_net.pending = false;
 		applied = cell_net.applied;
 		lck_mtx_unlock(&cell_net_lock);
 
-		cell_net_apply(&request, &applied, &so);
+		if (do_reassert) {
+			/* f38: en0 may have overwritten kernel default route while applied.route_set stayed true. */
+			if (cell_net.default_route && applied.fully_configured && applied.gateway != 0 &&
+			    (!applied.route_set || cell_lte_fix != 0)) {
+				if (cell_lte_fix != 0 && applied.route_set) {
+					cell_net_route_delete(applied.gateway);
+				}
+				applied.route_set = cell_net_route_add(applied.gateway);
+			}
+		} else {
+			cell_net_apply(&request, &applied, &so);
+		}
 
 		lck_mtx_lock(&cell_net_lock);
 		cell_net.applied = applied;
-		cell_net.applied_generation = request.generation;
+		if (!do_reassert) {
+			cell_net.applied_generation = request.generation;
+		}
 	}
 }
 
@@ -1605,6 +1623,14 @@ vayu_cell_net_init(void)
 	{
 		uint32_t ping = 0;
 
+		{
+			uint32_t f38 = 0;
+			if (PE_parse_boot_argn("vayu_f38", &f38, sizeof(f38)) && f38 != 0) cell_lte_fix = 1;
+			PE_parse_boot_argn("vayu_lte_fix", &cell_lte_fix, sizeof(cell_lte_fix));
+			if (cell_lte_fix != 0) {
+				say("vayu-cell-net: vayu_lte_fix=1: RX MRU >= 1500 B + unconditional default-route reassert\n");
+			}
+		}
 		PE_parse_boot_argn("vayu_cell_ping", &ping, sizeof(ping));
 		PE_parse_boot_argn("vayu_cell_boundary_diag", &cell_boundary_diag, sizeof(cell_boundary_diag));
 		PE_parse_boot_argn("vayu_cell_probe_udp_dns", &cell_probe_udp_dns, sizeof(cell_probe_udp_dns));
@@ -1767,10 +1793,20 @@ vayu_cell_net_input(uint8_t mux, const uint8_t *packet, size_t length)
 		} else cell_net_ping_input(packet, total);
 	}
 	ifp = cell_net.ifp;
-	if (ifp == NULL || total > ifnet_mtu(ifp) ||
+	if (ifp == NULL ||
 	    (ifnet_flags(ifp) & (IFF_UP | IFF_RUNNING)) != (IFF_UP | IFF_RUNNING)) {
 		cell_net.rx_dropped++;
 		return;
+	}
+	{
+		size_t rx_limit = ifnet_mtu(ifp);
+		if (cell_lte_fix != 0 && rx_limit < 1500u) {
+			rx_limit = 1500u;
+		}
+		if (total > rx_limit) {
+			cell_net.rx_dropped++;
+			return;
+		}
 	}
 	if (mbuf_allocpacket(MBUF_DONTWAIT, total, &chunks, &mbuf) != 0) {
 		cell_net.rx_dropped++;
@@ -1795,6 +1831,19 @@ vayu_cell_net_input(uint8_t mux, const uint8_t *packet, size_t length)
 	} else {
 		cell_net.rx_dropped++;
 	}
+}
+
+void
+vayu_cell_net_reassert_default(void)
+{
+	lck_mtx_lock(&cell_net_lock);
+	if (cell_net.thread_started && cell_net.default_route && cell_net.request.up &&
+	    cell_net.applied.fully_configured && (!cell_net.applied.route_set || cell_lte_fix != 0) &&
+	    cell_net.applied.gateway != 0) {
+		cell_net.route_reassert = true;
+		wakeup(&cell_net.pending);
+	}
+	lck_mtx_unlock(&cell_net_lock);
 }
 
 void
