@@ -864,6 +864,7 @@ static struct {
 	bool screen_hold;                       /* the slowest rows because of it (the thermal thread's view) */
 	uint32_t ui_pressure_ms;                /* cpufreq_ui_pressure_ms: late-frame compositor floor duration */
 	uint64_t pressure_until;                /* ns until the compositor floor expires */
+	uint32_t busy_floor_khz;                /* F43_09_CPUFREQ_BUSY_FLOOR_FIELD: cpufreq_busy_floor (MHz->kHz, default 0) */
 } governor;
 
 /* Nanoseconds on the monotonic clock (defined below effective_level() and used by its neighbours). */
@@ -1046,6 +1047,13 @@ governor_prop_sample(uint32_t domain, uint32_t most)
 			if (fl < want) {
 				want = fl;
 			}
+		}
+	}
+	/* F43_09_CPUFREQ_BUSY_FLOOR_CLAMP: opt-in busy-core floor (default 0) independent of hakios_display_frames() */
+	if (governor.busy_floor_khz != 0 && most >= GOVERNOR_BUSY_TOP) {
+		uint32_t bf = ladder_step_for(d, governor.busy_floor_khz);
+		if (bf < want) {
+			want = bf;
 		}
 	}
 	if (want == now) {
@@ -1580,7 +1588,7 @@ static void
 governor_power_init(void)
 {
 	uint32_t prop = 0, head = 125, up = 1, down = 3, dwell = 300, pct = 100, screen = 0, screen_ms = 5000, fix = 0;
-	uint32_t pressure = 0, idle_tick = 0, uf = 0, uf_ms = 200;
+	uint32_t pressure = 0, idle_tick = 0, uf = 0, uf_ms = 200, busy_floor_mhz = 0; /* F43_09_CPUFREQ_BUSY_FLOOR_PARSE */
 
 	PE_parse_boot_argn("cpufreq_gov_prop", &prop, sizeof(prop));
 	PE_parse_boot_argn("cpufreq_gov_head", &head, sizeof(head));
@@ -1595,6 +1603,7 @@ governor_power_init(void)
 	PE_parse_boot_argn("cpufreq_idle_tick_ms", &idle_tick, sizeof(idle_tick));
 	PE_parse_boot_argn("cpufreq_ui_floor", &uf, sizeof(uf));
 	PE_parse_boot_argn("cpufreq_ui_floor_ms", &uf_ms, sizeof(uf_ms));
+	PE_parse_boot_argn("cpufreq_busy_floor", &busy_floor_mhz, sizeof(busy_floor_mhz)); /* F43_09_CPUFREQ_BUSY_FLOOR_BOOTARG */
 
 	if (idle_tick != 0) {
 		thermal_idle_tick_ms = idle_tick < 100 ? 100 : idle_tick > 2000 ? 2000 : idle_tick;
@@ -1609,6 +1618,13 @@ governor_power_init(void)
 	governor.ui_pressure_ms = pressure > 5000 ? 5000 : pressure;
 	ui_floor = uf != 0 ? 1 : 0;
 	ui_floor_ms = uf_ms < 50 ? 50 : uf_ms > 2000 ? 2000 : uf_ms;
+	/* F43_09_CPUFREQ_BUSY_FLOOR_ASSIGN: 0 = off (default); non-zero clamped to [300..3000] MHz */
+	if (busy_floor_mhz != 0) {
+		uint32_t clamped_mhz = busy_floor_mhz < 300 ? 300 : busy_floor_mhz > 3000 ? 3000 : busy_floor_mhz;
+		governor.busy_floor_khz = clamped_mhz * 1000u;
+	} else {
+		governor.busy_floor_khz = 0;
+	}
 	governor.screen_off = screen;
 	governor.screen_off_ms = screen_ms > 600000 ? 600000 : screen_ms;
 	if (governor.prop) {
@@ -1627,6 +1643,12 @@ governor_power_init(void)
 	if (ui_floor != 0) {
 		tell("cpufreq: vayu: compositor floor on (cpufreq_ui_floor=1): not below the ~3/4 row while a frame is "
 		    "shown, and %u ms after\n", ui_floor_ms);
+	}
+	/* F43_09_CPUFREQ_BUSY_FLOOR_LOG */
+	if (governor.busy_floor_khz != 0) {
+		tell("cpufreq: vayu: busy floor on (cpufreq_busy_floor=%u): >= %u MHz when busiest core >= %u%% "
+		    "(even before first display frame)\n", governor.busy_floor_khz / 1000,
+		    governor.busy_floor_khz / 1000, GOVERNOR_BUSY_TOP);
 	}
 }
 

@@ -84,7 +84,9 @@
 #include <kern/cpu_number.h>
 #include <kern/locks.h>
 #include <kern/thread.h>
+#include <sys/vayu_12377_abi.h>
 #include <sys/vayu_f42_03_logic.h>
+#include <sys/vayu_i27_f43_umbrella.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
@@ -522,6 +524,10 @@ static struct channel channels[] = {
 #define WAN_RX (&channels[3])
 static uint32_t max_event_rings;
 static bool prepared, ready, filter_failed, stopping, thread_running;
+/* F43-06: vayu_ipa_flt_lift=1 (or default-on via vayu_cell_failover=1 / vayu_cell27_data=1):
+ * unimplemented optional modem filter requests are counted/logged without poisoning ready=false. */
+static uint32_t flt_lift;
+static uint64_t flt_lifted;
 /* vayu_ipa_wan_after_qmi=1: WAN TX/RX are started by vayu_ipa_data_start_wan(), after 0x22. */
 static uint32_t wan_after_qmi;
 static bool wan_pending;
@@ -2038,7 +2044,11 @@ vayu_ipa_data_prepare(void)
 	uint32_t enabled = 0;
 
 	if (prepared) return ready;
-	if (!PE_parse_boot_argn("vayu_ipa_data", &enabled, sizeof(enabled)) || enabled == 0) return true;
+	/* F43_06_IPA_DATA_UMBRELLA: vayu_cell27_data=1 implies vayu_ipa_data=1 (explicit =0 overrides) */
+	if (!PE_parse_boot_argn("vayu_ipa_data", &enabled, sizeof(enabled))) {
+		enabled = vayu_cell27_data_on() ? 1 : 0;
+	}
+	if (enabled == 0) return true;
 	if (enabled != 1) {
 		say("vayu-ipa-data: vayu_ipa_data=%u refused: only 1 enables GSI\n", enabled);
 		return false;
@@ -2084,6 +2094,19 @@ vayu_ipa_data_prepare(void)
 		tx_diag_say("ipa-txdiag: vayu_ipa_tx_diag=1 [cell171] read-only; snapshots<=32 events<=64 MAP<=16, payload/IP addresses redacted\n");
 	}
 	PE_parse_boot_argn("vayu_ipa_flt_diag", &flt_diag, sizeof(flt_diag));
+	{
+		uint32_t flt_lift_raw = 0;
+		bool has_flt_lift = PE_parse_boot_argn("vayu_ipa_flt_lift", &flt_lift_raw, sizeof(flt_lift_raw));
+		bool cell_failover_on = vayu_arg_or("vayu_cell_failover", vayu_cell27_data_on());
+		flt_lift = vayu_f43_ipa_resolve_flt_lift(vayu_cell27_data_on(),
+		    cell_failover_on ? 1u : 0u, has_flt_lift, flt_lift_raw);
+		flt_lifted = 0;
+		if (flt_lift != 0) {
+			say("vayu-ipa-data: vayu_ipa_flt_lift=1%s: a modem filter request this AP cannot answer is "
+			    "counted and said, and it no longer closes the data path\n",
+			    !has_flt_lift ? (vayu_cell27_data_on() ? " (via vayu_cell27_data=1)" : " (via vayu_cell_failover=1)") : "");
+		}
+	}
 	if (flt_diag > 1) flt_diag = 0;
 	if (flt_diag) {
 		flt_diag_started = flt_diag_next = flt_diag_lan_next = 0;
@@ -2245,11 +2268,10 @@ vayu_ipa_data_prepare(void)
 	}
 	ready = true;
 	{
-		uint32_t qmi_fa = 0, qmi_va = 0;
+		bool qmi_fa = vayu_arg_eq1_or("vayu_ipa_filter_accept", vayu_cell27_data_on());
+		bool qmi_va = vayu_arg_eq1_or("vayu_ipa_qmi_vendor_acks", vayu_cell27_data_on());
 		char ipa_banner[256];
-		if (PE_parse_boot_argn("vayu_ipa_filter_accept", &qmi_fa, sizeof(qmi_fa)) && qmi_fa > 1) qmi_fa = 0;
-		if (PE_parse_boot_argn("vayu_ipa_qmi_vendor_acks", &qmi_va, sizeof(qmi_va)) && qmi_va > 1) qmi_va = 0;
-		(void)vayu_f42_ipa_format_banner(qmi_fa == 1, qmi_va == 1, false, filter_failed,
+		(void)vayu_f42_ipa_format_banner(qmi_fa, qmi_va, flt_lift == 1, filter_failed,
 		    ipa_banner, sizeof(ipa_banner));
 		say("%s", ipa_banner);
 	}
@@ -2300,9 +2322,15 @@ vayu_ipa_data_ready(void)
 void
 vayu_ipa_data_filter_error(void)
 {
-	if (!filter_failed) say("vayu-ipa-data: modem requested unimplemented filter installation; WDS/data blocked\n");
-	filter_failed = true;
-	ready = false;
+	if (vayu_f43_ipa_filter_error_step(flt_lift, &filter_failed, &ready, &flt_lifted)) {
+		if (flt_lift == 1) {
+			say("vayu-ipa-data: vayu_ipa_flt_lift=1: modem filter request not implemented "
+			    "(%llu so far); the data path is not closed by it\n",
+			    (unsigned long long)flt_lifted);
+		} else {
+			say("vayu-ipa-data: modem requested unimplemented filter installation; WDS/data blocked\n");
+		}
+	}
 }
 
 bool

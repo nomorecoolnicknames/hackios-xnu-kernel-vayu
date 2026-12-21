@@ -91,6 +91,7 @@
 
 #include "hakios_bio.h"
 #include "vayu_fp.h"
+#include "vayu_fp_f43_logic.h" /* F43-11: shared fatal-vs-transient auth classifier */
 
 /* ------------------------------------------------------------------ logging */
 
@@ -2301,10 +2302,15 @@ run_match(VayuBioClient *client, uint64_t targetCid, bool continuous, bool stopO
 			}
 			continue;
 		}
-		if (!extendEnroll && answer.result < 0 && answer.result != -EAGAIN &&
-		    answer.result != -ECANCELED && answer.result != -ENOENT &&
-		    answer.result != -ENODEV && answer.result != -EBADF) {
-			if (gBioSleepFix && faults < 4) {
+		/* F43-11: classify sensor/TA auth result; NEVER turn fatal errno into phantom NO_MATCH */
+		enum vayu_fp_f43_auth_action auth_act = vayu_fp_f43_classify_auth_rc(answer.result);
+		if (auth_act == VAYU_FP_F43_AUTH_FATAL) {
+			bdlog("match: fatal sensor/TA err rc=%d (NOT a finger mismatch); aborting match (cid=%llu)",
+			    answer.result, (unsigned long long)targetCid);
+			break;
+		}
+		if (!extendEnroll && auth_act == VAYU_FP_F43_AUTH_TRANSIENT) {
+			if (vayu_fp_f43_should_silent_retry(auth_act, extendEnroll, gBioSleepFix, faults)) {
 				faults++;
 				bdlog("match: transient wake/quality err rc=%d -> silent retry %u/4 (cid=%llu)",
 				    answer.result, faults, (unsigned long long)targetCid);
@@ -2315,8 +2321,7 @@ run_match(VayuBioClient *client, uint64_t targetCid, bool continuous, bool stopO
 			    answer.result, (unsigned long long)targetCid, continuous ? 1 : 0);
 			answer.result = -ENOENT;
 		}
-		if (extendEnroll && answer.result < 0 && answer.result != -EAGAIN &&
-		    answer.result != -ECANCELED && answer.result != -ENOENT) {
+		if (extendEnroll && auth_act == VAYU_FP_F43_AUTH_TRANSIENT) {
 			bdlog("extend: capture rejected by TA rc=%d (edge/low coverage/duplicate; cid=%llu)",
 			    answer.result, (unsigned long long)targetCid);
 			if (!(gExtendMode && gExtendQuiet)) {
@@ -3013,6 +3018,9 @@ main(int argc, char **argv)
 		}
 		(void) mkdir("/private/var/db/vayu-fp-sfs", 0700);
 		gSensor.fd = -1;
+	/* F43_11B_MKDIR_SFS: ensure persistent Goodix gfvayu SFS dir exists before first /dev/vayu-fp open */
+	(void)mkdir("/private/var/db", 0755);
+	(void)mkdir("/private/var/db/vayu-fp-sfs", 0700);
 		(void) sensor_open(&gSensor);
 		(void) store_load(&gStore);
 		sensor_warm_ta(&gSensor);       /* vayu_fp_bio_ta=1: the session starts here, not at boot */

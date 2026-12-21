@@ -139,6 +139,7 @@
 #include "vayu_gov_target.h"
 /* B-f33: the floor/boost/thermal-cap arithmetic (vayu_cpufreq_f33_logic.h, host-tested by tools/vayu/tests/f33) */
 #include "vayu_cpufreq_f33_logic.h"
+#include <sys/vayu_i27_perf_sleep_logic.h>  /* F41_06_CPUFREQ_INC */
 
 extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);        /* osfmk/arm64/machine_routines.c */
 
@@ -1160,6 +1161,19 @@ display_note(bool on)
 		    governor.wake_boost_ms, governor.wake_boost_all != 0 ? ", and small" : "");
 	}
 	governor.display_off = !on;
+}
+
+/* F41_06_CPUFREQ_WAKE_FN: called immediately on display wake so screen_hold drops without waiting for idle tick */
+void vayu_cpufreq_display_wake(void);
+void
+vayu_cpufreq_display_wake(void)
+{
+	/* F43_06_CPUFREQ_SLEEP_UMBRELLA: vayu_i27_f43=1 implies vayu_sleep_f41=1 (explicit =0 overrides) */
+	if (!vayu_arg_or("vayu_sleep_f41", vayu_i27_f43_on())) {
+		return;
+	}
+	display_note(true);
+	governor.screen_hold = false;
 }
 
 /* cpufreq_gov_prop: the slowest ladder step whose frequency is at least `khz` (0, the top, if none is). */
@@ -2331,3 +2345,19 @@ vayu_cpufreq_start(void)
 }
 
 VAYU_HOOK(VAYU_PHASE_AFTER_DEVFS, cpufreq, vayu_cpufreq_start);
+
+/* F43-03: camera active floor hold (no-op if governor inactive; holds busy floor while streaming) */
+static volatile int vayu_cpufreq_cam_hold_cnt = 0;
+
+void
+vayu_cpufreq_camera_hold(bool hold)
+{
+	if (hold) {
+		__atomic_add_fetch(&vayu_cpufreq_cam_hold_cnt, 1, __ATOMIC_RELAXED);
+	} else {
+		int prev = __atomic_load_n(&vayu_cpufreq_cam_hold_cnt, __ATOMIC_RELAXED);
+		if (prev > 0) {
+			__atomic_sub_fetch(&vayu_cpufreq_cam_hold_cnt, 1, __ATOMIC_RELAXED);
+		}
+	}
+}

@@ -120,6 +120,7 @@ struct stream;
 static const struct vayu_cam_05x_f41_cfg *vayu_f41_cfg_get(void);
 static struct stream *vayu_f41_route_still_stream(struct stream *s);
 #include "hakios.torch.h"
+#include "cam_flash_f43_logic.h" /* f43_01_camdev_hdr */
 
 extern void hakios_crumb(const char *what) __attribute__((weak));
 static inline void
@@ -459,6 +460,7 @@ static const struct prop stream_props[] = {
 	{ "DeferAdditionOfAttachments", "Boolean", "ReadWrite" }, { "TorchLevel", "Number", "ReadWrite" },
 	{ "HighCurrentTorchEnabled", "Boolean", "ReadWrite" }, { "ColorSpace", "Number", "ReadWrite" }, { "ZoomFactor", "Number", "ReadWrite" },
 	{ "ExposureBias", "Number", "ReadWrite" }, { "DeviceOrientation", "Number", "ReadWrite" }, { "FlashMode", "Number", "ReadWrite" },
+	{ "FlashAvailable", "Boolean", "ReadOnly" }, { "TorchAvailable", "Boolean", "ReadOnly" }, /* f43_01_flash_props */
 	{ "StillImageCaptureNow", "Collection", "WriteOnly" }, { "LockAENow", "Boolean", "WriteOnly" }, { "UnlockAENow", "Boolean", "WriteOnly" },
 	{ "LockAWBNow", "Boolean", "WriteOnly" }, { "UnlockAWBNow", "Boolean", "WriteOnly" }, { "MaxIntegrationTime", "Number", "ReadWrite" },
 	{ "AEMaxGain", "Number", "ReadWrite" }, { "AEMinGain", "Number", "ReadWrite" }, { "FaceDetectionEnabled", "Boolean", "ReadWrite" },
@@ -864,6 +866,11 @@ struct stream {
 	bool            torch_sync;     /* vayu_cam_torch_sync=1: the movie's light, through HAKIOS_TORCH_SYNC */
 	uint32_t        torch_level;    /* TorchLevel as thousandths of Android's current (torch_sync) */
 	uint64_t        torch_refreshed; /* ms, the last hold asked of the flashlight for (torch_sync) */
+	bool            cam_flash;      /* f43_01_stream_flash: vayu_cam_flash=1 (default 0) */
+	int             flash_mode;     /* 0=Off, 1=On, 2=Auto */
+	bool            flash_active;   /* true while PM8150L still flash LED is pulsed ON */
+	uint64_t        flash_off_at;   /* ms deadline to force flash OFF */
+	double          last_green_mean; /* latest st.mean[1] for Auto flash (< 35.0) */
 };
 
 static struct stream *
@@ -913,7 +920,9 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 		value = number_f(s->max_fps);
 	} else if (key_is(key, "Clock")) {
 		value = CFRetain(CMClockGetHostTimeClock());
-	} else if (key_is(key, "TorchLevel") || key_is(key, "ExposureBias")) {
+	} else if (key_is(key, "TorchLevel")) { /* f43_01_copy_torch */
+		value = number_f(s->cam_flash ? (double)s->torch_level / 1000.0 : 0.0);
+	} else if (key_is(key, "ExposureBias")) {
 		value = number_f(0);
 	} else if (key_is(key, "VideoOutputConfigurations") || key_is(key, "VideoOutputsEnabled")) {
 		/*
@@ -986,7 +995,18 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 
 		value = CFArrayCreate(NULL, (const void **)&srgb, 1, &kCFTypeArrayCallBacks);
 		CFRelease(srgb);
-	} else if (key_is(key, "ColorSpace") || key_is(key, "DeviceOrientation") || key_is(key, "FlashMode")) {
+	} else if (key_is(key, "FlashMode")) { /* f43_01_copy_flash_mode */
+		int fm = 0;
+		pthread_mutex_lock(&s->lock);
+		fm = s->cam_flash ? s->flash_mode : 0;
+		pthread_mutex_unlock(&s->lock);
+		value = number_i(fm);
+	} else if (key_is(key, "FlashAvailable") || key_is(key, "TorchAvailable")) {
+		bool avail = s->cam_flash && s->camera != NULL &&
+		    vayu_f43_is_rear_sensor(s->camera->sensor) &&
+		    access(HAKIOS_TORCH_DEVICE, F_OK) == 0;
+		value = CFRetain(avail ? kCFBooleanTrue : kCFBooleanFalse);
+	} else if (key_is(key, "ColorSpace") || key_is(key, "DeviceOrientation")) {
 		value = number_i(0);
 	} else if (key_is(key, "HasAutoFocusPositionSensor") || key_is(key, "HighCurrentTorchEnabled") ||
 	    key_is(key, "ChromaNoiseReductionEnabled") || key_is(key, "TemporalNoiseReductionEnabled") ||
@@ -1029,6 +1049,7 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 
 static void torch_set(struct stream *s, CFTypeRef value);
 static void movie_light(struct stream *s, uint64_t stamp);
+static bool torch_flash_set(struct stream *s, uint32_t permille, uint32_t hold_ms); /* f43_01_flash_fwd */
 
 static double
 dict_number(CFDictionaryRef d, const char *name, double otherwise)
@@ -1224,9 +1245,31 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 				}
 			}
 		}
-		{ /* f41_02_still_route */
+		{ /* f41_02_still_route + f43_01_still_flash */
 			struct stream *dst = vayu_f41_route_still_stream(s);
+			int fm = 0;
+			double lgm = 100.0;
+			bool flash_en = false;
 			pthread_mutex_lock(&dst->lock);
+			flash_en = dst->cam_flash || s->cam_flash;
+			fm = dst->flash_mode != 0 ? dst->flash_mode : s->flash_mode;
+			lgm = dst->last_green_mean;
+			pthread_mutex_unlock(&dst->lock);
+			if (flash_en && fm == 0 && value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID()) {
+				double dfm = dict_number((CFDictionaryRef)value, "FlashMode", 0.0);
+				fm = vayu_f43_clamp_flash_mode((int)dfm);
+			}
+			bool fire_flash = (dst->camera != NULL) &&
+			    vayu_f43_should_fire_flash(flash_en, dst->camera->sensor, fm, lgm);
+			bool lit = false;
+			if (fire_flash) {
+				lit = torch_flash_set(dst, VAYU_F43_FLASH_PERMILLE_DEFAULT, VAYU_F43_FLASH_HOLD_CAP_MS);
+			}
+			pthread_mutex_lock(&dst->lock);
+			if (lit) {
+				dst->flash_active = true;
+				dst->flash_off_at = now_ms() + VAYU_F43_FLASH_HOLD_CAP_MS;
+			}
 			dst->stills_wanted++;
 			dst->stills_asked_at = now_ms();
 			dst->af_check = true;
@@ -1270,6 +1313,21 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 	}
 	if (key_is(key, "TorchLevel")) {
 		torch_set(s, value);
+		return 0;
+	}
+	if (key_is(key, "FlashMode")) { /* f43_01_set_flash_mode */
+		if (s->cam_flash) {
+			int64_t raw_fm = 0;
+			if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+				CFNumberGetValue(value, kCFNumberSInt64Type, &raw_fm);
+			}
+			int clamped = vayu_f43_clamp_flash_mode((int)raw_fm);
+			pthread_mutex_lock(&s->lock);
+			s->flash_mode = clamped;
+			pthread_mutex_unlock(&s->lock);
+			say("vayu_cam_flash: stream FlashMode=%d (sensor %u)", clamped,
+			    s->camera != NULL ? s->camera->sensor : 0u);
+		}
 		return 0;
 	}
 	if (key_is(key, "AutoFocusNow") || key_is(key, "ContinuousAutoFocusNow") || key_is(key, "FocusNow") ||
@@ -1370,6 +1428,49 @@ movie_light(struct stream *s, uint64_t stamp)
 	if (stamp == 0) {
 		say("the movie's light: %u of 1000%s", sync.level, sync.level != 0 ? ", held while the frames go on" : ", off");
 	}
+}
+
+static pthread_mutex_t vayu_f43_torch_io_lock = PTHREAD_MUTEX_INITIALIZER; /* f43_01_torch_flash_set */
+
+/*
+ * Safe PM8150L still-flash helper (vayu_cam_flash=1):
+ *   - Opens /dev/hakios-torch O_RDWR
+ *   - Enforces hardware safety cap hold_ms <= 500 ms and permille <= 1000
+ *   - Uses HAKIOS_TORCH_SYNC ioctl; falls back to write(uint32_t) ONLY on errno == ENOTTY
+ */
+static bool
+torch_flash_set(struct stream *s, uint32_t permille, uint32_t hold_ms)
+{
+	uint32_t lvl = vayu_f43_clamp_flash_permille(permille);
+	uint32_t hms = lvl != 0u ? vayu_f43_clamp_flash_hold_ms(hold_ms) : 0u;
+	struct hakios_torch_sync sync = {
+		.level = lvl,
+		.hold_ms = hms,
+		.stamp = 0,
+	};
+	bool ok = false;
+
+	if (s == NULL) {
+		return false;
+	}
+	pthread_mutex_lock(&vayu_f43_torch_io_lock);
+	if (s->torch < 0) {
+		s->torch = open(HAKIOS_TORCH_DEVICE, O_RDWR);
+	}
+	if (s->torch >= 0) {
+		if (ioctl(s->torch, HAKIOS_TORCH_SYNC, &sync) == 0) {
+			ok = true;
+		} else if (errno == ENOTTY) {
+			ok = (write(s->torch, &lvl, sizeof(lvl)) == (ssize_t)sizeof(lvl));
+		}
+	}
+	pthread_mutex_unlock(&vayu_f43_torch_io_lock);
+	if (!ok) {
+		say("vayu_cam_flash: pulse %u permille (%u ms) NOT TAKEN (%s)", lvl, hms, strerror(errno));
+	} else {
+		say("vayu_cam_flash: pulse %u permille (hold %u ms)", lvl, hms);
+	}
+	return ok;
 }
 
 /* ---- the frames ------------------------------------------------------------------------------------- */
@@ -2738,6 +2839,11 @@ load_fast(struct isp *isp, struct stream *s)
 	s->still_max_ms = (uint32_t)(still_max_ms > 0 ? (still_max_ms > 100 ? 100 : still_max_ms) : 0);
 	s->still_af_ms = (uint32_t)(still_af_ms > 0 ? (still_af_ms > 3000 ? 3000 : still_af_ms) : 0);
 	s->torch_refreshed = 0;
+	{ /* f43_01_load_fast_flash */
+		struct vayu_cam_f43_cfg f43c;
+		vayu_cam_f43_cfg_parse(arguments, &f43c);
+		s->cam_flash = f43c.cam_flash;
+	}
 	if (!said) {
 		said = 1;
 		say("the fast paths: the preview at half resolution (%s), the NEON loops (%s), %d pieces, the photograph on %s",
@@ -3317,6 +3423,7 @@ worker(void *context)
 			isp.pro_sensor = f->sensor;
 		}
 		isp_measure(&isp, f, raw, &st);
+		s->last_green_mean = st.mean[1]; /* f43_01_worker_green_mean */
 		bool settled = !stills_frame || s->mode_frames > s->still_settle ||
 		    (s->pro_isp && s->mode_frames >= 1 && st.mean[1] >= 48.0 && st.mean[1] <= 460.0) ||
 		    (s->still_long && s->mode_frames >= 2 &&
@@ -3472,7 +3579,18 @@ worker(void *context)
 				    f->width, f->height, stills_frame ? "full stills" : "usual");
 			}
 		}
+		bool f43_flash_off_now = false; /* f43_01_worker_flash_off */
+		if (s->flash_active && (s->stills_wanted == 0 ||
+		    vayu_f43_flash_deadline_expired(s->flash_active, now_ms(), s->flash_off_at))) {
+			s->flash_active = false;
+			s->flash_off_at = 0;
+			f43_flash_off_now = true;
+		}
 		pthread_mutex_unlock(&s->lock);
+		if (f43_flash_off_now) {
+			(void)torch_flash_set(s, 0, 0);
+			isp_mode_changed(&isp);
+		}
 		if (metadata != NULL) {
 			CFRelease(metadata);
 		}
@@ -3495,6 +3613,11 @@ worker(void *context)
 		}
 		isp_hdr_stack_free(bracket.stack);
 		bracket.stack = NULL;
+	}
+	if (s->flash_active) { /* f43_01_worker_exit_flash_off */
+		(void)torch_flash_set(s, 0, 0);
+		s->flash_active = false;
+		s->flash_off_at = 0;
 	}
 	free(buffer);
 	close(device);
@@ -3760,10 +3883,19 @@ stream_stop_locked(CMBaseObjectRef o)
 		dispatch_sync(s->still_queue, ^{
 		});
 	}
-	if (s->torch_sync && s->recording) {
+	if (vayu_f43_stream_stop_needs_torch_off(s->torch_level, s->flash_active)) { /* f43_01_stop_torch_off */
 		s->recording = false;
-		movie_light(s, 0);
+		(void)torch_flash_set(s, 0, 0);
+		s->torch_level = 0;
+		s->flash_active = false;
+		s->flash_off_at = 0;
 	}
+	pthread_mutex_lock(&vayu_f43_torch_io_lock);
+	if (s->torch >= 0) {
+		close(s->torch);
+		s->torch = -1;
+	}
+	pthread_mutex_unlock(&vayu_f43_torch_io_lock);
 	return 0;
 }
 
@@ -4032,6 +4164,17 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef
 	}
 	s->pieces = 8;
 	s->torch = -1;
+	s->last_green_mean = 100.0; /* f43_01_stream_create_flash */
+	{
+		char f43_ba[4096] = "";
+		size_t f43_sz = sizeof(f43_ba) - 1;
+		struct vayu_cam_f43_cfg f43c;
+		memset(&f43c, 0, sizeof(f43c));
+		if (sysctlbyname("kern.bootargs", f43_ba, &f43_sz, NULL, 0) == 0) {
+			vayu_cam_f43_cfg_parse(f43_ba, &f43c);
+		}
+		s->cam_flash = f43c.cam_flash;
+	}
 	s->min_fps = 2;
 	s->zoom = 1;
 	s->af_window[0] = s->af_window[1] = 0.3f;

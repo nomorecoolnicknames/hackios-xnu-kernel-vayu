@@ -1,3 +1,4 @@
+static void flashlight_classes(void);
 /*
  * libhakios.media.dylib: code of ours inside mediaserverd (see inject.c for how it gets there).
  *
@@ -61,6 +62,7 @@
 #include "vayu_i16_replay_cam_logic.h"
 #include <sys/ucontext.h>
 #include "cam_05x_f42_logic.h" /* f42_02_inject_media_hdr */
+#include "cam_flash_f43_logic.h" /* f43_01_inject_media_hdr */
 #include <unistd.h>
 #include "camera_iris_fix.h" /* f38_n02_isp_livephoto */
 
@@ -221,6 +223,13 @@ shared_vendor(id self, SEL selector)
 		}
 		pthread_mutex_unlock(&lock);
 		return camera_vendor;
+	}
+	if (torch < 0 && access("/dev/hakios-torch", F_OK) == 0) { /* f43_01_lazy_torch_open */
+		torch = open("/dev/hakios-torch", O_RDWR);
+		if (torch >= 0 && vendor_class == Nil) {
+			flashlight_classes();
+			say("hakios: mediaserverd: lazy-opened /dev/hakios-torch for FigFlashlight\n");
+		}
 	}
 	for (size_t i = 0; torch >= 0 && i < sizeof(flashlight_code) / sizeof(flashlight_code[0]); i++) {
 		if (caller >= flashlight_code[i].from && caller < flashlight_code[i].to) {
@@ -1509,9 +1518,30 @@ flashlight_classes(void)
  * there is one, keeps what was there (the vendor's: given as it is wherever there is one, and where
  * there is none, ours only with the kernel's camera or flashlight).
  */
-/* f42_02_fcs_source_info_hook */
+/* f42_02_fcs_source_info_hook + f43_01_media_flash */
 static bool vayu_f42_fcs_fix;
+static bool vayu_f43_cam_flash;
 static IMP original_fcs_source_info_dicts;
+static IMP original_avflashlight_has;
+
+static BOOL
+vayu_f43_avflashlight_has(id self, SEL selector)
+{
+	if (access("/dev/hakios-torch", F_OK) == 0) {
+		return YES;
+	}
+	return original_avflashlight_has != NULL ?
+	    ((BOOL (*)(id, SEL))original_avflashlight_has)(self, selector) : NO;
+}
+
+static void
+vayu_f43_patch_fcs_flash_attrs(CFMutableDictionaryRef attrs)
+{
+	CFDictionarySetValue(attrs, CFSTR("FlashAvailable"), kCFBooleanTrue);
+	CFDictionarySetValue(attrs, CFSTR("TorchAvailable"), kCFBooleanTrue);
+	CFDictionarySetValue(attrs, CFSTR("HasFlash"), kCFBooleanTrue);
+	CFDictionarySetValue(attrs, CFSTR("HasTorch"), kCFBooleanTrue);
+}
 
 static void
 vayu_f42_patch_fcs_attrs(CFMutableDictionaryRef attrs)
@@ -1551,19 +1581,20 @@ vayu_f42_patch_fcs_attrs(CFMutableDictionaryRef attrs)
 }
 
 static id
-vayu_f42_fcs_source_info_dicts(id self, SEL selector)
+vayu_f42_fcs_source_info_dicts(id self, SEL selector) /* f43_01_fcs_flash_body */
 {
 	static bool logged_once;
 	id orig = original_fcs_source_info_dicts != NULL ?
 	    ((id (*)(id, SEL))original_fcs_source_info_dicts)(self, selector) : nil;
-	if (!vayu_f42_fcs_fix || orig == nil || CFGetTypeID((CFTypeRef)orig) != CFArrayGetTypeID()) {
+	bool want_flash = vayu_f43_cam_flash && (access("/dev/hakios-torch", F_OK) == 0);
+	if ((!vayu_f42_fcs_fix && !want_flash) || orig == nil || CFGetTypeID((CFTypeRef)orig) != CFArrayGetTypeID()) {
 		return orig;
 	}
 	CFArrayRef arr = (CFArrayRef)orig;
 	CFIndex cnt = CFArrayGetCount(arr);
 	CFMutableArrayRef out = CFArrayCreateMutableCopy(NULL, cnt, arr);
 	if (out == NULL) return orig;
-	unsigned patched = 0;
+	unsigned patched = 0, flash_patched = 0;
 
 	for (CFIndex i = 0; i < cnt; i++) {
 		CFTypeRef item = CFArrayGetValueAtIndex(arr, i);
@@ -1576,43 +1607,53 @@ vayu_f42_fcs_source_info_dicts(id self, SEL selector)
 		if (uid_ref == NULL) uid_ref = CFDictionaryGetValue(ad, CFSTR("UniqueID"));
 		CFTypeRef dt_ref = CFDictionaryGetValue(ad, CFSTR("DeviceType"));
 		if (dt_ref == NULL) dt_ref = CFDictionaryGetValue(d, CFSTR("DeviceType"));
+		CFTypeRef pos_ref = CFDictionaryGetValue(ad, CFSTR("Position"));
+		if (pos_ref == NULL) pos_ref = CFDictionaryGetValue(d, CFSTR("Position"));
 		char ubuf[128] = "";
-		int dt_val = -1;
+		int dt_val = -1, pos_val = 0;
 		if (uid_ref != NULL && CFGetTypeID(uid_ref) == CFStringGetTypeID()) {
 			(void)CFStringGetCString((CFStringRef)uid_ref, ubuf, sizeof(ubuf), kCFStringEncodingUTF8);
 		}
 		if (dt_ref != NULL && CFGetTypeID(dt_ref) == CFNumberGetTypeID()) {
 			(void)CFNumberGetValue((CFNumberRef)dt_ref, kCFNumberIntType, &dt_val);
 		}
-		if (!logged_once && (ubuf[0] != '\0' || dt_val >= 0)) {
-			say("hakios: mediaserverd: f42 sourceInfo[%ld]: uid=%s devType=%d\n",
-			    (long)i, ubuf[0] ? ubuf : "?", dt_val);
+		if (pos_ref != NULL && CFGetTypeID(pos_ref) == CFNumberGetTypeID()) {
+			(void)CFNumberGetValue((CFNumberRef)pos_ref, kCFNumberIntType, &pos_val);
 		}
-		if (vayu_f42_is_dualwide_fcs_dict(ubuf, dt_val)) {
+		if (!logged_once && (ubuf[0] != '\0' || dt_val >= 0)) {
+			say("hakios: mediaserverd: f43 sourceInfo[%ld]: uid=%s devType=%d pos=%d\n",
+			    (long)i, ubuf[0] ? ubuf : "?", dt_val, pos_val);
+		}
+		bool do_dw = vayu_f42_fcs_fix && vayu_f42_is_dualwide_fcs_dict(ubuf, dt_val);
+		bool do_fl = want_flash && vayu_f43_is_rear_fcs_source(ubuf, pos_val);
+		if (do_dw || do_fl) {
 			CFMutableDictionaryRef dm = CFDictionaryCreateMutableCopy(NULL, 0, d);
 			if (dm != NULL) {
 				if (ad != d) {
 					CFMutableDictionaryRef am = CFDictionaryCreateMutableCopy(NULL, 0, ad);
 					if (am != NULL) {
-						vayu_f42_patch_fcs_attrs(am);
+						if (do_dw) vayu_f42_patch_fcs_attrs(am);
+						if (do_fl) vayu_f43_patch_fcs_flash_attrs(am);
 						CFDictionarySetValue(dm, CFSTR("Attributes"), am);
 						CFRelease(am);
 					}
 				} else {
-					vayu_f42_patch_fcs_attrs(dm);
+					if (do_dw) vayu_f42_patch_fcs_attrs(dm);
+					if (do_fl) vayu_f43_patch_fcs_flash_attrs(dm);
 				}
 				CFArraySetValueAtIndex(out, i, dm);
 				CFRelease(dm);
-				patched++;
+				if (do_dw) patched++;
+				if (do_fl) flash_patched++;
 			}
 		}
 	}
 	if (!logged_once) {
 		logged_once = true;
-		say("hakios: mediaserverd: f42 patched %u/%ld DualWide FigCaptureSourceBackings entries (BravoSwitchOver=@[@2], DeviceType=8)\n",
-		    patched, (long)cnt);
+		say("hakios: mediaserverd: f43 patched FigCaptureSourceBackings dualwide=%u flash=%u of %ld\n",
+		    patched, flash_patched, (long)cnt);
 	}
-	if (patched == 0) {
+	if (patched == 0 && flash_patched == 0) {
 		CFRelease(out);
 		return orig;
 	}
@@ -1692,9 +1733,11 @@ static struct replacement {
 	  false, false, false },
 	{ "FigCaptureStillImageSettings", "outputFileType", 0, (IMP)still_output_file_type, &original_still_output_file_type, true,
 	  false, false, false },
-	/* f42_02_fcs_repl */
+	/* f42_02_fcs_repl + f43_01_avfl_repl */
 	{ "FigCaptureSourceBackings", "sourceInfoDictionaries", 0, (IMP)vayu_f42_fcs_source_info_dicts,
 	  &original_fcs_source_info_dicts, true, false, false, false },
+	{ "AVFlashlight", "hasFlashlight", 0, (IMP)vayu_f43_avflashlight_has,
+	  &original_avflashlight_has, false, false, false, false },
 	{ "FigCaptureMovieFileRecordingSettings", "videoSettings", 0, (IMP)movie_rec_video_settings, &original_movie_video_settings, true,
 	  false, false, false },
 };
@@ -1844,12 +1887,18 @@ hakios_media_init(void)
 			audio_silence = true;
 			say("hakios: mediaserverd: Live Photo fixes active (vayu_cam_iris_fix=1)\n");
 		}
-		{ /* f42_02_media_bootargs */
+		{ /* f42_02_media_bootargs + f43_01_media_bootargs */
 			struct vayu_cam_05x_f42_cfg f42m;
+			struct vayu_cam_f43_cfg f43m;
 			vayu_cam_05x_f42_cfg_parse(arguments, &f42m);
+			vayu_cam_f43_cfg_parse(arguments, &f43m);
 			vayu_f42_fcs_fix = f42m.fcs_attr_fix;
+			vayu_f43_cam_flash = f43m.cam_flash;
 			if (vayu_f42_fcs_fix) {
 				say("hakios: mediaserverd: f42 DualWide FigCaptureSource attributes active (BravoSwitchOver=@[@2], DeviceType=8)\n");
+			}
+			if (vayu_f43_cam_flash) {
+				say("hakios: mediaserverd: f43 native PM8150L Flash/Torch attributes active (vayu_cam_flash=1)\n");
 			}
 		}
 		if (strstr(arguments, "vayu_cam_photo_jpeg=1") != NULL) {

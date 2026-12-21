@@ -737,8 +737,8 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 	isp->ae_want = want;
 	isp->ae_want_set = true;
 	isp->mode_jump = false;
-	if (!(want > 0)) {
-		want = 4;                       /* (a black frame: the shortest exposure) */
+	if (!isfinite(want) || want <= 0) { /* f43_01_ae_dark_fix */
+		want = (double)fast;            /* keep full frame-rate exposure on dark/NaN frames */
 	} else if (want > 4e9) {
 		want = 4e9;                     /* (the ladder saturates at the gain and the digital gain below) */
 	}

@@ -1417,10 +1417,12 @@ smmu_families(uint32_t matches)
 	for (size_t i = 0; i < sizeof(families) / sizeof(families[0]); i++) {
 		bool live = false;
 
+		/* F43_02_VENUS_SMMU_OVERLAP_FAMILIES */
 		for (uint32_t n = 0; n < matches && SMMU_SMR(n) < 0xc00; n++) {
 			uint32_t smr = rd(g_smmu_va + SMMU_SMR(n));
 
-			if ((smr >> 31) == 0 || ((families[i] ^ (smr & 0x7fff)) & ~((smr >> 16) & 0x7fff)) != 0) {
+			if ((smr >> 31) == 0 ||
+			    ((families[i] ^ (smr & 0x7fffu)) & ~(((smr >> 16) & 0x7fffu) | VENUS_SID_MASK) & 0x7fffu) != 0) {
 				continue;
 			}
 			live = true;
@@ -1505,16 +1507,19 @@ smmu_find(void)
 	}
 	page = (idr1 >> 31) ? 0x10000 : 0x1000;
 	pages = 2u << ((idr1 >> 28) & 7);
+	/* F43_02_VENUS_SMMU_FIND_SCAN */
 	g_smmu_match = ~0u;
+	g_smmu_context = 0;
 	for (uint32_t n = 0; n < matches && SMMU_SMR(n) < 0xc00; n++) {
 		uint32_t smr = rd(g_smmu_va + SMMU_SMR(n)), s2cr = rd(g_smmu_va + SMMU_S2CR(n));
-		uint32_t stream = smr & 0x7fff, mask = (smr >> 16) & 0x7fff;
+		uint32_t stream = smr & 0x7fffu, mask = (smr >> 16) & 0x7fffu;
 
 		if ((smr >> 31) != 0) {
 			used[s2cr & 0xff] = true;
-			if (((stream ^ g_smmu_sid) & ~mask) == 0) {
-				say("vayu-venus: 1: FAILED: match register %u covers streams %#x/%#x already "
+			if (((stream ^ g_smmu_sid) & ~(mask | g_smmu_sid_mask) & 0x7fffu) == 0) {
+				say("vayu-venus: 1: FAILED: match register %u overlaps streams %#x/%#x already "
 				    "(smr %#x, s2cr %#x): somebody's, left alone\n", n, g_smmu_sid, g_smmu_sid_mask, smr, s2cr);
+				g_smmu_match = ~0u;
 				return false;
 			}
 		} else if (g_smmu_match == ~0u) {
@@ -1526,28 +1531,51 @@ smmu_find(void)
 	if (g_real != 0) {
 		smmu_families(matches);
 	}
-	for (g_smmu_context_n = 0; g_smmu_context_n < contexts && used[g_smmu_context_n]; g_smmu_context_n++) {
-	}
-	if (g_smmu_match == ~0u || g_smmu_context_n >= contexts) {
-		say("vayu-venus: 1: FAILED: no match register or no context left\n");
+	if (g_smmu_match == ~0u) {
+		say("vayu-venus: 1: FAILED: no match register left\n");
 		return false;
 	}
-	g_smmu_second = ml_io_map(APPS_SMMU_PHYS + page, 0x1000);
-	g_smmu_context = ml_io_map(APPS_SMMU_PHYS + (uint64_t)(pages + g_smmu_context_n) * page, 0x1000);
-	if (g_smmu_second == 0 || g_smmu_context == 0) {
-		say("vayu-venus: 1: FAILED: match register %u and context %u cannot be mapped\n",
-		    g_smmu_match, g_smmu_context_n);
+	if (g_smmu_second == 0) {
+		g_smmu_second = ml_io_map(APPS_SMMU_PHYS + page, 0x1000);
+	}
+	if (g_smmu_second == 0) {
+		say("vayu-venus: 1: FAILED: SMMU global-1 page cannot be mapped for match register %u\n",
+		    g_smmu_match);
+		g_smmu_match = ~0u;
 		return false;
 	}
-	g_smmu_old_sctlr = rd(g_smmu_context + SMMU_CB_SCTLR);
+	for (g_smmu_context_n = 0; g_smmu_context_n < contexts; g_smmu_context_n++) {
+		vm_offset_t cb_va;
+		uint32_t cb_sctlr;
+
+		if (used[g_smmu_context_n]) {
+			continue;
+		}
+		cb_va = ml_io_map(APPS_SMMU_PHYS + (uint64_t)(pages + g_smmu_context_n) * page, 0x1000);
+		if (cb_va == 0) {
+			say("vayu-venus: 1: FAILED: match register %u and context %u cannot be mapped\n",
+			    g_smmu_match, g_smmu_context_n);
+			g_smmu_match = ~0u;
+			return false;
+		}
+		cb_sctlr = rd(cb_va + SMMU_CB_SCTLR);
+		if ((cb_sctlr & 1u) != 0) {
+			say("vayu-venus: 1: smmu: unreferenced context %u is already on (sctlr %#x); trying the next\n",
+			    g_smmu_context_n, cb_sctlr);
+			continue;
+		}
+		g_smmu_context = cb_va;
+		g_smmu_old_sctlr = cb_sctlr;
+		break;
+	}
+	if (g_smmu_context == 0 || g_smmu_context_n >= contexts) {
+		say("vayu-venus: 1: FAILED: no free disabled context left (match register %u)\n", g_smmu_match);
+		g_smmu_match = ~0u;
+		return false;
+	}
 	say("vayu-venus: 1: smmu: free: match register %u (smr %#x, s2cr %#x), context %u at %#lx (sctlr %#x)\n",
 	    g_smmu_match, g_smmu_old_smr, g_smmu_old_s2cr, g_smmu_context_n,
 	    (unsigned long)(APPS_SMMU_PHYS + (pages + g_smmu_context_n) * page), g_smmu_old_sctlr);
-	if ((g_smmu_old_sctlr & 1) != 0) {
-		say("vayu-venus: 1: FAILED: context %u is on although no stream uses it: somebody's, left alone\n",
-		    g_smmu_context_n);
-		return false;
-	}
 	return true;
 }
 
@@ -1560,10 +1588,11 @@ smmu_find(void)
 static bool
 smmu_up(uint64_t pa, uint64_t bytes, uint64_t pool_pa, uint64_t pool_bytes)
 {
-	uint64_t *root, *second, *third, table_root, total = bytes + pool_bytes;
+	/* F43_02_VENUS_SMMU_SEES_AFTER_FIND */
+	uint64_t *root, *second, *third, table_pa, table_root, total = bytes + pool_bytes;
 	uint32_t thirds = (uint32_t)((total + 0x1fffff) >> 21), pages = (uint32_t)(total >> 12);
 	uint32_t shared_pages = (uint32_t)(bytes >> 12);
-	uint32_t value, sees = 1u << 31 | g_smmu_sid_mask << 16 | g_smmu_sid;
+	uint32_t value, sees = 0;
 
 	if (bytes == 0 || pa == 0 || (bytes & 0xfff) != 0 ||
 	    (pool_bytes != 0 && (pool_pa == 0 || (pool_bytes & 0xfff) != 0))) {
@@ -1575,11 +1604,35 @@ smmu_up(uint64_t pa, uint64_t bytes, uint64_t pool_pa, uint64_t pool_bytes)
 		hakios_smmu_unlock();
 		return false;
 	}
+	/* Compute SMR AFTER smmu_find() has initialized g_smmu_sid/g_smmu_sid_mask, and guard HYP denylist. */
+	sees = (1u << 31) | ((g_smmu_sid_mask & 0x7fffu) << 16) | (g_smmu_sid & 0x7fffu);
+	if (g_smmu_sid == 0 || (g_smmu_sid & ~0x7fffu) != 0 || (g_smmu_sid_mask & ~0x7fffu) != 0 ||
+	    (sees & 0x80007fffu) == 0x80000000u || (sees & 0x80007fffu) == 0x800002e0u) {
+		say("vayu-venus: 1: FAILED: refusing invalid/HYP-denylisted SMR %#x (sid %#x mask %#x)\n",
+		    sees, g_smmu_sid, g_smmu_sid_mask);
+		g_smmu_match = ~0u;
+		g_smmu_context = 0;
+		hakios_smmu_unlock();
+		return false;
+	}
 	g_smmu_tables_bytes = round_page((vm_size_t)((2 + thirds) * 4096));
 	g_smmu_tables = 0;
 	if (kmem_alloc(kernel_map, &g_smmu_tables, (vm_size_t)g_smmu_tables_bytes,
 	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		say("vayu-venus: 1: FAILED: no memory for the SMMU page tables\n");
+		g_smmu_match = ~0u;
+		g_smmu_context = 0;
+		hakios_smmu_unlock();
+		return false;
+	}
+	table_pa = kvtophys(g_smmu_tables);
+	if (table_pa == 0 || (table_pa & 0x0000fffffffff000ULL) != table_pa) {
+		say("vayu-venus: 1: FAILED: SMMU table root PA %#llx is invalid\n", (unsigned long long)table_pa);
+		kmem_free(kernel_map, g_smmu_tables, (vm_size_t)g_smmu_tables_bytes);
+		g_smmu_tables = 0;
+		g_smmu_tables_bytes = 0;
+		g_smmu_match = ~0u;
+		g_smmu_context = 0;
 		hakios_smmu_unlock();
 		return false;
 	}
@@ -1601,8 +1654,8 @@ smmu_up(uint64_t pa, uint64_t bytes, uint64_t pool_pa, uint64_t pool_bytes)
 	for (vm_offset_t line = g_smmu_tables; line < g_smmu_tables + (2 + thirds) * 4096; line += 64) {
 		__asm__ volatile ("dc civac, %0" : : "r" (line));
 	}
-	__asm__ volatile ("dsb sy");
-	table_root = kvtophys(g_smmu_tables) | (uint64_t)g_smmu_context_n << 48;
+	__asm__ volatile ("dsb sy" : : : "memory");
+	table_root = table_pa | (uint64_t)g_smmu_context_n << 48;
 	say("vayu-venus: 1: smmu: context %u gets our tables for %llu KB at %#llx%s; match register %u sends "
 	    "streams %#x/%#x through it\n", g_smmu_context_n, (unsigned long long)(total >> 10),
 	    (unsigned long long)VENUS_IOVA,
@@ -1635,8 +1688,10 @@ smmu_up(uint64_t pa, uint64_t bytes, uint64_t pool_pa, uint64_t pool_bytes)
 		return false;
 	}
 	g_smmu_on = true;
+	/* F43_02_VENUS_SMMU_POST_SMR_DSB */
 	if (!put(g_smmu_va, "smmu s2cr", SMMU_S2CR(g_smmu_match), g_smmu_context_n, 0x300ff) ||
 	    !put(g_smmu_va, "smmu smr", SMMU_SMR(g_smmu_match), sees, ~0u)) {
+		smmu_rejected(sees, g_smmu_context_n, (uint32_t)table_root);
 		hakios_smmu_unlock();
 		return false;
 	}
@@ -1652,6 +1707,7 @@ smmu_up(uint64_t pa, uint64_t bytes, uint64_t pool_pa, uint64_t pool_bytes)
 		hakios_smmu_unlock();
 		return false;
 	}
+	__asm__ volatile ("dsb sy" : : : "memory");
 	hakios_smmu_unlock();
 	say("vayu-venus: 1: smmu: streams %#x/%#x go through context %u with our page tables\n",
 	    g_smmu_sid, g_smmu_sid_mask, g_smmu_context_n);
@@ -2279,17 +2335,21 @@ printable(char *to, size_t size, const uint8_t *from, uint32_t length)
 }
 
 /* The SFR, if the firmware left text there (hfi_venus.c:1034-1052). */
+/* F43_02_VENUS_SFR_CACHE_ORDER */
 static void
 show_sfr(void)
 {
-	volatile uint32_t *sfr = shared32(VENUS_SFR_OFF);
-	uint32_t size = sfr[0];
+	volatile uint32_t *sfr;
+	uint32_t size;
 	char text[200];
 
-	if (size < 8 || size > VENUS_SFR_BYTES) {
+	if (!shared_for_cpu(VENUS_SFR_OFF, VENUS_SFR_BYTES)) {
 		return;
 	}
-	if (!shared_for_cpu(VENUS_SFR_OFF, VENUS_SFR_BYTES)) {
+	__asm__ volatile ("dmb sy" : : : "memory");
+	sfr = shared32(VENUS_SFR_OFF);
+	size = sfr[0];
+	if (size < 8 || size > VENUS_SFR_BYTES) {
 		return;
 	}
 	printable(text, sizeof(text), (const uint8_t *)(g_shared_kva + VENUS_SFR_OFF + 4), size - 4);
@@ -3105,7 +3165,9 @@ venus_run(void)
 {
 	uint32_t arg0 = 0, version;
 
-	if (!put(venus_va + CPU_CS_BASE, "UC_REGION_ADDR", UC_REGION_ADDR, g_table_iova, ~0u) ||
+	/* F43_02B_VENUS_UC_REGION_BASE: UC_REGION_ADDR must be 1MB-aligned VENUS_IOVA (0x25800000) so it covers SFR (0x25800000) + table (0x25801000) without overflowing 0x27e00000 */
+	uint32_t uc_base = (uint32_t)VENUS_IOVA;
+	if (!put(venus_va + CPU_CS_BASE, "UC_REGION_ADDR", UC_REGION_ADDR, uc_base, ~0u) ||
 	    !put(venus_va + CPU_CS_BASE, "UC_REGION_SIZE", UC_REGION_SIZE, VENUS_SHARED_BYTES, ~0u) ||
 	    !put(venus_va + CPU_CS_BASE, "CPU_CS_SCIACMDARG2", CPU_CS_SCIACMDARG2, g_table_iova, ~0u) ||
 	    !put(venus_va + CPU_CS_BASE, "CPU_CS_SCIACMDARG1", CPU_CS_SCIACMDARG1, 1, ~0u) ||
@@ -3114,9 +3176,11 @@ venus_run(void)
 		return false;
 	}
 	say("vayu-venus: 1: registers: UC region %#x/%#x, table %#x, SFR %#x (read back); VIDC_CTRL_INIT\n",
-	    g_table_iova, VENUS_SHARED_BYTES, g_table_iova, g_sfr_iova);
+	    uc_base, VENUS_SHARED_BYTES, g_table_iova, g_sfr_iova);
+	/* F43_02_VENUS_RUN_POLL_AND_ERR */
 	wr(venus_va + CPU_CS_BASE + VIDC_CTRL_INIT, 1);
-	for (unsigned i = 0; i < 100; i++) {
+	__asm__ volatile ("dsb sy" : : : "memory");
+	for (unsigned i = 0; i < 500; i++) {
 		arg0 = rd(venus_va + CPU_CS_BASE + CPU_CS_SCIACMDARG0);
 		if (arg0 != 0) {
 			break;
@@ -3124,13 +3188,19 @@ venus_run(void)
 		IOSleep(1);
 	}
 	if (arg0 == 0 || arg0 == 0xffffffffu) {
-		say("vayu-venus: 1: FAILED: the firmware did not answer VIDC_CTRL_INIT (arg0 %#x after 100 ms: "
+		say("vayu-venus: 1: FAILED: the firmware did not answer VIDC_CTRL_INIT (arg0 %#x after 500 ms: "
 		    "no clock, no power, or nothing behind the bus)\n", arg0);
 		venus_regs_dump("VIDC_CTRL_INIT");
 		return false;
 	}
 	if ((arg0 & 0xfe) == 4) {
 		say("vayu-venus: 1: FAILED: the firmware says the UC region is invalid (arg0 %#x)\n", arg0);
+		return false;
+	}
+	if ((arg0 & 0xfe) != 0) {
+		say("vayu-venus: 1: FAILED: the firmware reported VIDC_CTRL_INIT error %#x (arg0 %#x)\n",
+		    arg0 & 0xfe, arg0);
+		venus_regs_dump("VIDC_CTRL_INIT");
 		return false;
 	}
 	version = rd(venus_va + WRAPPER_BASE + WRAPPER_HW_VERSION);
@@ -3181,10 +3251,11 @@ venus_scm(uint64_t convention, uint64_t command, uint64_t arguments, uint64_t fi
  *
  * Two namings of the same call are tried: the vendor BSP's SMC service (0x0c, the one this
  * kernel's MEM_PROT_ASSIGN uses, vayu_pas.c:1647-1660) and mainline's QCOM_SCM_SVC_MP 0x04 /
- * 0x0d.  The four values are plain VAL arguments: vayu_scm.c puts the type word in x1, so the
- * layout here is 4 << 0 | 1 << 4 | 1 << 8 | 1 << 12 | 1 << 16.
+ * 0x0d.  The four values are plain VAL arguments: Qualcomm SCM encodes 4-bit nargs + 2-bit
+ * type per arg (VAL=0, RO=1, RW=2), matching vayu_pas.c's SCM_ONE_VALUE=1 / SCM_THREE_VALUES=3.
  */
-#define SCM_FOUR_VALUES          0x11114ull
+/* F43_02_VENUS_SCM_FOUR_VALUES */
+#define SCM_FOUR_VALUES          4ull
 #define SCM_MP_VIDEO_VAR_VENDOR  SCM_CALL(0x0c, 0x02)
 #define SCM_MP_VIDEO_VAR_LINUX   SCM_CALL(0x04, 0x0d)
 
@@ -4188,8 +4259,10 @@ vayu_venus_init(void)
 		return;
 	}
 	g_inited = true;
-	/* N03_VENUS_VT_INIT: strictly opt-in behind vayu_venus_vt=1 (default 0: zero change) */
-	PE_parse_boot_argn("vayu_venus_vt", &g_vt_mode, sizeof(g_vt_mode));
+	/* N03_VENUS_VT_INIT + F43_06_VENUS_VT_UMBRELLA: vayu_i27_f43=1 implies vayu_venus_vt=1 (explicit =0 overrides) */
+	if (!PE_parse_boot_argn("vayu_venus_vt", &g_vt_mode, sizeof(g_vt_mode)) && vayu_i27_f43_on()) {
+		g_vt_mode = 1;
+	}
 	have_venus27 = PE_parse_boot_argn("vayu_venus27", &g_level, sizeof(g_level));
 	PE_parse_boot_argn("vayu_venus_real", &g_real, sizeof(g_real));
 	if (g_real > 2) {
@@ -4284,7 +4357,10 @@ vayu_venus_init(void)
 		say("vayu-venus: vayu_venus_memprot=%u is not 0/1/2; 0 (no call) is used\n", g_memprot);
 		g_memprot = 0;
 	}
-	PE_parse_boot_argn("vayu_venus_regs", &g_regs, sizeof(g_regs));
+	/* F43_06_VENUS_REGS_UMBRELLA: vayu_i27_f43=1 implies vayu_venus_regs=1 (explicit =0 overrides) */
+	if (!PE_parse_boot_argn("vayu_venus_regs", &g_regs, sizeof(g_regs)) && vayu_i27_f43_on()) {
+		g_regs = 1;
+	}
 	{
 		bool have_voted = PE_parse_boot_argn("vayu_venus27_voted", &g_voted, sizeof(g_voted));
 		if (!have_voted && (g_vt_mode != 0 || g_pwr == VAYU_VENUS_POWER_GDSC_THEN_REST)) {

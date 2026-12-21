@@ -461,6 +461,10 @@
 #include <sys/vnode_internal.h>
 #include <sys/vayu_12377_abi.h>
 #include <sys/vayu_camera.h>
+/* F43_03_I27_CAM_LAZY_UW_CSIPHY */
+#include <sys/vayu_cpufreq.h>
+#include <sys/vayu_i27_cam_bio_f39.h>
+#include <sys/vayu_cam27_f43_logic.h>
 #include <sys/vayu_dma_compat.h>
 #include <sys/vayu_input.h>     /* vayu_input_fw(): the module tables are files of the running root here */
 #include <sys/vayu_locks.h>     /* hakios_spmi_lock/unlock, hakios_smmu_lock/unlock, vayu_rsc_tcs_lock */
@@ -575,6 +579,11 @@ static bool g_both;                     /* vayu_camera_cam=2: step 4 for the rea
 static uint32_t g_uw;                   /* vayu_cam_uw=1: the ultrawide OV8856 is there as the third camera (sensor 3) */
 static uint32_t g_uw_pin;               /* vayu_cam_uw_pin=1: this file may drive gpio 94 (the ultrawide's VANA-EN) */
 static uint32_t g_uw_lanes;             /* vayu_cam_uw_lanes: 2 (the module's laneAssign 0x10) or 4 (the falsifier) */
+static uint32_t g_cam27_f39;            /* vayu_cam27_f39=1: f43/f39 umbrella (uw_fix + idle_ms=3000 + lazy_ring) */
+static uint32_t g_uw_fix;               /* vayu_cam_uw_fix=1: OV8856 1-byte AE writes (0x3500..0x3502, 0x3508..0x3509) */
+static uint32_t g_cam_idle_ms = VAYU_CAM27_LEGACY_IDLE_MS; /* vayu_cam_idle_ms (3000 under vayu_cam27_f39=1) */
+static uint32_t g_cam27_lazy_ring;      /* vayu_cam27_lazy_ring=1 (or vayu_cam27_f39=1): allocate ring on first open() */
+static uint32_t g_cam27_csiphy_diag;    /* vayu_cam27_csiphy_diag=1 (or vayu_cam27_f39=1): CSIPHY IRQ logging */
 static uint32_t g_clk;                  /* vayu_camera_clk: 0 = every camera RCG from XO, 1 = PLL0 and the svs rates */
 static uint32_t g_settle = 0x20;        /* vayu_camera_settle: step 4's CSIPHY settle count (a HYPOTHESIS) */
 static uint32_t g_frames_ms = 2000;     /* vayu_camera_frames_ms: step 4's wait for WM0's done */
@@ -3355,7 +3364,11 @@ ife_config(uint64_t address, uint32_t frame_inc)
 	return cam_blk_put(g_ife_va, "IFE", IFE_REG_UPDATE, 0x2, false);
 }
 
-/* What the blocks say, in one line: the RX's packets, RDI 0's, the IFE's, the bus's and WM0's. */
+/* Forward-placed for show_paths() CSIPHY IRQ status readback (0x820/0x824/0x828). */
+static vm_offset_t g_csiphy_va;
+static unsigned g_csiphy_n;
+
+/* What the blocks say, in one line: the RX's packets, RDI 0's, the IFE's, the bus's, WM0's, and CSIPHY IRQ. */
 static void
 show_paths(const char *when)
 {
@@ -3367,6 +3380,15 @@ show_paths(const char *when)
 	    rd(g_ife_va + IFE_IRQ_STATUS1), rd(g_ife_va + IFE_VIOLATION_STATUS), rd(g_ife_va + BUS_IRQ_STATUS0),
 	    rd(g_ife_va + BUS_IRQ_STATUS1), rd(g_ife_va + BUS_IRQ_STATUS2), rd(g_ife_va + BUS_COMP_ERROR),
 	    rd(g_ife_va + WM0_STATUS0), rd(g_ife_va + WM0_STATUS1));
+	if (g_csiphy_va != 0 && g_csiphy_running) {
+		struct vayu_cam27_csiphy_irq cirq;
+
+		cirq.s0 = rd(g_csiphy_va + VAYU_CSIPHY_IRQ_STATUS0);
+		cirq.s1 = rd(g_csiphy_va + VAYU_CSIPHY_IRQ_STATUS1);
+		cirq.s2 = rd(g_csiphy_va + VAYU_CSIPHY_IRQ_STATUS2);
+		printf("vayu-camera: %s: CSIPHY%u irq 0x820=%#x 0x824=%#x 0x828=%#x%s\n", when,
+		    g_csiphy_n, cirq.s0, cirq.s1, cirq.s2, vayu_cam27_csiphy_irq_any(&cirq) ? " (IRQ)" : "");
+	}
 }
 
 /* The RDI path halted at once and off, then WM0 off and its register update: the blocks' own order. */
@@ -4088,8 +4110,7 @@ static const struct csiphy_reg csiphy_irq_masks[] = {
  * (A page's kernel address is never 0, but index 0 is CSIPHY0, so "mapped" is kept separately.) */
 static vm_offset_t g_csiphy_pages[4];
 static bool g_csiphy_mapped[4];
-static vm_offset_t g_csiphy_va;
-static unsigned g_csiphy_n;
+/* g_csiphy_va and g_csiphy_n declared above show_paths() */
 
 /*
  * One sequence's writes. With `use_mask' 0x814's value is the caller's lane mask, not the table's:
@@ -4409,14 +4430,34 @@ cam_stream_up(const struct cam_stream_cfg *cfg, const struct cam_mode *mode, vm_
 	 * Volatile registers: the power-down resets them.
 	 */
 	if (real && !full && cfg->fixed_exposure) {
-		/*
-		 * The ultrawide: its mode block set 0x3501/0x3502 (the exposure) and 0x3508/0x3509 (the
-		 * gain) itself, addresses the other two sensors do not use. Writing the SMIA pair here
-		 * would land on registers the OV8856 uses for something else, so nothing is written and
-		 * the log says what the frames carry.
-		 */
-		printf("vayu-camera: %s: exposure and gain are the mode block's own (0x3501/0x3508): "
-		    "no 0x0202/0x0204 write for this sensor\n", s->name);
+		if (g_uw_fix != 0) {
+			uint16_t tab_exp = 0, tab_gain = 0;
+			uint32_t ov_lines = VAYU_OV8856_DEFAULT_LINES;
+			uint32_t ov_gain = VAYU_OV8856_DEFAULT_GAIN;
+			struct vayu_i27_cam_i2c_op ov_ops[5];
+			uint32_t ov_n;
+			bool ok = true;
+
+			if (cam_tab_reg16(&cam_tab[CAM_TAB_MODE], 0x3501, &tab_exp) && tab_exp != 0) {
+				ov_lines = (uint32_t)tab_exp / 16u;
+			}
+			if (cam_tab_reg16(&cam_tab[CAM_TAB_MODE], 0x3508, &tab_gain) && tab_gain != 0) {
+				ov_gain = (uint32_t)tab_gain;
+			}
+			vayu_cam27_f43_ov8856_clamp_ae(ov_lines, 1238u, ov_gain, 0x100u, 0x400u, &ov_lines, &ov_gain);
+			ov_n = vayu_i27_ov8856_build_ae_ops(ov_lines, ov_gain, ov_ops);
+			for (uint32_t oi = 0; oi < ov_n && ok; oi++) {
+				ok = cam_i2c_write_reg(&st->bus, s->addr7, ov_ops[oi].reg, 2, ov_ops[oi].val, ov_ops[oi].width);
+			}
+			printf("vayu-camera: %s: vayu_cam_uw_fix=1: 1-byte AE 0x3500..0x3502 (%u lines) 0x3508..0x3509 (%#x): %s\n",
+			    s->name, ov_lines, ov_gain, ok ? "acknowledged" : "NOT ACKNOWLEDGED");
+			if (!ok) {
+				return false;
+			}
+		} else {
+			printf("vayu-camera: %s: exposure and gain are the mode block's own (0x3501/0x3508): "
+			    "no 0x0202/0x0204 write for this sensor\n", s->name);
+		}
 	} else if (real && !full) {
 		uint32_t frame_lines = cfg->ae_frame_lines, lines = cfg->ae_lines, gain = cfg->ae_gain;
 		bool ghold = g_imx582_ghold != 0 && cfg == &cam_streams[0];
@@ -5897,8 +5938,8 @@ cam_real_ae(const struct cam_abi_sensor *s)
 	uint32_t lines, gain, code, most, frame_lines;
 	bool ok;
 
-	if (cfg->fixed_exposure) {
-		/* (the OV8856's exposure and gain are its mode block's: see cam_stream_up()) */
+	if (cfg->fixed_exposure && g_uw_fix == 0) {
+		/* (the OV8856's exposure and gain are its mode block's unless vayu_cam_uw_fix=1) */
 		lck_mtx_lock(&cam_fake_lock);
 		cam_real_ask.pending = false;
 		lck_mtx_unlock(&cam_fake_lock);
@@ -5942,10 +5983,20 @@ cam_real_ae(const struct cam_abi_sensor *s)
 	if (lines == cam_real_lines && gain == cam_real_gain) {
 		return;
 	}
-	code = cam_real_gain_code(cfg, s, gain);
-	{
+	if (cfg->fixed_exposure && g_uw_fix != 0) {
+		struct vayu_i27_cam_i2c_op ov_ops[5];
+		uint32_t ov_n = vayu_i27_ov8856_build_ae_ops(lines, gain, ov_ops);
+
+		code = gain;
+		ok = true;
+		for (uint32_t oi = 0; oi < ov_n && ok; oi++) {
+			ok = cam_i2c_write_reg(&cam_real_stream.bus, cam_real_stream.s->addr7,
+			    ov_ops[oi].reg, 2, ov_ops[oi].val, ov_ops[oi].width);
+		}
+	} else {
 		bool ghold = g_imx582_ghold != 0 && cfg == &cam_streams[0];
 
+		code = cam_real_gain_code(cfg, s, gain);
 		/* (vayu_cam_imx582_ghold=1: 0x0104 holds the bank, so both are taken at the next frame start) */
 		ok = !ghold || cam_i2c_write_reg(&cam_real_stream.bus, cam_real_stream.s->addr7, 0x0104, 1, 1, 1);
 		ok = ok && cam_i2c_write_reg(&cam_real_stream.bus, cam_real_stream.s->addr7, 0x0202, 2, (uint16_t)lines, 2) &&
@@ -7067,14 +7118,18 @@ cam_session(const struct cam_abi_sensor *s, const struct cam_source *src)
 	cam_fake_last_read = cam_fake_ms();
 	lck_mtx_unlock(&cam_fake_lock);
 
+	bool f43_hold = (g_cam27_f39 != 0);
+	if (f43_hold) {
+		vayu_cpufreq_camera_hold(true);
+	}
 	if (!src->start(s, lines, gain, frame_lines)) {
 		failed = true;
 		cam_fake_failed_why = "the bring-up failed";
 	} else {
-		/* f38-i27: post-start idle reset */
+		/* f38/f43-i27: post-start idle reset (refresh after slow sensor/pipeline bring-up) */
 		uint32_t _f38 = 0, _cif = 0;
 		(void)PE_parse_boot_argn("vayu_i27_f38", &_f38, sizeof(_f38));
-		_cif = (_f38 != 0) ? 1u : 0u;
+		_cif = (_f38 != 0 || g_cam27_f39 != 0) ? 1u : 0u;
 		(void)PE_parse_boot_argn("vayu_cam_start_idle_fix", &_cif, sizeof(_cif));
 		if (_cif != 0) {
 			lck_mtx_lock(&cam_fake_lock);
@@ -7088,7 +7143,7 @@ cam_session(const struct cam_abi_sensor *s, const struct cam_source *src)
 		int p = -1, rc;
 
 		lck_mtx_lock(&cam_fake_lock);
-		if (cam_fake_ms() - cam_fake_last_read > CAM_FAKE_IDLE_MS) {
+		if (vayu_i27_cam_idle_expired(cam_fake_ms(), cam_fake_last_read, g_cam_idle_ms)) {
 			lck_mtx_unlock(&cam_fake_lock);
 			break;
 		}
@@ -7166,6 +7221,9 @@ cam_session(const struct cam_abi_sensor *s, const struct cam_source *src)
 	}
 
 	src->stop();
+	if (f43_hold) {
+		vayu_cpufreq_camera_hold(false);
+	}
 	lck_mtx_lock(&cam_fake_lock);
 	cam_fake_streaming = false;
 	for (int i = 0; i < CAM_FAKE_RING; i++) {
@@ -7218,6 +7276,63 @@ cam_session(const struct cam_abi_sensor *s, const struct cam_source *src)
 	}
 }
 
+static struct vayu_cam27_lazy_ring g_cam27_ring_sm;
+static const struct cam_abi_sensor *g_cam27_ring_rows;
+static unsigned g_cam27_ring_row_count;
+static const char *g_cam27_ring_step;
+
+static bool
+cam_fake_ring_defer(const struct cam_abi_sensor *rows, unsigned count, const char *step)
+{
+	uint32_t largest = 0;
+
+	for (unsigned i = 0; i < count; i++) {
+		uint32_t bytes = RAW10_STRIDE(rows[i].width) * rows[i].height;
+
+		largest = bytes > largest ? bytes : largest;
+	}
+	if (!vayu_cam27_lazy_ring_init(&g_cam27_ring_sm, true, CAM_FAKE_RING, largest, PAGE_SIZE)) {
+		return false;
+	}
+	g_cam27_ring_rows = rows;
+	g_cam27_ring_row_count = count;
+	g_cam27_ring_step = step;
+	printf("vayu-camera: %s: lazy ring deferred (0 KB resident at idle; %llu KB on first open())\n",
+	    step, (unsigned long long)(g_cam27_ring_sm.ring_bytes >> 10));
+	return true;
+}
+
+static bool
+cam_fake_ring_ensure_open(void)
+{
+	for (;;) {
+		if (cam_fake_ring != 0 && vayu_cam27_lazy_ring_is_ready(&g_cam27_ring_sm)) {
+			return true;
+		}
+		if (g_cam27_ring_sm.state == VAYU_CAM_RING_ALLOCATING) {
+			(void)msleep(&g_cam27_ring_sm, &cam_fake_lock, PZERO, "vayu-cam-ring", NULL);
+			continue;
+		}
+		if (g_cam27_ring_rows == NULL || g_cam27_ring_row_count == 0) {
+			return false;
+		}
+		if (vayu_cam27_lazy_ring_begin_alloc(&g_cam27_ring_sm)) {
+			const struct cam_abi_sensor *rows = g_cam27_ring_rows;
+			unsigned count = g_cam27_ring_row_count;
+			const char *step = g_cam27_ring_step ? g_cam27_ring_step : "step 6";
+			bool ok;
+
+			lck_mtx_unlock(&cam_fake_lock);
+			ok = cam_fake_ring_alloc(rows, count, step);
+			lck_mtx_lock(&cam_fake_lock);
+			vayu_cam27_lazy_ring_finish_alloc(&g_cam27_ring_sm, ok);
+			wakeup(&g_cam27_ring_sm);
+			return ok;
+		}
+		return false;
+	}
+}
+
 static int
 cam_fake_dev_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
 {
@@ -7226,8 +7341,18 @@ cam_fake_dev_open(__unused dev_t dev, __unused int flags, __unused int type, __u
 		lck_mtx_unlock(&cam_fake_lock);
 		return EIO;
 	}
+	if (g_cam27_lazy_ring != 0 && cam_fake_ring == 0) {
+		if (!cam_fake_ring_ensure_open()) {
+			lck_mtx_unlock(&cam_fake_lock);
+			return ENOMEM;
+		}
+	}
+	vayu_cam27_lazy_ring_record_open(&g_cam27_ring_sm);
 	cam_fake_opens++;
 	cam_fake_open = true;
+	if (g_cam27_f39 != 0) {
+		cam_fake_last_read = cam_fake_ms();
+	}
 	lck_mtx_unlock(&cam_fake_lock);
 	return 0;
 }
@@ -7258,7 +7383,7 @@ cam_fake_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	int b = -1, error = 0;
 
 	lck_mtx_lock(&cam_fake_lock);
-	if (cam_fake_broken || cam_fake_now == NULL) {
+	if (cam_fake_broken || cam_fake_now == NULL || cam_fake_ring == 0) {
 		lck_mtx_unlock(&cam_fake_lock);
 		return EIO;
 	}
@@ -7460,6 +7585,9 @@ cam_fake_dev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		lck_mtx_lock(&cam_fake_lock);
 		/* (every sensor command is a switch, as before: the latest one wins) */
 		cam_fake_switch_to = CAM_SWITCH(c.a, mode);
+		if (g_cam27_f39 != 0) {
+			cam_fake_last_read = cam_fake_ms();
+		}
 		lck_mtx_unlock(&cam_fake_lock);
 		if (announce) {
 			printf("vayu-camera: %s: sensor %u mode %u asked (%ux%u)\n", cam_fake_source->step,
@@ -7473,6 +7601,9 @@ cam_fake_dev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		lck_mtx_lock(&cam_fake_lock);
 		cam_af_ask.pos = c.a;
 		cam_af_ask.pending = true;
+		if (g_cam27_f39 != 0) {
+			cam_fake_last_read = cam_fake_ms();
+		}
 		lck_mtx_unlock(&cam_fake_lock);
 		return 0;
 	}
@@ -7555,7 +7686,13 @@ cam_step5(void)
 		printf("vayu-camera: step 5: /dev/hakios-camera cannot be made\n");
 		return;
 	}
-	if (!cam_fake_ring_alloc(cam_fake_sensors, CAM_FAKE_SENSOR_COUNT, "step 5")) {
+	if (g_cam27_lazy_ring != 0) {
+		if (!cam_fake_ring_defer(cam_fake_sensors, CAM_FAKE_SENSOR_COUNT, "step 5")) {
+			cam_fake_broken = true;
+			printf("vayu-camera: step 5: lazy ring init failed: reads will say EIO\n");
+			return;
+		}
+	} else if (!cam_fake_ring_alloc(cam_fake_sensors, CAM_FAKE_SENSOR_COUNT, "step 5")) {
 		cam_fake_broken = true;
 		printf("vayu-camera: step 5: no ring: reads will say EIO\n");
 		return;
@@ -7619,7 +7756,13 @@ cam_step6(void)
 	if (g_cam_pm) {
 		cam_pm_look("before the first session");
 	}
-	if (!cam_fake_ring_alloc(cam_real_sensors, cam_real_sensor_count, "step 6")) {
+	if (g_cam27_lazy_ring != 0) {
+		if (!cam_fake_ring_defer(cam_real_sensors, cam_real_sensor_count, "step 6")) {
+			cam_fake_broken = true;
+			printf("vayu-camera: step 6: lazy ring init failed: reads will say EIO\n");
+			return;
+		}
+	} else if (!cam_fake_ring_alloc(cam_real_sensors, cam_real_sensor_count, "step 6")) {
 		cam_fake_broken = true;
 		printf("vayu-camera: step 6: no ring: reads will say EIO\n");
 		return;
@@ -7785,6 +7928,28 @@ vayu_camera_init(void)
 	PE_parse_boot_argn("vayu_cam27_metrics_n", &g_cam27_metrics_n, sizeof(g_cam27_metrics_n));
 	PE_parse_boot_argn("vayu_cam27_smmu_free", &g_cam27_smmu_free, sizeof(g_cam27_smmu_free));
 	PE_parse_boot_argn("vayu_cam27_af", &g_cam27_af, sizeof(g_cam27_af));
+	{
+		uint32_t f39 = 0, exp_uw = 0, exp_idle = 0, exp_lazy = 0, exp_csi = 0;
+		bool has_uw, has_idle, has_lazy, has_csi;
+		struct vayu_cam27_f43_cfg fcfg;
+
+		(void)PE_parse_boot_argn("vayu_cam27_f39", &f39, sizeof(f39));
+		has_uw = PE_parse_boot_argn("vayu_cam_uw_fix", &exp_uw, sizeof(exp_uw));
+		has_idle = PE_parse_boot_argn("vayu_cam_idle_ms", &exp_idle, sizeof(exp_idle));
+		has_lazy = PE_parse_boot_argn("vayu_cam27_lazy_ring", &exp_lazy, sizeof(exp_lazy));
+		has_csi = PE_parse_boot_argn("vayu_cam27_csiphy_diag", &exp_csi, sizeof(exp_csi));
+		fcfg = vayu_cam27_f43_resolve_cfg(f39, has_uw, exp_uw, has_idle, exp_idle,
+		    has_lazy, exp_lazy, has_csi, exp_csi);
+		g_cam27_f39 = fcfg.f39_umbrella;
+		g_uw_fix = fcfg.uw_fix;
+		g_cam_idle_ms = fcfg.idle_ms;
+		g_cam27_lazy_ring = fcfg.lazy_ring;
+		g_cam27_csiphy_diag = fcfg.csiphy_diag;
+		if (g_cam27_f39 != 0 || g_uw_fix != 0 || g_cam27_lazy_ring != 0 || has_idle) {
+			printf("vayu-camera: f43: vayu_cam27_f39=%u uw_fix=%u idle_ms=%u lazy_ring=%u csiphy_diag=%u\n",
+			    g_cam27_f39, g_uw_fix, g_cam_idle_ms, g_cam27_lazy_ring, g_cam27_csiphy_diag);
+		}
+	}
 	if (g_cam27_af2_settle > CAM27_AF2_SETTLE_MAX) {
 		printf("vayu-camera: cam27: vayu_cam27_af2_settle=%u is more than %u: %u\n", g_cam27_af2_settle,
 		    CAM27_AF2_SETTLE_MAX, CAM27_AF2_SETTLE_MAX);
@@ -7943,9 +8108,9 @@ vayu_camera_init(void)
 static void
 vayu_camera_start(void)
 {
-	if (!vayu_arg("vayu_cam27") && !vayu_arg("vayu_camera") && !vayu_arg("vayu_cam_af2") &&
-	    !vayu_arg("vayu_cam27_af2") && !vayu_arg("vayu_cam_uw_pin") && !vayu_arg("vayu_cam_uw") &&
-	    !vayu_arg("vayu_cam_af_settle")) {
+	if (!vayu_arg("vayu_cam27") && !vayu_arg("vayu_cam27_f39") && !vayu_arg("vayu_camera") &&
+	    !vayu_arg("vayu_cam_af2") && !vayu_arg("vayu_cam27_af2") && !vayu_arg("vayu_cam_uw_pin") &&
+	    !vayu_arg("vayu_cam_uw") && !vayu_arg("vayu_cam_af_settle")) {
 		return;
 	}
 	if (loader_quiesce_register("vayu_camera", vayu_camera_quiesce) != 0) {

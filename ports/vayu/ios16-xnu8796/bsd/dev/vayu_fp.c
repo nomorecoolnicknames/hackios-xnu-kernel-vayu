@@ -177,6 +177,7 @@
 #include <sys/vnode.h>
 #include <sys/vayu_fp.h>
 #include <sys/vayu_fp_ta.h>
+#include <sys/vayu_fp_f43_logic.h> /* F43-11: shared GF_CMD & routing logic */
 #include <sys/vayu_pas.h>
 #include <sys/vayu_scm.h>
 
@@ -1251,6 +1252,40 @@ fp_milan_otp(void)
  * the image, and every operation of the biometrics face then answered ENOTCONN -- BiometricKit's
  * daemon found a driver that could not ask the trustlet anything at all.
  */
+/* F43-11: extracted override-preserving GF_CMD table armer */
+static void
+fp_ta_arm_gf_codes(void)
+{
+	bool gf_real = vayu_fp_ta_gf_real_enabled();
+	static const struct vayu_fp_f43_gf_cmd_slot slots[] = {
+		{ VAYU_FP_TA_PRE_ENROLL,       VAYU_FP_F43_GF_CMD_PRE_ENROLL,       VAYU_FP_F43_LEG_CMD_PRE_ENROLL },
+		{ VAYU_FP_TA_ENROLL,           VAYU_FP_F43_GF_CMD_ENROLL,           VAYU_FP_F43_LEG_CMD_ENROLL },
+		{ VAYU_FP_TA_POST_ENROLL,      VAYU_FP_F43_GF_CMD_POST_ENROLL,      VAYU_FP_F43_LEG_CMD_POST_ENROLL },
+		{ VAYU_FP_TA_CANCEL,           VAYU_FP_F43_GF_CMD_CANCEL,           VAYU_FP_F43_LEG_CMD_CANCEL },
+		{ VAYU_FP_TA_CANCEL_OPERATION, VAYU_FP_F43_GF_CMD_CANCEL,           VAYU_FP_F43_LEG_CMD_CANCEL },
+		{ VAYU_FP_TA_AUTHENTICATE,     VAYU_FP_F43_GF_CMD_AUTHENTICATE,     VAYU_FP_F43_LEG_CMD_AUTHENTICATE },
+		{ VAYU_FP_TA_GET_AUTH_ID,      VAYU_FP_F43_GF_CMD_GET_AUTH_ID,      VAYU_FP_F43_LEG_CMD_GET_AUTH_ID },
+		{ VAYU_FP_TA_SAVE,             VAYU_FP_F43_GF_CMD_SAVE,             VAYU_FP_F43_LEG_CMD_SAVE },
+		{ VAYU_FP_TA_REMOVE,           VAYU_FP_F43_GF_CMD_REMOVE,           VAYU_FP_F43_LEG_CMD_REMOVE },
+		{ VAYU_FP_TA_SET_ACTIVE_GROUP, VAYU_FP_F43_GF_CMD_SET_ACTIVE_GROUP, VAYU_FP_F43_LEG_CMD_SET_ACTIVE_GROUP },
+		{ VAYU_FP_TA_ENUMERATE,        VAYU_FP_F43_GF_CMD_ENUMERATE,        VAYU_FP_F43_LEG_CMD_ENUMERATE },
+		{ VAYU_FP_TA_GET_ID_LIST,      VAYU_FP_F43_GF_CMD_ENUMERATE,        VAYU_FP_F43_LEG_CMD_ENUMERATE },
+	};
+
+	for (size_t i = 0; i < sizeof(slots) / sizeof(slots[0]); i++) {
+		uint32_t op = slots[i].op_index;
+		if (op < VAYU_FP_TA_COUNT) {
+			fp_ta_rows[op].code = vayu_fp_f43_arm_code_slot(
+			    fp_ta_rows[op].code, gf_real,
+			    slots[i].gf_real_code, slots[i].legacy_code);
+		}
+	}
+	if (gf_real && vayu_fp_ta_gf_sensor_ready()) {
+		fp.chip.fc_chip_id = 0x36260001u; /* GF_CHIP_3626ZS1 confirmed by TA */
+		fp.chip.fc_flags |= VAYU_FP_CF_PROBED | VAYU_FP_CF_TA;
+	}
+}
+
 static bool
 fp_ta_from_loader(void)
 {
@@ -1267,38 +1302,7 @@ fp_ta_from_loader(void)
 	}
 	fp.app_id = state.ts_app_id;
 	fp.ta_ready = true;
-	if (vayu_fp_ta_gf_real_enabled()) {
-		/* Exact 0-indexed GF_CMD_* IDs verified from gfvayu.b04 + Android logcat */
-		fp_ta_rows[VAYU_FP_TA_PRE_ENROLL].code = 1006;
-		fp_ta_rows[VAYU_FP_TA_ENROLL].code = 1007;
-		fp_ta_rows[VAYU_FP_TA_POST_ENROLL].code = 1008;
-		fp_ta_rows[VAYU_FP_TA_CANCEL].code = 1009;
-		fp_ta_rows[VAYU_FP_TA_CANCEL_OPERATION].code = 1009;
-		fp_ta_rows[VAYU_FP_TA_AUTHENTICATE].code = 1010;
-		fp_ta_rows[VAYU_FP_TA_GET_AUTH_ID].code = 1011;
-		fp_ta_rows[VAYU_FP_TA_SAVE].code = 1012;
-		fp_ta_rows[VAYU_FP_TA_REMOVE].code = 1013;
-		fp_ta_rows[VAYU_FP_TA_SET_ACTIVE_GROUP].code = 1014;
-		fp_ta_rows[VAYU_FP_TA_ENUMERATE].code = 1015;
-		fp_ta_rows[VAYU_FP_TA_GET_ID_LIST].code = 1015;
-		if (vayu_fp_ta_gf_sensor_ready()) {
-			fp.chip.fc_chip_id = 0x36260001u; /* GF_CHIP_3626ZS1 confirmed by TA */
-			fp.chip.fc_flags |= VAYU_FP_CF_PROBED | VAYU_FP_CF_TA;
-		}
-	} else {
-		if (fp_ta_rows[VAYU_FP_TA_PRE_ENROLL].code == 0) fp_ta_rows[VAYU_FP_TA_PRE_ENROLL].code = 1007;
-		if (fp_ta_rows[VAYU_FP_TA_ENROLL].code == 0) fp_ta_rows[VAYU_FP_TA_ENROLL].code = 1008;
-		if (fp_ta_rows[VAYU_FP_TA_POST_ENROLL].code == 0) fp_ta_rows[VAYU_FP_TA_POST_ENROLL].code = 1009;
-		if (fp_ta_rows[VAYU_FP_TA_CANCEL].code == 0) fp_ta_rows[VAYU_FP_TA_CANCEL].code = 1010;
-		if (fp_ta_rows[VAYU_FP_TA_CANCEL_OPERATION].code == 0) fp_ta_rows[VAYU_FP_TA_CANCEL_OPERATION].code = 1010;
-		if (fp_ta_rows[VAYU_FP_TA_AUTHENTICATE].code == 0) fp_ta_rows[VAYU_FP_TA_AUTHENTICATE].code = 1011;
-		if (fp_ta_rows[VAYU_FP_TA_GET_AUTH_ID].code == 0) fp_ta_rows[VAYU_FP_TA_GET_AUTH_ID].code = 1012;
-		if (fp_ta_rows[VAYU_FP_TA_SAVE].code == 0) fp_ta_rows[VAYU_FP_TA_SAVE].code = 1013;
-		if (fp_ta_rows[VAYU_FP_TA_REMOVE].code == 0) fp_ta_rows[VAYU_FP_TA_REMOVE].code = 1014;
-		if (fp_ta_rows[VAYU_FP_TA_SET_ACTIVE_GROUP].code == 0) fp_ta_rows[VAYU_FP_TA_SET_ACTIVE_GROUP].code = 1015;
-		if (fp_ta_rows[VAYU_FP_TA_ENUMERATE].code == 0) fp_ta_rows[VAYU_FP_TA_ENUMERATE].code = 1016;
-		if (fp_ta_rows[VAYU_FP_TA_GET_ID_LIST].code == 0) fp_ta_rows[VAYU_FP_TA_GET_ID_LIST].code = 1016;
-	}
+	fp_ta_arm_gf_codes();
 	fp_say("ta: \"%s\" is app %#x, from the loader (load %u, %llu bytes of image, GF_CMD table armed)\n",
 	    FP_QSEE_APP_NAME, fp.app_id, state.ts_load, (unsigned long long)state.ts_image_bytes);
 	return true;
@@ -1325,9 +1329,19 @@ fp_ta_start(void)
 		return false;
 	}
 	{
+		/* F43-11: fp_ta_start no_assign umbrella + explicit =0 override */
+		uint32_t f20 = 0, bio_f41 = 0, f43 = 0, gf_real = 0, bio = 0, no_assign_arg = 0;
+		bool has_no_assign = false;
 		uint32_t no_assign = 0;
 		bool contig = false;
-		PE_parse_boot_argn("vayu_fp_ta_no_assign", &no_assign, sizeof(no_assign));
+		(void)PE_parse_boot_argn("vayu_f20", &f20, sizeof(f20));
+		(void)PE_parse_boot_argn("vayu_bio_unlock_f41", &bio_f41, sizeof(bio_f41));
+		(void)PE_parse_boot_argn("vayu_f43", &f43, sizeof(f43));
+		(void)PE_parse_boot_argn("vayu_fp_gf_real", &gf_real, sizeof(gf_real));
+		(void)PE_parse_boot_argn("vayu_bio", &bio, sizeof(bio));
+		has_no_assign = PE_parse_boot_argn("vayu_fp_ta_no_assign", &no_assign_arg, sizeof(no_assign_arg));
+		no_assign = vayu_fp_f43_resolve_no_assign(f20, bio_f41, f43, gf_real, bio,
+		    has_no_assign, no_assign_arg) ? 1u : 0u;
 		if (no_assign != 0) {
 			vm_offset_t va = 0;
 			if (kmem_alloc_contig(kernel_map, &va, PAGE_SIZE, PAGE_MASK,
@@ -1359,7 +1373,8 @@ fp_ta_start(void)
 	if (fp_ta_app_id_arg != 0) {
 		fp.app_id = fp_ta_app_id_arg;
 		fp.ta_ready = true;
-		fp_say("ta: app id %#x given (vayu_fp_ta_app_id), no lookup\n", fp.app_id);
+		fp_ta_arm_gf_codes();
+		fp_say("ta: app id %#x given (vayu_fp_ta_app_id), no lookup (GF_CMD table armed)\n", fp.app_id);
 		return true;
 	}
 
@@ -1391,9 +1406,11 @@ fp_ta_start(void)
 		    (unsigned long long)answers[1]);
 		return false;
 	}
+	/* F43-11: arm GF_CMD table on direct APP_LOOKUP success */
 	fp.app_id = (uint32_t)answers[2];
 	fp.ta_ready = true;
-	fp_say("ta: \"%s\" is app %#x\n", name, fp.app_id);
+	fp_ta_arm_gf_codes();
+	fp_say("ta: \"%s\" is app %#x (GF_CMD table armed)\n", name, fp.app_id);
 	return true;
 }
 
@@ -1414,7 +1431,9 @@ fp_bio_ta_ready(void)
 {
 	bool ready;
 
+	/* F43-11: arm GF_CMD table whenever fp.ta_ready is true */
 	if (fp.ta_ready) {
+		fp_ta_arm_gf_codes();
 		return true;
 	}
 	if (fp_bio_ta == 0 || fp_level < 2) {
@@ -1427,10 +1446,14 @@ fp_bio_ta_ready(void)
 	 * sequence -- allocator, MEM_PROT_ASSIGN, the lookup -- on every ioctl of BiometricKit's daemon.)
 	 */
 	if (fp.ta_tried) {
+		if (fp.ta_ready) {
+			fp_ta_arm_gf_codes();
+		}
 		return fp.ta_ready;
 	}
 	lck_mtx_lock(fp_cmd_lock);
 	if (fp.ta_ready) {
+		fp_ta_arm_gf_codes();
 		ready = true;
 	} else if (fp.ta_tried) {
 		ready = false;
@@ -1439,6 +1462,9 @@ fp_bio_ta_ready(void)
 		fp_say("ta: vayu_fp_bio_ta=1: the biometrics face brings the client up (level %u)\n",
 		    fp_level);
 		ready = fp_ta_start();
+		if (ready && fp.ta_ready) {
+			fp_ta_arm_gf_codes();
+		}
 		fp_say("ta: the client is %s this boot\n",
 		    ready ? "up" : "down (the loader's own line above says at which step)");
 	}
@@ -2164,6 +2190,15 @@ fp_bio_ids(struct vayu_fp_ids *ids)
 	if (!fp_bio_opened(ids->magic, ids->version, "ids")) {
 		return EINVAL;
 	}
+	/* F43-11: gf_real && !fp.ta_ready -> ENOTCONN (ids) */
+	{
+		enum vayu_fp_f43_bio_route route = vayu_fp_f43_route_bio_op(
+		    vayu_fp_ta_gf_real_enabled(), fp.ta_ready);
+		if (route == VAYU_FP_F43_ROUTE_ENOTCONN) {
+			fp_say("ids(gf_real): TA is not ready -> ENOTCONN (no legacy fallthrough)\n");
+			return ENOTCONN;
+		}
+	}
 	if (vayu_fp_ta_gf_real_enabled() && fp.ta_ready) {
 		uint32_t fids[VAYU_FP_MAX_FINGERS];
 		uint32_t cnt = 0;
@@ -2459,6 +2494,17 @@ fp_bio_auth(struct vayu_fp_auth *auth, int pid)
 	memset(&request, 0, sizeof(request));
 	auth->magic = VAYU_FP_MAGIC;
 	auth->version = VAYU_FP_VERSION;
+	/* F43-11: gf_real && !fp.ta_ready -> ENOTCONN (auth) */
+	{
+		enum vayu_fp_f43_bio_route route = vayu_fp_f43_route_bio_op(
+		    vayu_fp_ta_gf_real_enabled(), fp.ta_ready);
+		if (route == VAYU_FP_F43_ROUTE_ENOTCONN) {
+			fp_say("auth(gf_real): TA is not ready -> ENOTCONN (no legacy fallthrough)\n");
+			auth->finger_id = 0;
+			auth->result = -ENOTCONN;
+			return ENOTCONN;
+		}
+	}
 	if (vayu_fp_ta_gf_real_enabled() && fp.ta_ready) {
 		int32_t ta_rc = -1;
 		uint32_t wait_ms = auth->timeout_ms != 0 ? auth->timeout_ms : 5000;

@@ -44,8 +44,94 @@
 #include <sys/ioctl.h>
 #include <sys/sysctl.h>
 #include <mach/mach_time.h>
+#include <signal.h>
 #include <unistd.h>
 #include "camera_isp.h"
+#include "hakios.torch.h" /* f43_01_cam_check_hdr */
+#include "cam_flash_f43_logic.h"
+
+static volatile sig_atomic_t vayu_f43_torch_fd = -1;
+
+static void
+vayu_f43_torch_off_raw(void)
+{
+	int fd = (int)vayu_f43_torch_fd;
+	if (fd >= 0) {
+		vayu_f43_torch_fd = -1;
+		struct hakios_torch_sync off = { .level = 0u, .hold_ms = 0u, .stamp = 0ULL };
+		uint32_t zero = 0u;
+		if (ioctl(fd, HAKIOS_TORCH_SYNC, &off) != 0) {
+			(void)write(fd, &zero, sizeof(zero));
+		}
+		close(fd);
+	}
+}
+
+static void
+vayu_f43_torch_atexit(void)
+{
+	vayu_f43_torch_off_raw();
+}
+
+static void
+vayu_f43_torch_sig_handler(int sig)
+{
+	vayu_f43_torch_off_raw();
+	signal(sig, SIG_DFL);
+	raise(sig);
+}
+
+static bool
+vayu_f43_torch_open_guarded(void)
+{
+	static bool handlers_installed;
+	if (!handlers_installed) {
+		struct sigaction sa;
+		memset(&sa, 0, sizeof(sa));
+		sa.sa_handler = vayu_f43_torch_sig_handler;
+		sigemptyset(&sa.sa_mask);
+		sigaction(SIGINT, &sa, NULL);
+		sigaction(SIGTERM, &sa, NULL);
+		atexit(vayu_f43_torch_atexit);
+		handlers_installed = true;
+	}
+	if (vayu_f43_torch_fd < 0) {
+		int fd = open(HAKIOS_TORCH_DEVICE, O_RDWR);
+		if (fd < 0) {
+			printf("vayu_cam_check: cannot open %s: %s\n", HAKIOS_TORCH_DEVICE, strerror(errno));
+			return false;
+		}
+		vayu_f43_torch_fd = fd;
+	}
+	return true;
+}
+
+static bool
+vayu_f43_torch_pulse(uint32_t permille, uint32_t hold_ms)
+{
+	int fd = (int)vayu_f43_torch_fd;
+	uint32_t lvl = vayu_f43_clamp_flash_permille(permille);
+	struct hakios_torch_sync sync = {
+		.level = lvl,
+		.hold_ms = lvl != 0u ? hold_ms : 0u,
+		.stamp = 0ULL,
+	};
+	if (fd < 0) {
+		return false;
+	}
+	if (ioctl(fd, HAKIOS_TORCH_SYNC, &sync) == 0) {
+		printf("vayu_cam_check: torch HAKIOS_TORCH_SYNC level=%u hold_ms=%u OK\n", lvl, sync.hold_ms);
+		return true;
+	}
+	if (errno == ENOTTY) {
+		if (write(fd, &lvl, sizeof(lvl)) == (ssize_t)sizeof(lvl)) {
+			printf("vayu_cam_check: torch write(%u) fallback OK (ENOTTY)\n", lvl);
+			return true;
+		}
+	}
+	printf("vayu_cam_check: torch level=%u FAILED (%s)\n", lvl, strerror(errno));
+	return false;
+}
 
 static const char *const sensor_names[4] = { "macro", "wide", "front", "ultra-wide" };
 
@@ -215,13 +301,14 @@ report_histogram(const struct phase_stats *st)
  */
 static bool
 run_phase(int device, unsigned sensor, unsigned mode, bool stills, uint32_t frames, bool hdr_on, bool beauty,
-    bool vayu)
+    bool vayu, const char *ppm_path, double *green_mean_out) /* f43_01_run_phase_ppm */
 {
 	struct hakios_camera_frame head, *f;
 	struct isp isp;
 	struct phase_stats st;
 	uint8_t *buffer = NULL, *picture = NULL, *uv = NULL;
 	size_t bytes = 0, pic_bytes = 0;
+	uint32_t last_pic_w = 0, last_pic_h = 0;
 	uint64_t started;
 	bool ok = true;
 	ssize_t r;
@@ -297,7 +384,7 @@ run_phase(int device, unsigned sensor, unsigned mode, bool stills, uint32_t fram
 				break;          /* (another mode's frame, or no room: the bracket is what it has) */
 			}
 		}
-		if (read == 0) {
+		if (nread == 0) { /* f43_01_nread_fix */
 			isp_hdr_stack_free(stack);
 			break;
 		}
@@ -353,12 +440,14 @@ run_phase(int device, unsigned sensor, unsigned mode, bool stills, uint32_t fram
 				st.pic_bright_sum += picture_bright;
 				st.pic_frames++;
 				st.pic_black += picture_bright < 8 ? 1 : 0;
+				last_pic_w = w; /* f43_01_save_last_dims */
+				last_pic_h = h;
 				printf("vayu_cam_check: frame %llu of %u: R %.1f G %.1f B %.1f above black %u, 1 %% above "
 				    "%.0f; sharpness %.4f (green %.0f); the %ux%u picture: mean %.1f, brightest %u; "
 				    "exposure %.2f ms, gain %.2fx%s\n", f->sequence, frames, s.mean[0], s.mean[1], s.mean[2],
 				    f->black, s.bright, sharp, level, w, h, picture_mean, picture_bright,
 				    f->exposure_lines * (double)f->line_ns / 1e6, (double)f->gain / f->gain_unity,
-				    read > 1 ? " (a bracket's reference)" : "");
+				    nread > 1 ? " (a bracket's reference)" : "");
 			}
 		}
 		{
@@ -396,6 +485,17 @@ done:
 			printf("vayu_cam_check:   every frame is at the black level: the sensor is not exposed (or the "
 			    "lens is covered)\n");
 			ok = false;
+		}
+	}
+	if (green_mean_out != NULL) { /* f43_01_dump_ppm */
+		*green_mean_out = st.frames != 0 ? (st.mean[1] / st.frames) : 0.0;
+	}
+	if (ppm_path != NULL && picture != NULL && uv != NULL && last_pic_w > 0u && last_pic_h > 0u) {
+		size_t wrote = vayu_f43_write_nv12_ppm(ppm_path, picture, last_pic_w, uv, last_pic_w, last_pic_w, last_pic_h);
+		if (wrote > 0u) {
+			printf("vayu_cam_check: saved RGB PPM %s (%ux%u, %zu bytes)\n", ppm_path, last_pic_w, last_pic_h, wrote);
+		} else {
+			printf("vayu_cam_check: FAILED to save RGB PPM %s\n", ppm_path);
 		}
 	}
 	free(buffer);
@@ -473,28 +573,36 @@ focus_sweep(int device, uint32_t frames)
 }
 
 int
-main(int argc, char **argv)
+main(int argc, char **argv) /* f43_01_cam_check_flash_main */
 {
 	char arguments[4096];
 	uint32_t frames;
 	bool vayu_uw, af2, hdr_on, beauty, focus, vayu, wide0 = true, wide1 = true, front = true, uw = false;
+	bool flash_mode = false, save_ppm = false;
 	const char *phases = "all";
 	int device, failures = 0;
 
 	read_boot_args(arguments, sizeof(arguments));
 	vayu = strstr(arguments, "vayu_camera=") != NULL;
 	frames = boot_arg_num(arguments, "vayu_cam_check_frames=", 12);
-	if (argc > 1) {
-		frames = (uint32_t)strtoul(argv[1], NULL, 10);
-	}
-	if (argc > 2) {
-		phases = argv[2];
+	for (int i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "-f") == 0 || strcmp(argv[i], "flash") == 0) {
+			flash_mode = true;
+			save_ppm = true;
+			phases = "flash";
+		} else if (strcmp(argv[i], "-s") == 0 || strcmp(argv[i], "save") == 0) {
+			save_ppm = true;
+		} else if (argv[i][0] >= '0' && argv[i][0] <= '9') {
+			frames = (uint32_t)strtoul(argv[i], NULL, 10);
+		} else {
+			phases = argv[i];
+		}
 	}
 	if (frames == 0 || frames > 240) {
 		printf("vayu_cam_check: %u frames is not 1..240\n", frames);
 		return 2;
 	}
-	vayu_uw = boot_arg_num(arguments, "vayu_cam_uw=", 0) != 0;
+	vayu_uw = boot_arg_num(arguments, "vayu_cam_uw=", 0) != 0 || boot_arg_num(arguments, "vayu_cam_05x=", 0) != 0;
 	af2 = boot_arg_num(arguments, "vayu_cam_af2=", 0) != 0;
 	hdr_on = boot_arg_num(arguments, "cam_hdr=", 0) != 0;
 	beauty = boot_arg_num(arguments, "cam_beauty=", 0) != 0;
@@ -508,8 +616,12 @@ main(int argc, char **argv)
 	} else if (strcmp(phases, "uw") == 0) {
 		wide0 = wide1 = front = false;
 		uw = vayu_uw;
+	} else if (strcmp(phases, "flash") == 0) {
+		flash_mode = true;
+		save_ppm = true;
+		uw = vayu_uw;
 	} else if (strcmp(phases, "all") != 0) {
-		printf("vayu_cam_check: %s is not wide0, wide1, front, uw or all\n", phases);
+		printf("vayu_cam_check: %s is not wide0, wide1, front, uw, flash, save or all\n", phases);
 		return 2;
 	} else {
 		uw = vayu_uw;
@@ -518,33 +630,80 @@ main(int argc, char **argv)
 		printf("vayu_cam_check: the ultrawide camera is the kernel's vayu_cam_uw=1: no phase for it\n");
 		return 2;
 	}
-	printf("vayu_cam_check: %u frame(s) a phase; the kernel's boot arguments: vayu_camera=%s, vayu_cam_uw=%u, "
-	    "vayu_cam_af2=%u, cam_beauty=%u, cam_hdr=%u, vayu_cam_check_focus=%u\n", frames, vayu ? "set" : "not set",
+	printf("vayu_cam_check: %u frame(s) a phase (flash=%u save_ppm=%u); the kernel's boot arguments: vayu_camera=%s, vayu_cam_uw=%u, "
+	    "vayu_cam_af2=%u, cam_beauty=%u, cam_hdr=%u, vayu_cam_check_focus=%u\n", frames,
+	    flash_mode ? 1u : 0u, save_ppm ? 1u : 0u, vayu ? "set" : "not set",
 	    vayu_uw, af2, beauty, hdr_on, focus);
 	device = open(HAKIOS_CAMERA_DEVICE, O_RDWR);
 	if (device < 0) {
 		perror("vayu_cam_check: " HAKIOS_CAMERA_DEVICE);
 		return 1;
 	}
-	if (wide0 && !run_phase(device, 1, 0, false, frames, false, beauty, vayu)) {
-		failures++;
-	}
-	if (wide1 && !run_phase(device, 1, 1, true, frames, hdr_on, beauty, vayu)) {
-		failures++;
-	}
-	if (wide1 && focus) {
-		if (af2) {
-			printf("vayu_cam_check: vayu_cam_af2=1: the kernel sweeps the lens itself; its \"af2: sample\" "
-			    "lines are the curve, and the lens is left to it\n");
-		} else if (!focus_sweep(device, frames)) {
+	if (flash_mode) {
+		double dark_g = 0.0, lit_wide0_g = 0.0, lit_wide1_g = 0.0, lit_uw_g = 0.0, front_g = 0.0;
+		bool torch_ok = vayu_f43_torch_open_guarded();
+		printf("vayu_cam_check: [flash] measuring dark baseline on wide0 (torch OFF)...\n");
+		(void)run_phase(device, 1, 0, false, frames < 3u ? frames : 3u, false, beauty, vayu,
+		    "/private/var/tmp/vayu_cam_dark_baseline.ppm", &dark_g);
+		printf("vayu_cam_check: [flash] dark baseline G=%.1f\n", dark_g);
+		if (torch_ok) {
+			(void)vayu_f43_torch_pulse(VAYU_F43_CHECK_TORCH_PERMILLE, VAYU_F43_CHECK_TORCH_HOLD_MS);
+			usleep(80000);
+		}
+		if (!run_phase(device, 1, 0, false, frames, false, beauty, vayu,
+		    "/private/var/tmp/vayu_cam_wide0.ppm", &lit_wide0_g)) {
 			failures++;
 		}
-	}
-	if (front && !run_phase(device, 2, 0, false, frames, false, beauty, vayu)) {
-		failures++;
-	}
-	if (uw && !run_phase(device, 3, 0, false, frames, false, beauty, vayu)) {
-		failures++;
+		if (torch_ok) {
+			(void)vayu_f43_torch_pulse(VAYU_F43_CHECK_TORCH_PERMILLE, VAYU_F43_CHECK_TORCH_HOLD_MS);
+		}
+		if (!run_phase(device, 1, 1, true, frames, hdr_on, beauty, vayu,
+		    "/private/var/tmp/vayu_cam_wide1.ppm", &lit_wide1_g)) {
+			failures++;
+		}
+		if (uw) {
+			if (torch_ok) {
+				(void)vayu_f43_torch_pulse(VAYU_F43_CHECK_TORCH_PERMILLE, VAYU_F43_CHECK_TORCH_HOLD_MS);
+			}
+			if (!run_phase(device, 3, 0, false, frames, false, beauty, vayu,
+			    "/private/var/tmp/vayu_cam_uw.ppm", &lit_uw_g)) {
+				failures++;
+			}
+		}
+		/* Unconditionally turn torch OFF before front sensor capture */
+		vayu_f43_torch_off_raw();
+		printf("vayu_cam_check: [flash] torch OFF; optical G delta: dark=%.1f -> wide0=%.1f (dG=%+.1f) wide1=%.1f uw=%.1f\n",
+		    dark_g, lit_wide0_g, lit_wide0_g - dark_g, lit_wide1_g, lit_uw_g);
+		if (!run_phase(device, 2, 0, false, frames, false, beauty, vayu,
+		    "/private/var/tmp/vayu_cam_front.ppm", &front_g)) {
+			failures++;
+		}
+		printf("vayu_cam_check: [flash] front (torch OFF) G=%.1f\n", front_g);
+	} else {
+		if (wide0 && !run_phase(device, 1, 0, false, frames, false, beauty, vayu,
+		    save_ppm ? "/private/var/tmp/vayu_cam_wide0.ppm" : NULL, NULL)) {
+			failures++;
+		}
+		if (wide1 && !run_phase(device, 1, 1, true, frames, hdr_on, beauty, vayu,
+		    save_ppm ? "/private/var/tmp/vayu_cam_wide1.ppm" : NULL, NULL)) {
+			failures++;
+		}
+		if (wide1 && focus) {
+			if (af2) {
+				printf("vayu_cam_check: vayu_cam_af2=1: the kernel sweeps the lens itself; its \"af2: sample\" "
+				    "lines are the curve, and the lens is left to it\n");
+			} else if (!focus_sweep(device, frames)) {
+				failures++;
+			}
+		}
+		if (front && !run_phase(device, 2, 0, false, frames, false, beauty, vayu,
+		    save_ppm ? "/private/var/tmp/vayu_cam_front.ppm" : NULL, NULL)) {
+			failures++;
+		}
+		if (uw && !run_phase(device, 3, 0, false, frames, false, beauty, vayu,
+		    save_ppm ? "/private/var/tmp/vayu_cam_uw.ppm" : NULL, NULL)) {
+			failures++;
+		}
 	}
 	close(device);
 	printf("vayu_cam_check: %s (%d phase(s) failed)\n",

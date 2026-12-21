@@ -512,9 +512,11 @@ vayu_f42_cap_superwide_logical_zoom(void)
 }
 
 static inline double
-vayu_f42_cap_default_zoom_for_mode_device(long mode, long device)
+vayu_f42_cap_default_zoom_for_mode_device(long mode, long device, bool dualwide_mult_active) /* f43_01_def_zoom_gate */
 {
-	if (vayu_f42_is_back_dualwide_ui_device(device) && vayu_f42_is_back_dualwide_ui_mode(mode)) {
+	if (dualwide_mult_active &&
+	    vayu_f42_is_back_dualwide_ui_device(device) &&
+	    vayu_f42_is_back_dualwide_ui_mode(mode)) {
 		return VAYU_F42_SWITCHOVER_ZOOM; /* 2.0 device zoom -> 1.0x display zoom */
 	}
 	return 1.0;

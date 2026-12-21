@@ -3905,6 +3905,25 @@ main(int argc, char **argv, char **envp)
 			}
 		}
 	}
+	/* f43_01_init_flash_mg: native MobileGestalt camera-flash BEFORE launchd when vayu_cam_flash=1 && /dev/hakios-torch */
+	{
+		int cam_flash_mg = boot_number("vayu_cam_flash", 0);
+		struct stat fst, mst;
+		if (cam_flash_mg != 0 && stat("/dev/hakios-torch", &fst) == 0 && stat("/redwood/bin/mgtool", &mst) == 0) {
+			static const char *const flash_keys[][2] = {
+				{ "camera-flash", "true" },
+				{ "FlashlightCapability", "true" },
+			};
+			printf("\n-- MobileGestalt flashlight capability (vayu_cam_flash=1, /dev/hakios-torch present) --\n");
+			for (unsigned i = 0; i < sizeof(flash_keys) / sizeof(flash_keys[0]); i++) {
+				char *const a[] = { "/redwood/bin/mgtool", "setbool", (char *)flash_keys[i][0], (char *)flash_keys[i][1], NULL };
+				char *const e[] = { "PATH=/usr/bin:/bin", NULL };
+				pid_t mp = fork();
+				if (mp == 0) { execve(a[0], a, e); _exit(127); }
+				if (mp > 0) { int mst2 = 0; (void)wait4(mp, &mst2, 0, NULL); }
+			}
+		}
+	}
 	/* f40 N06: Reversible MobileGestalt WOW unlocks BEFORE launchd starts (ZERO libhakios interpose;
 	 * all default 0; AOD NEVER auto-enabled by vayu_wow_gestalt=1; NEVER sets RingerButtonCapability) */
 	{

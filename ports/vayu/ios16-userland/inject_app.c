@@ -17,6 +17,7 @@
 #include "t120_scroll.h"
 #include "cam_05x_ui_logic.h" /* f41_02_inject_app_hdr */
 #include "cam_05x_f42_logic.h" /* f42_02_inject_app_hdr */
+#include "cam_flash_f43_logic.h" /* f43_01_inject_app_hdr */
 #include <mach/mach.h>
 #include <libkern/OSCacheControl.h>
 #include <sys/mman.h>
@@ -102,6 +103,12 @@ vayu_f42_write_lens_ipc(uint32_t sensor, float dig_zoom)
 /* ---- (a) Dynamic AVGestalt hook (GOT rebind + safe ARM64 relocating detour) ---- */
 
 static CFStringRef vayu_f42_avgq_syms[4];
+static CFStringRef vayu_f43_avgq_has_flash_sym; /* f43_01_app_state */
+static bool vayu_f42_dualwide_mult_active;
+static bool vayu_f43_f42_enabled;
+static bool vayu_f43_zoomctl_gate;
+static bool vayu_f43_avgq_05x_enabled;
+static bool vayu_f43_cam_flash_enabled;
 static unsigned vayu_f42_avgq_logged_mask;
 static Boolean (*vayu_f42_orig_avgq_bool)(CFStringRef);
 static Boolean (*vayu_f42_orig_avgq_bool_def)(CFStringRef, Boolean);
@@ -117,23 +124,38 @@ vayu_f42_match_avgq_bool_cf(CFStringRef key, bool *out_val, const char **out_nam
 		"AVGQRearFacingTelephotoCameraCapability",
 	};
 	static const bool vals[3] = { true, true, false };
-	for (unsigned i = 0; i < 3u; i++) {
-		if (vayu_f42_avgq_syms[i] != NULL &&
-		    (key == vayu_f42_avgq_syms[i] || CFEqual(key, vayu_f42_avgq_syms[i]))) {
-			*out_val = vals[i];
-			*out_name = names[i];
-			*out_bit = i;
-			return true;
+	if (vayu_f43_avgq_05x_enabled) { /* f43_01_avgq_flash */
+		for (unsigned i = 0; i < 3u; i++) {
+			if (vayu_f42_avgq_syms[i] != NULL &&
+			    (key == vayu_f42_avgq_syms[i] || CFEqual(key, vayu_f42_avgq_syms[i]))) {
+				*out_val = vals[i];
+				*out_name = names[i];
+				*out_bit = i;
+				return true;
+			}
 		}
+	}
+	if (vayu_f43_cam_flash_enabled && vayu_f43_avgq_has_flash_sym != NULL &&
+	    (key == vayu_f43_avgq_has_flash_sym || CFEqual(key, vayu_f43_avgq_has_flash_sym))) {
+		*out_val = (access("/dev/hakios-torch", F_OK) == 0);
+		*out_name = "AVGQHasFlashlight";
+		*out_bit = 5u;
+		return true;
 	}
 	char cbuf[160];
 	if (CFGetTypeID(key) == CFStringGetTypeID() &&
 	    CFStringGetCString(key, cbuf, sizeof(cbuf), kCFStringEncodingUTF8)) {
 		enum vayu_f42_avgq_id aid = VAYU_F42_AVGQ_NONE;
-		if (vayu_f42_avgq_match_bool_cstr(cbuf, out_val, &aid)) {
+		if (vayu_f43_avgq_05x_enabled && vayu_f42_avgq_match_bool_cstr(cbuf, out_val, &aid)) {
 			unsigned idx = (aid >= 1 && aid <= 3) ? (unsigned)(aid - 1) : 0u;
 			*out_name = names[idx];
 			*out_bit = idx;
+			return true;
+		}
+		if (vayu_f43_cam_flash_enabled &&
+		    vayu_f43_avgq_match_flash_bool_cstr(cbuf, access("/dev/hakios-torch", F_OK) == 0, out_val)) {
+			*out_name = "AVGQHasFlashlight";
+			*out_bit = 5u;
 			return true;
 		}
 	}
@@ -143,7 +165,7 @@ vayu_f42_match_avgq_bool_cf(CFStringRef key, bool *out_val, const char **out_nam
 static bool
 vayu_f42_match_avgq_float_cf(CFStringRef key, float *out_val)
 {
-	if (key == NULL) return false;
+	if (!vayu_f43_avgq_05x_enabled || key == NULL) return false; /* f43_01_avgq_flt_gate */
 	if (vayu_f42_avgq_syms[3] != NULL &&
 	    (key == vayu_f42_avgq_syms[3] || CFEqual(key, vayu_f42_avgq_syms[3]))) {
 		*out_val = (float)VAYU_F42_SWITCHOVER_ZOOM;
@@ -357,6 +379,13 @@ vayu_f42_install_avgestalt_hooks(void)
 		}
 	}
 
+	{ /* f43_01_avgq_flash_sym */
+		CFStringRef *fsp = (CFStringRef *)dlsym(RTLD_DEFAULT, "AVGQHasFlashlight");
+		if (fsp != NULL && *fsp != NULL) {
+			vayu_f43_avgq_has_flash_sym = *fsp;
+			vayu_f42_logf("vayu_cam_05x_f43: AVGQ sym AVGQHasFlashlight -> %p\n", (const void *)*fsp);
+		}
+	}
 	void *fn_bool = dlsym(RTLD_DEFAULT, "AVGestaltGetBoolAnswer");
 	void *fn_bool_def = dlsym(RTLD_DEFAULT, "AVGestaltGetBoolAnswerWithDefault");
 	void *fn_flt_def = dlsym(RTLD_DEFAULT, "AVGestaltGetFloatAnswerWithDefault");
@@ -552,17 +581,18 @@ vayu_f42_imp_sig_zoom_factors(id self, SEL _cmd, long mode, long device)
 }
 
 static double
-vayu_f42_imp_def_zoom_d(id self, SEL _cmd, long mode, long device, long vcfg, long orient)
+vayu_f42_imp_def_zoom_d(id self, SEL _cmd, long mode, long device, long vcfg, long orient) /* f43_01_def_zoom_imp */
 {
 	static unsigned logged;
 	double orig = vayu_f42_orig_cap_def_zoom != NULL ?
 	    ((double (*)(id, SEL, long, long, long, long))vayu_f42_orig_cap_def_zoom)(self, _cmd, mode, device, vcfg, orient) : 1.0;
-	double want = vayu_f42_cap_default_zoom_for_mode_device(mode, device);
-	double res = (want > 1.5 && orig <= 1.05) ? want : orig;
-	if (logged < 6u) {
+	double want = vayu_f42_cap_default_zoom_for_mode_device(mode, device, vayu_f42_dualwide_mult_active);
+	double res = vayu_f43_resolve_default_zoom(mode, device, vayu_f42_dualwide_mult_active, orig);
+	if (want > 1.5 && res < 1.5) res = want;
+	if (logged < 8u) {
 		logged++;
-		vayu_f42_logf("vayu_cam_05x_f42: defaultZoomFactor(mode=%ld dev=%ld) orig=%.2f -> %.2f\n",
-		    mode, device, orig, res);
+		vayu_f42_logf("vayu_cam_05x_f43: defaultZoomFactor(mode=%ld dev=%ld mult_active=%d) orig=%.2f -> %.2f\n",
+		    mode, device, vayu_f42_dualwide_mult_active ? 1 : 0, orig, res);
 	}
 	return res;
 }
@@ -815,7 +845,7 @@ vayu_f42_avdev_is_dualwide(id dev, const char **uid_out, const char **dtype_out,
 	if (uid_out) *uid_out = uid;
 	if (dtype_out) *dtype_out = dtype;
 	if (pos_out) *pos_out = pos;
-	return vayu_f42_is_dualwide_avdevice(uid, dtype, pos);
+	return vayu_f43_is_dualwide_back_avdevice(uid, dtype, pos, vayu_f43_f42_enabled); /* f43_01_avdev_d22 */
 }
 
 static id
@@ -858,20 +888,26 @@ vayu_f42_hook_avdev_min_zoom(id self, SEL _cmd)
 }
 
 static double
-vayu_f42_hook_avdev_disp_mult(id self, SEL _cmd)
+vayu_f42_hook_avdev_disp_mult(id self, SEL _cmd) /* f43_01_disp_mult_track */
 {
 	static unsigned logged;
 	double orig = vayu_f42_orig_avdev_disp_mult != NULL ?
 	    ((double (*)(id, SEL))vayu_f42_orig_avdev_disp_mult)(self, _cmd) : 1.0;
-	const char *uid = NULL;
-	if (vayu_f42_avdev_is_dualwide(self, &uid, NULL, NULL) && orig > 0.75) {
-		if (logged++ < 4u) {
-			vayu_f42_logf("vayu_cam_05x_f42: AVCaptureFigVideoDevice(%s) dispMult %.2f -> 0.50\n",
-			    uid ? uid : "?", orig);
-		}
-		return VAYU_F42_DISPLAY_MULTIPLIER;
+	const char *uid = NULL, *dtype = NULL;
+	long pos = VAYU_F43_AVPOS_UNSPECIFIED;
+	(void)vayu_f42_avdev_is_dualwide(self, &uid, &dtype, &pos);
+	bool mult_active = vayu_f42_dualwide_mult_active;
+	bool overridden = false;
+	double res = vayu_f43_resolve_disp_mult(uid, dtype, pos, vayu_f43_f42_enabled,
+	    orig, &mult_active, &overridden);
+	vayu_f42_dualwide_mult_active = mult_active;
+	if (logged < 8u) {
+		logged++;
+		vayu_f42_logf("vayu_cam_05x_f43: AVCaptureFigVideoDevice(%s type=%s pos=%ld) dispMult %.2f -> %.2f (active=%d ovr=%d)\n",
+		    uid ? uid : "?", dtype ? dtype : "?", pos, orig, res,
+		    vayu_f42_dualwide_mult_active ? 1 : 0, overridden ? 1 : 0);
 	}
-	return orig;
+	return res;
 }
 
 static id
@@ -1010,33 +1046,47 @@ vayu_f42_hook_zc_cfg_toggle(id self, SEL _cmd, double z, double dz,
 }
 
 static void
-vayu_f42_hook_zc_set_factors(id self, SEL _cmd, id zf, id dzf, double cur_z, BOOL anim)
+vayu_f42_hook_zc_set_factors(id self, SEL _cmd, id zf, id dzf, double cur_z, BOOL anim) /* f43_01_zc_2stop */
 {
 	static unsigned logged;
 	bool is_front = vayu_f42_zoom_ctrl_is_front(self);
 	unsigned long cnt = zf != NULL ?
 	    ((unsigned long (*)(id, SEL))objc_msgSend)(zf, sel_registerName("count")) : 0UL;
-	double first_disp = 1.0;
+	double first_dev = 1.0, first_disp = 1.0;
+	if (zf != NULL && cnt > 0UL) {
+		id z0 = ((id (*)(id, SEL, unsigned long))objc_msgSend)(zf, sel_registerName("objectAtIndex:"), 0UL);
+		if (z0 != NULL) {
+			first_dev = ((double (*)(id, SEL))objc_msgSend)(z0, sel_registerName("doubleValue"));
+		}
+	}
 	if (dzf != NULL && ((unsigned long (*)(id, SEL))objc_msgSend)(dzf, sel_registerName("count")) > 0UL) {
 		id o0 = ((id (*)(id, SEL, unsigned long))objc_msgSend)(dzf, sel_registerName("objectAtIndex:"), 0UL);
 		if (o0 != NULL) {
 			first_disp = ((double (*)(id, SEL))objc_msgSend)(o0, sel_registerName("doubleValue"));
 		}
 	}
-	if (!is_front && (cnt < 2UL || first_disp > 0.75)) {
-		id nz[3] = { vayu_f42_nsnum_double(1.0), vayu_f42_nsnum_double(2.0), vayu_f42_nsnum_double(10.0) };
-		id nd[3] = { vayu_f42_nsnum_double(0.5), vayu_f42_nsnum_double(1.0), vayu_f42_nsnum_double(5.0) };
-		id nzf = vayu_f42_nsarray_objs(nz, 3UL);
-		id ndzf = vayu_f42_nsarray_objs(nd, 3UL);
+	struct vayu_f43_pill_stops pill;
+	double orig_cur_z = cur_z;
+	bool do_prom = vayu_f43_promote_pill_2stop(vayu_f43_zoomctl_gate, is_front, cnt, first_disp, cur_z, &pill);
+	if (do_prom) {
+		id nz[2] = { vayu_f42_nsnum_double(pill.dev_z[0]), vayu_f42_nsnum_double(pill.dev_z[1]) };
+		id nd[2] = { vayu_f42_nsnum_double(pill.disp_z[0]), vayu_f42_nsnum_double(pill.disp_z[1]) };
+		id nzf = (nz[0] != NULL && nz[1] != NULL) ? vayu_f42_nsarray_objs(nz, 2UL) : NULL;
+		id ndzf = (nd[0] != NULL && nd[1] != NULL) ? vayu_f42_nsarray_objs(nd, 2UL) : NULL;
 		if (nzf != NULL && ndzf != NULL) {
 			zf = nzf;
 			dzf = ndzf;
-			if (cur_z <= 1.05) cur_z = 2.0;
-			if (logged++ < 8u) {
-				vayu_f42_logf("vayu_cam_05x_f42: CAMZoomControl _setZoomFactors promoted cnt=%lu d0=%.2f -> [0.5x|1x|5x] z=%.2f\n",
-				    cnt, first_disp, cur_z);
-			}
+			cur_z = pill.cur_z;
+		} else {
+			do_prom = false;
 		}
+	}
+	if (logged < 12u) {
+		logged++;
+		vayu_f42_logf("vayu_cam_05x_f43: _setZoomFactors cap %s orig(cnt=%lu z0=%.2f d0=%.2f cur=%.2f front=%d gate=%d) -> %s z=%.2f\n",
+		    do_prom ? "HIT" : "MISS", cnt, first_dev, first_disp, orig_cur_z,
+		    is_front ? 1 : 0, vayu_f43_zoomctl_gate ? 1 : 0,
+		    do_prom ? "{1.0,2.0}/{0.5,1.0} [0.5x|1x]" : "orig", cur_z);
 	}
 	if (vayu_f42_orig_zc_set_factors != NULL) {
 		((void (*)(id, SEL, id, id, double, BOOL))vayu_f42_orig_zc_set_factors)(self, _cmd, zf, dzf, cur_z, anim);
@@ -1134,6 +1184,54 @@ vayu_f42_install_zoom_ctrl_hooks(void)
 		vayu_f42_logf("vayu_cam_05x_f42: CAMViewfinderViewController class NOT FOUND\n");
 	}
 	vayu_f42_logf("vayu_cam_05x_f42: CAMZoomControl/Viewfinder hooks=%u\n", hooked);
+}
+
+static BOOL
+vayu_f43_imp_avflashlight_has(id _s, SEL _c) /* f43_01_app_flash_hooks */
+{
+	(void)_s; (void)_c;
+	return access("/dev/hakios-torch", F_OK) == 0 ? YES : NO;
+}
+
+static void
+vayu_f43_install_flash_hooks(void)
+{
+	bool has_torch = (access("/dev/hakios-torch", F_OK) == 0);
+	unsigned hooked = 0;
+	(void)dlopen("/System/Library/PrivateFrameworks/AVFCapture.framework/AVFCapture", RTLD_LAZY | RTLD_GLOBAL);
+	(void)dlopen("/System/Library/PrivateFrameworks/CameraUI.framework/CameraUI", RTLD_LAZY | RTLD_GLOBAL);
+	if (!has_torch) {
+		vayu_f42_logf("vayu_cam_flash_f43: /dev/hakios-torch absent, skipping flash UI hooks\n");
+		return;
+	}
+	Class flc = objc_getClass("AVFlashlight");
+	if (flc != Nil) {
+		Method m = class_getClassMethod(flc, sel_registerName("hasFlashlight"));
+		if (m != NULL) {
+			method_setImplementation(m, (IMP)vayu_f43_imp_avflashlight_has);
+			hooked++;
+		}
+	}
+	Class cc = objc_getClass("CAMCaptureCapabilities");
+	if (cc != Nil) {
+		static const char *const yes_flash_sels[] = {
+			"isBackFlashSupported", "backFlashSupported",
+			"isBackTorchSupported", "backTorchSupported",
+			NULL
+		};
+		static const char *const pos_flash_sels[] = {
+			"isFlashSupportedForDevicePosition:",
+			"isTorchSupportedForDevicePosition:",
+			NULL
+		};
+		for (int i = 0; yes_flash_sels[i] != NULL; i++) {
+			hooked += vayu_f41_hook_sel(cc, yes_flash_sels[i], 'B', 'c', (IMP)vayu_f41_imp_yes);
+		}
+		for (int i = 0; pos_flash_sels[i] != NULL; i++) {
+			hooked += vayu_f41_hook_sel(cc, pos_flash_sels[i], 'B', 'c', (IMP)vayu_f41_imp_back_pos);
+		}
+	}
+	vayu_f42_logf("vayu_cam_flash_f43: Camera.app flash/torch hooks=%u (torch=present)\n", hooked);
 }
 
 static void
@@ -2759,25 +2857,39 @@ hakios_app_init(void)
 		}
 		struct vayu_cam_05x_f42_cfg f42c; /* f42_02_cam_init_hook */
 		vayu_cam_05x_f42_cfg_parse(ba, &f42c);
-		if (f41c.ui_platter_hook && f41c.cam_05x) { /* f41_02_cam_platter_hook */
-			if (f42c.avgq_hook) {
+		struct vayu_cam_f43_cfg f43c; /* f43_01_cam_init_gate */
+		vayu_cam_f43_cfg_parse(ba, &f43c);
+		vayu_f43_f42_enabled = f42c.umbrella_f42;
+		vayu_f43_zoomctl_gate = (f43c.zoom_ctrl_hook || f42c.umbrella_f42);
+		vayu_f43_avgq_05x_enabled = f42c.avgq_hook && vayu_f43_should_install_05x_hooks(f41c.ui_platter_hook, f42c.umbrella_f42, f41c.cam_05x);
+		vayu_f43_cam_flash_enabled = f43c.cam_flash;
+		if (vayu_f43_should_install_05x_hooks(f41c.ui_platter_hook, f42c.umbrella_f42, f41c.cam_05x)) { /* f41_02_cam_platter_hook */
+			if (f42c.avgq_hook || f43c.cam_flash) {
 				vayu_f42_install_avgestalt_hooks();
 			}
 			(void)dlopen("/System/Library/PrivateFrameworks/CameraUI.framework/CameraUI", RTLD_LAZY | RTLD_GLOBAL);
 			Class cc = objc_getClass("CAMCaptureCapabilities");
 			if (cc != Nil) {
 				unsigned hooked = vayu_f41_install_cam_05x_hooks(cc);
-				char fb[192];
-				int fn = snprintf(fb, sizeof(fb), "vayu_cam_05x_f42: hooked %u CAMCaptureCapabilities methods + initWithHostProcess: ivars (platter=1 dial=1 avgq=%d)\n", hooked, f42c.avgq_hook ? 1 : 0);
+				char fb[224];
+				int fn = snprintf(fb, sizeof(fb), "vayu_cam_05x_f43: hooked %u CAMCaptureCapabilities methods + initWithHostProcess: ivars (platter=%d f42=%d avgq=%d flash=%d)\n",
+				    hooked, f41c.ui_platter_hook ? 1 : 0, f42c.umbrella_f42 ? 1 : 0, f42c.avgq_hook ? 1 : 0, f43c.cam_flash ? 1 : 0);
 				if (fn > 0) say(fb, (size_t)fn);
 			}
 			if (f42c.avdev_hook) {
 				vayu_f42_install_avdev_hooks();
 			}
-			if (f42c.zoom_ctrl_hook) {
+			if (f42c.zoom_ctrl_hook || f43c.zoom_ctrl_hook) {
 				vayu_f42_install_zoom_ctrl_hooks();
 			}
-		} else if (f41c.cam_05x) {
+			if (f43c.cam_flash) {
+				vayu_f43_install_flash_hooks();
+			}
+		} else if (f43c.cam_flash) {
+			vayu_f42_install_avgestalt_hooks();
+			vayu_f43_install_flash_hooks();
+		}
+		if (!vayu_f43_should_install_05x_hooks(f41c.ui_platter_hook, f42c.umbrella_f42, f41c.cam_05x) && f41c.cam_05x) {
 			{
 				(void)dlopen("/System/Library/PrivateFrameworks/CameraUI.framework/CameraUI", RTLD_LAZY | RTLD_GLOBAL);
 				Class cc = objc_getClass("CAMCaptureCapabilities");
