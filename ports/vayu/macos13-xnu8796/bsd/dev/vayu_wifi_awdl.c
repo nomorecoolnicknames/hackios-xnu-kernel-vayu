@@ -26,6 +26,8 @@
 #include <kern/clock.h>
 #include <kern/locks.h>
 #include <kern/kalloc.h>
+#include <kern/thread_call.h>
+#include <sys/vayu_mac13_net_sweetd_f44_logic.h> /* F44_07_MAC13_NET_SWEETD */
 #include <libkern/libkern.h>
 #include <vm/memory_types.h>
 #include <vm/vm_kern.h>
@@ -142,6 +144,10 @@ static struct {
 	uint32_t desc;
 
 	const struct vayu_scan_ops *ops;
+	bool     ops_ready;
+	bool     airdrop_hb_enabled;
+	thread_call_t hb_call;
+	vayu_awdl_hb_state_t hb;
 	int (*log)(const char *fmt, ...) __printflike(1, 2);
 	struct awdl_peer peers[VAYU_AWDL_MAX_PEERS];
 } awdl = {
@@ -153,6 +159,9 @@ static struct {
 	.sync_enabled = 1,
 	.opmode = 1,
 };
+
+static void awdl_hb_start(void);
+static void awdl_hb_stop(void);
 
 static uint64_t
 awdl_now_ms(void)
@@ -231,6 +240,7 @@ vayu_awdl_enabled(void)
 		if (PE_parse_boot_argn("vayu_wifi_awdl", &v, sizeof(v))) {
 			en = (v != 0) ? (int)v : 0;
 		}
+		awdl.airdrop_hb_enabled = (ad != 0 && en != 0);
 		awdl.boot_checked = en;
 	}
 	return awdl.boot_checked != 0;
@@ -260,9 +270,11 @@ awdl_derive_mac(const uint8_t *sta_mac)
 void
 vayu_awdl_reset(int (*log)(const char *fmt, ...))
 {
+	awdl_hb_stop();
 	lck_mtx_lock(&awdl_lock);
 	awdl.log = log;
 	awdl.on = vayu_awdl_enabled();
+	vayu_awdl_hb_init(&awdl.hb, awdl.airdrop_hb_enabled, VAYU_AWDL_HB_DEFAULT_PERIOD_MS);
 	awdl.up = false;
 	awdl.is_master = true;
 	awdl.chan = 6;
@@ -800,6 +812,131 @@ vayu_awdl_rx_data(const uint8_t *f, uint32_t len, uint32_t decap, uint32_t hdr)
 	return 1;
 }
 
+/* Opt-in periodic AWDL PSF/MIF presence heartbeat timer (vayu_mac_airdrop=1). */
+static void
+awdl_hb_cb(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	uint8_t frame[320];
+	uint32_t flen = 0, gen = 0, next_ms = VAYU_AWDL_HB_DEFAULT_PERIOD_MS;
+	uint16_t freq = 2437;
+	uint64_t now = awdl_now_ms();
+	bool did_tx = false, tx_ok = false, rearm = false, log_trans = false;
+	vayu_awdl_hb_action_t act;
+	uint8_t subtype = AWDL_SUBTYPE_PSF;
+	thread_call_t tc = NULL;
+
+	lck_mtx_lock(&awdl_lock);
+	awdl_run_election_locked(now);
+	act = vayu_awdl_hb_decide(&awdl.hb, awdl.on, awdl.up, awdl.attached,
+	    awdl.ops_ready, awdl.sync_enabled, awdl.is_master, now,
+	    &awdl.last_psf_ms, &awdl.tick_count, &gen);
+	freq = awdl.freq;
+	lck_mtx_unlock(&awdl_lock);
+
+	if (act == VAYU_AWDL_HB_ACT_STOP) {
+		return;
+	}
+	if (act == VAYU_AWDL_HB_ACT_TX_PSF || act == VAYU_AWDL_HB_ACT_TX_MIF) {
+		subtype = (act == VAYU_AWDL_HB_ACT_TX_MIF) ? AWDL_SUBTYPE_MIF : AWDL_SUBTYPE_PSF;
+		flen = awdl_build_action_frame(frame, sizeof(frame), subtype);
+		if (flen != 0) {
+			did_tx = true;
+			tx_ok = (awdl_mgmt_tx(frame, flen, freq) == 0);
+		}
+	}
+
+	lck_mtx_lock(&awdl_lock);
+	if (did_tx && tx_ok) {
+		if (subtype == AWDL_SUBTYPE_MIF) {
+			awdl.mif_tx++;
+		} else {
+			awdl.psf_tx++;
+		}
+	}
+	rearm = vayu_awdl_hb_finish_tx(&awdl.hb, gen, did_tx, tx_ok,
+	    awdl.on, awdl.up, awdl.attached, awdl.ops_ready, &next_ms, &log_trans);
+	tc = awdl.hb_call;
+	lck_mtx_unlock(&awdl_lock);
+
+	if (log_trans && awdl.log != NULL) {
+		awdl.log("vayu-wifi: awdl0: heartbeat %s (next=%u ms, psf_tx=%u, mif_tx=%u, err=%u)\n",
+		    tx_ok ? "tx recovered" : "tx backoff", next_ms, awdl.psf_tx, awdl.mif_tx, awdl.mgmt_tx_err);
+	}
+	if (rearm && tc != NULL) {
+		uint64_t deadline = 0;
+		clock_interval_to_deadline(next_ms, NSEC_PER_MSEC, &deadline);
+		thread_call_enter_delayed(tc, deadline);
+	}
+}
+
+static void
+awdl_hb_start(void)
+{
+	uint32_t delay_ms = VAYU_AWDL_HB_DEFAULT_PERIOD_MS;
+	bool should_arm;
+	thread_call_t tc;
+
+	lck_mtx_lock(&awdl_lock);
+	if (!awdl.airdrop_hb_enabled) {
+		lck_mtx_unlock(&awdl_lock);
+		return;
+	}
+	tc = awdl.hb_call;
+	lck_mtx_unlock(&awdl_lock);
+
+	if (tc == NULL) {
+		thread_call_t fresh = thread_call_allocate(awdl_hb_cb, NULL);
+		lck_mtx_lock(&awdl_lock);
+		if (awdl.hb_call == NULL) {
+			awdl.hb_call = fresh;
+			fresh = NULL;
+		}
+		tc = awdl.hb_call;
+		lck_mtx_unlock(&awdl_lock);
+		if (fresh != NULL) {
+			thread_call_free(fresh);
+		}
+	}
+	if (tc == NULL) {
+		return;
+	}
+
+	lck_mtx_lock(&awdl_lock);
+	should_arm = vayu_awdl_hb_start(&awdl.hb, awdl.on, awdl.up, awdl.attached,
+	    awdl.ops_ready, NULL, &delay_ms);
+	lck_mtx_unlock(&awdl_lock);
+
+	if (should_arm) {
+		uint64_t deadline = 0;
+		clock_interval_to_deadline(delay_ms, NSEC_PER_MSEC, &deadline);
+		thread_call_enter_delayed(tc, deadline);
+		if (awdl.log != NULL) {
+			awdl.log("vayu-wifi: awdl0: AirDrop presence heartbeat started (period=%u ms)\n",
+			    delay_ms);
+		}
+	}
+}
+
+static void
+awdl_hb_stop(void)
+{
+	thread_call_t tc;
+	bool was_running;
+
+	lck_mtx_lock(&awdl_lock);
+	was_running = awdl.hb.running;
+	vayu_awdl_hb_stop(&awdl.hb);
+	tc = awdl.hb_call;
+	lck_mtx_unlock(&awdl_lock);
+
+	if (tc != NULL) {
+		(void)thread_call_cancel(tc);
+	}
+	if (was_running && awdl.log != NULL) {
+		awdl.log("vayu-wifi: awdl0: AirDrop presence heartbeat stopped\n");
+	}
+}
+
 static errno_t
 awdl_ifnet_ioctl(ifnet_t ifp, unsigned long cmd, void *data)
 {
@@ -808,10 +945,16 @@ awdl_ifnet_ioctl(ifnet_t ifp, unsigned long cmd, void *data)
 	case SIOCSIFFLAGS:
 		if ((ifnet_flags(ifp) & IFF_UP) != 0) {
 			ifnet_set_flags(ifp, IFF_RUNNING, IFF_RUNNING);
+			lck_mtx_lock(&awdl_lock);
 			awdl.up = true;
+			lck_mtx_unlock(&awdl_lock);
+			awdl_hb_start();
 		} else {
 			ifnet_set_flags(ifp, 0, IFF_RUNNING);
+			lck_mtx_lock(&awdl_lock);
 			awdl.up = false;
+			lck_mtx_unlock(&awdl_lock);
+			awdl_hb_stop();
 		}
 		return 0;
 	case SIOCADDMULTI:
@@ -894,11 +1037,20 @@ vayu_awdl_iface_create(void)
 	awdl.up = true;
 	lck_mtx_unlock(&awdl_lock);
 
-	(void)HakiosWLANAWDLStart("awdl0", awdl.mac);
-	if (awdl.log != NULL) {
-		awdl.log("vayu-wifi: awdl0: attached (MTU %u, MAC xx:xx:xx:xx:%02x:%02x, social ch %u)\n",
-		    VAYU_AWDL_MTU, awdl.mac[4], awdl.mac[5], awdl.chan);
+	{
+		bool iokit_ok = HakiosWLANAWDLStart("awdl0", awdl.mac);
+		lck_mtx_lock(&awdl_lock);
+		awdl.hb.iokit_published = iokit_ok;
+		lck_mtx_unlock(&awdl_lock);
+		if (awdl.log != NULL) {
+			awdl.log("vayu-wifi: awdl0: attached (MTU %u, MAC xx:xx:xx:xx:%02x:%02x, social ch %u, "
+			    "iokit=%s, airdrop_hb=%s)\n",
+			    VAYU_AWDL_MTU, awdl.mac[4], awdl.mac[5], awdl.chan,
+			    vayu_awdl_iokit_status_str(iokit_ok),
+			    awdl.airdrop_hb_enabled ? "on" : "off");
+		}
 	}
+	awdl_hb_start();
 	return 0;
 }
 
@@ -910,11 +1062,13 @@ vayu_awdl_iface_delete(void)
 	if (!awdl.attached) {
 		return;
 	}
+	awdl_hb_stop();
 	lck_mtx_lock(&awdl_lock);
 	ifp = awdl.ifp;
 	awdl.ifp = NULL;
 	awdl.attached = false;
 	awdl.up = false;
+	awdl.hb.iokit_published = false;
 	lck_mtx_unlock(&awdl_lock);
 
 	HakiosWLANAWDLStop();
@@ -931,8 +1085,11 @@ vayu_awdl_set_scan_ops(const struct vayu_scan_ops *ops)
 	if (!vayu_awdl_enabled()) {
 		return;
 	}
-	lck_mtx_lock(&awdl_lock);
+	lck_mtx_lock(&awdl_mgmt_lock);
 	awdl.ops = ops;
+	lck_mtx_unlock(&awdl_mgmt_lock);
+	lck_mtx_lock(&awdl_lock);
+	awdl.ops_ready = (ops != NULL);
 	if (ops != NULL) {
 		awdl.log = ops->log;
 		awdl_derive_mac(ops->mac);
@@ -987,10 +1144,14 @@ vayu_awdl_stop(const struct vayu_scan_ops *ops)
 {
 	(void)ops;
 	if (!awdl.on) return;
+	awdl_hb_stop();
 	lck_mtx_lock(&awdl_lock);
 	awdl.up = false;
-	awdl.ops = NULL;
+	awdl.ops_ready = false;
 	lck_mtx_unlock(&awdl_lock);
+	lck_mtx_lock(&awdl_mgmt_lock);
+	awdl.ops = NULL;
+	lck_mtx_unlock(&awdl_mgmt_lock);
 }
 
 /* ---- Apple80211 control helpers --------------------------------------------------------------- */
@@ -1097,19 +1258,27 @@ vayu_awdl_note_traffic_reg(const uint8_t *buf, uint32_t len)
 static int
 awdl_ctl_sysctl SYSCTL_HANDLER_ARGS
 {
-	char buf[192];
+	char buf[256];
 	struct vayu_awdl_status st;
 	int err;
 
 	(void)oidp; (void)arg1; (void)arg2;
 	if (req->newptr == USER_ADDR_NULL) {
+		bool iokit_ok, hb_run;
+		uint32_t hb_ticks;
 		vayu_awdl_get_status(&st);
+		lck_mtx_lock(&awdl_lock);
+		iokit_ok = awdl.hb.iokit_published;
+		hb_run = awdl.hb.running;
+		hb_ticks = awdl.hb.hb_ticks;
+		lck_mtx_unlock(&awdl_lock);
 		snprintf(buf, sizeof(buf),
-		    "on=%u up=%u ch=%u role=%s peers=%u psf_tx=%u mif_tx=%u af_rx=%u tx=%u rx=%u drop=%u err=%u mac=..%02x:%02x",
+		    "on=%u up=%u ch=%u role=%s peers=%u psf_tx=%u mif_tx=%u af_rx=%u tx=%u rx=%u drop=%u err=%u iokit=%u hb=%u hbt=%u mac=..%02x:%02x",
 		    st.enabled ? 1 : 0, st.up ? 1 : 0, st.chan,
 		    st.is_master ? "master" : "slave",
 		    st.peer_count, st.psf_tx, st.mif_tx, st.af_rx,
 		    st.data_tx, st.data_rx, st.data_drop, st.mgmt_tx_err,
+		    iokit_ok ? 1U : 0U, hb_run ? 1U : 0U, hb_ticks,
 		    st.mac[4], st.mac[5]);
 		return SYSCTL_OUT(req, buf, strlen(buf) + 1);
 	}
@@ -1127,6 +1296,7 @@ awdl_ctl_sysctl SYSCTL_HANDLER_ARGS
 			awdl.up = true;
 			awdl.sync_enabled = 1;
 			lck_mtx_unlock(&awdl_lock);
+			awdl_hb_start();
 		}
 		return err;
 	}
@@ -1134,6 +1304,7 @@ awdl_ctl_sysctl SYSCTL_HANDLER_ARGS
 		lck_mtx_lock(&awdl_lock);
 		awdl.up = false;
 		lck_mtx_unlock(&awdl_lock);
+		awdl_hb_stop();
 		return 0;
 	}
 	if (strncmp(buf, "chan ", 5) == 0) {

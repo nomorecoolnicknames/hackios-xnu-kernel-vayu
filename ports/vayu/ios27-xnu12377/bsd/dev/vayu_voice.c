@@ -156,6 +156,7 @@
 #include <sys/vayu_cell27.h>
 #include <sys/vayu_f42_03_logic.h>
 #include <sys/vayu_i27_f43_umbrella.h>
+#include <sys/vayu_i27_outdoor_f45_logic.h>
 #include <sys/vayu_pas.h>
 #include <sys/vayu_voice.h>
 #include <sys/vayu_voice_bb.h>
@@ -223,6 +224,7 @@ struct voice_state {
 	 * 1-byte Bind Subscription first.  Both default 0 (the module is 1-in-1 what it was). */
 	uint32_t nolist_arg, bind_fix_arg;
 	uint32_t voice_f41_arg, route_fix_arg;
+	uint32_t cell_outdoor_f45;      /* F45-09 (vayu_cell27_outdoor=1): 15s CSFB dial timeout + verify */
 	bool call_audio;                /* vayu_call_audio=1: the q6voice path follows the call's state */
 	bool call_audio_up;             /* ... and it was asked for (the path is the audio module's) */
 	/* vayu_voice_fix=1: the whole call, the log's redaction and the screen hook (the comment above) */
@@ -494,13 +496,16 @@ voice_request(const char *what, uint16_t message, const struct qmi_elem_info *re
 		}
 		return ret;
 	}
-	ret = hakios_qmi_txn_wait_ms(&txn, VOICE_REPLY_MS);
+	uint32_t wait_ms = (message == VAYU_VOICE_QMI_DIAL_CALL)
+	    ? vayu_f45_voice_dial_timeout_ms(voice.cell_outdoor_f45 != 0)
+	    : VOICE_REPLY_MS;
+	ret = hakios_qmi_txn_wait_ms(&txn, wait_ms);
 	voice.raw_length = ret < 0 ? 0 : (uint32_t)txn.raw_length;
 	if (ret < 0) {
 		voice.failures++;
 		if (!quiet) {
 			if (ret == -ETIMEDOUT) {
-				say("vayu-voice: %s: no reply in %u ms\n", what, VOICE_REPLY_MS);
+				say("vayu-voice: %s: no reply in %u ms\n", what, wait_ms);
 			} else {
 				say("vayu-voice: %s: the reply cannot be decoded (%d)\n", what, ret);
 			}
@@ -1447,6 +1452,15 @@ voice_run_job(struct voice_job *job)
 		ret = voice_request("dial call", VAYU_VOICE_QMI_DIAL_CALL, vayu_voice_qmi_dial_req_ei, &dial,
 		    &result, &call_id, false);
 		if (ret != 0) {
+			if (voice.cell_outdoor_f45 != 0 && ret == -ETIMEDOUT) {
+				/* F45-09: verify modem call list before wiping on CSFB timeout */
+				(void)voice_get_calls("dial timeout verify", false);
+				if (voice.calls.count > 0) {
+					voice_line("OK dial %s: accepted after CSFB delay, call id %u", tail,
+					    (unsigned int)voice.calls.call[0].id);
+					return;
+				}
+			}
 			voice_line("ERR dial %s: the modem refused (%d)", tail, ret);
 			/*
 			 * The modem may have listed the call in origination before it refused the
@@ -2134,7 +2148,9 @@ vayu_voice_start(struct vayu_qrtr *q)
 	{
 		uint32_t nf15 = 0;
 
-		if (PE_parse_boot_argn("vayu_net_f15", &nf15, sizeof(nf15)) && nf15 != 0) poll_idle_s = 60;
+		uint32_t pwr = 0;
+		if ((PE_parse_boot_argn("vayu_net_f15", &nf15, sizeof(nf15)) && nf15 != 0) ||
+		    (PE_parse_boot_argn("vayu_i27_power_save", &pwr, sizeof(pwr)) && pwr != 0)) poll_idle_s = 60;
 	}
 	PE_parse_boot_argn("vayu_call_poll_idle", &poll_idle_s, sizeof(poll_idle_s));
 	if (poll_idle_s != 0 && poll_idle_s < 5) {
@@ -2212,6 +2228,10 @@ vayu_voice_start(struct vayu_qrtr *q)
 	(void)PE_parse_boot_argn("vayu_call_type", &voice.call_type_arg, sizeof(voice.call_type_arg));
 	(void)PE_parse_boot_argn("vayu_call_bind_sub", &voice.bind_sub_arg, sizeof(voice.bind_sub_arg));
 	voice.voice_f41_arg = vayu_arg_or("vayu_voice_f41", vayu_i27_f43_on()) ? 1u : 0u;
+	voice.cell_outdoor_f45 = vayu_arg("vayu_cell27_outdoor") ? 1u : 0u;
+	if (voice.cell_outdoor_f45 != 0) {
+		say("vayu-voice: F45-09 vayu_cell27_outdoor=1: 15s CSFB DIAL_CALL timeout + timeout verify\n");
+	}
 	{
 		uint32_t rf_raw = 0;
 		bool has_rf = PE_parse_boot_argn("vayu_voice_route_fix", &rf_raw, sizeof(rf_raw));

@@ -100,7 +100,7 @@
  *               qhdr_size 0x38, num_q 3, num_active_q 3}, each queue header {status 1,
  *               start_addr, type 0x01010000|i, q_size 0x32000 dwords, pkt_size 0, ...,
  *               rx_req 1, read/write 0} (mainline hfi_venus.c:32-94, :747-783, :817-821).
- *               UC_REGION_ADDR 0x64 = table IOVA, UC_REGION_SIZE 0x68 = 0x2600000,
+ *               UC_REGION_ADDR 0x64 = table IOVA (0x25800000), UC_REGION_SIZE 0x68 = 0x300000,
  *               CPU_CS_SCIACMDARG2 0x54 = table IOVA, ARG1 0x50 = 1, SFR_ADDR 0x5c = SFR
  *               IOVA, VIDC_CTRL_INIT 0x48 = 1, poll CPU_CS_SCIACMDARG0 0x4c
  *               (hfi_venus_io.h:28-57, hfi_venus.c:521-556).  The host-to-firmware
@@ -212,8 +212,10 @@ say(const char *format, ...)
 #define WRAPPER_INTR_STATUS     0x0c
 #define WRAPPER_INTR_MASK       0x10
 #define WRAPPER_INTR_CLEAR      0x14
+/* F45_03_X8796_VPU5_REGS */
 #define WRAPPER_POWER_STATUS    0x44            /* hfi_venus_io.h:116 */
-#define WRAPPER_CPU_CGC_DIS     0x2010          /* hfi_venus_io.h:129 */
+#define WRAPPER_CPU_CLOCK_CONFIG 0x2000         /* vayu-r-oss vidc_hfi_io.h: VIDC_WRAPPER_CPU_CLOCK_CONFIG */
+#define WRAPPER_CPU_CGC_DIS     0x2010          /* vayu-r-oss vidc_hfi_io.h: VIDC_WRAPPER_CPU_CGC_DIS */
 #define WRAPPER_CPU_STATUS      0x2014          /* hfi_venus_io.h:130; bit 0 WFI */
 #define WRAPPER_CPU_STATUS_WFI  (1u << 0)
 #define WRAPPER_VCODEC0_STATUS  0x90            /* hfi_venus_io.h:139-144 */
@@ -227,6 +229,9 @@ say(const char *format, ...)
 #define CPU_CS_A2HSOFTINTCLR    0x1c
 #define CPU_IC_SOFTINT          0x18
 #define CPU_IC_SOFTINT_H2A      (1u << 15)
+#define HFI_DSP_QTBL_ADDR       0x34            /* vayu-r-oss vidc_hfi_io.h: setup_dsp_uc_memmap_vpu5() */
+#define HFI_DSP_UC_REGION_ADDR  0x38            /* vayu-r-oss vidc_hfi_io.h: setup_dsp_uc_memmap_vpu5() */
+#define HFI_DSP_UC_REGION_SIZE  0x3c            /* vayu-r-oss vidc_hfi_io.h: setup_dsp_uc_memmap_vpu5() */
 #define VIDC_CTRL_INIT          0x48
 #define CPU_CS_SCIACMDARG0      0x4c
 #define CPU_CS_SCIACMDARG1      0x50
@@ -235,7 +240,15 @@ say(const char *format, ...)
 #define UC_REGION_ADDR          0x64
 #define UC_REGION_SIZE          0x68
 
-#define VENUS_INTR_ALL          0x1c            /* A2HWD | A2HVCODEC | A2HCPU; mask all for M1 */
+/* F44_02_X8796_STATE_VARS */
+#define VENUS_VPU5_HW_VERSION   0x5010002fu     /* vayu SM8150 VPU5 WRAPPER_HW_VERSION */
+#define VENUS_INTR_ALL          0x1c            /* A2HWD | A2HVCODEC | A2HCPU */
+#define VENUS_VPU5_INTR_A2HCPU  0x004u          /* bit 2 */
+#define VENUS_VPU5_INTR_A2HVCODEC 0x008u        /* bit 3 (kept masked on VPU5) */
+#define VENUS_VPU5_INTR_A2HWD   0x010u          /* bit 4 */
+#define VENUS_VPU5_INTR_MASK_RESET 0x1f6u       /* vayu-r-oss VPU5 WRAPPER_INTR_MASK reset (all masked) */
+#define VENUS_VPU5_INTR_UNMASK  (VENUS_VPU5_INTR_A2HWD | VENUS_VPU5_INTR_A2HCPU) /* 0x14 */
+#define VENUS_INTR_MASK_BOOT    (VENUS_VPU5_INTR_MASK_RESET & ~VENUS_VPU5_INTR_UNMASK) /* 0x1e2 */
 
 /* ---- small register helpers (as vayu_camera.c's) ------------------------------------------------- */
 
@@ -293,9 +306,15 @@ static uint32_t g_xo;                   /* vayu_venus_xo=1: no PLL0 */
 static uint32_t g_gdsc_mask = 1;        /* vayu_venus_gdsc: bit 0 mvsc, 1 mvs0, 2 mvs1 */
 static uint32_t g_debug = 0x18;         /* vayu_venus_debug: ERROR | FATAL */
 static uint32_t g_bcm = 1;              /* vayu_venus_bcm=0: no video NoC/DDR BCM vote */
+/* F45_03_X8796_VPU5_STATE */
 static uint32_t g_pwr = VAYU_VENUS_POWER_LEGACY;  /* vayu_venus_pwr: the power-up order and MMCC polarity */
-static uint32_t g_memprot;              /* vayu_venus_memprot: 0 none, 1/2 the CP ranges of TrustZone */
+static uint32_t g_memprot = 2u;         /* vayu_venus_memprot: 0 skip, 1 legacy 0x70800000, 2 SM8150 VPU5 0x25800000 */
 static uint32_t g_regs;                 /* vayu_venus_regs=1: dump the power registers after a good power-up */
+static uint32_t g_voted;                /* vayu_venus_voted=1: a voted branch is on when CLK_OFF is clear */
+static uint32_t g_intr_mask = VENUS_INTR_MASK_BOOT; /* vayu_venus_imask: explicit override (default VPU5 RMW -> 0x1e2) */
+static bool g_intr_mask_override;       /* true iff vayu_venus_imask was explicitly provided */
+static bool g_memprot_ok;               /* true iff post-auth_and_reset() QCOM_SCM_MP_VIDEO_VAR succeeded */
+static uint32_t g_wcomb;                /* vayu_venus_wcomb=1: opt-in WCOMB alias (default 0: safe WB + sync) */
 
 /* The one frame of M3: 1080p30 NV12 to HEVC unless the boot args say otherwise. */
 static uint32_t g_codec = VAYU_HFI_CODEC_HEVC;  /* vayu_venus_codec: 0 H.264, 1 HEVC */
@@ -329,19 +348,20 @@ static bool g_bcm_voted;
 static bool g_power_started, g_power_up;
 static bool g_smmu_on;
 static uint32_t g_smmu_match = ~0u, g_smmu_context_n, g_smmu_old_smr, g_smmu_old_s2cr, g_smmu_old_sctlr;
+static uint32_t g_smmu_sid, g_smmu_sid_mask;
 static vm_offset_t g_smmu_va, g_smmu_second, g_smmu_context, g_smmu_tables;
 static uint64_t g_smmu_tables_bytes;
 
-static vm_offset_t g_shared_kva;        /* the kmem_alloc_contig() address (cached, never touched) */
-static vm_offset_t g_shared;            /* the same memory, VM_WIMG_WCOMB: every queue access */
+static vm_offset_t g_shared_kva;        /* kmem_alloc_contig() WB address (3 MiB HFI block) */
+static vm_offset_t g_shared;            /* active CPU mapping (WB default; WCOMB only if vayu_venus_wcomb=1) */
+static bool g_shared_is_wcomb;          /* true iff g_shared is a separate ml_io_map_unmappable() WCOMB alias */
 static uint64_t g_shared_bytes;
 static uint32_t g_table_iova, g_sfr_iova;
 
 /*
- * M2/M3's buffers: one contiguous block of ours, right after the 38 MB HFI block in the same
- * venus_ns IOVA pool (0x27e00000 = 0x25800000 + 0x2600000), mapped by the same SMMU context.
- * The CPU alias is cached: every hand-off does its own cache maintenance (clean before the
- * firmware reads, invalidate before we read what it wrote).
+ * M2/M3's buffers: one contiguous block of ours, right after the 3 MiB HFI block in the same
+ * venus_ns IOVA pool (0x25b00000 = 0x25800000 + 0x300000), mapped at 4 KiB granularity by the
+ * same SMMU context. The CPU mapping is cached WB with explicit 64-byte-line cache sync.
  */
 static vm_offset_t g_pool_kva;
 static uint64_t g_pool_bytes, g_pool_used;
@@ -511,10 +531,41 @@ gcc_video_ahb_up(void)
 	return gcc_branch_up(&g_gcc[0]);
 }
 
+/* F44_02_X8796_GCC_GATING */
+static void
+gcc_branch_down(struct venus_gcc_branch *b)
+{
+	uint32_t value;
+
+	if (gcc_va == 0 || !*b->ours) {
+		return;
+	}
+	value = rd(gcc_va + b->cbcr);
+	wr(gcc_va + b->cbcr, value & ~1u);
+	if (!b->delay) {
+		(void)wait_bits(gcc_va, b->cbcr, 1u << 31, true, 500, &value);
+	} else {
+		delay(10);
+		value = rd(gcc_va + b->cbcr);
+	}
+	say("vayu-venus: 1: %s off (cbcr %#x = %#x)\n", b->name, b->cbcr, value);
+	*b->ours = false;
+}
+
 static bool
 gcc_video_rest_up(void)
 {
 	for (unsigned i = 1; i < sizeof(g_gcc) / sizeof(g_gcc[0]); i++) {
+		if (g_gcc[i].cbcr == 0xb024 && (g_gdsc_mask & 2u) == 0) {
+			say("vayu-venus: 1: %s: not asked for (vayu_venus_gdsc %#x), left as found\n",
+			    g_gcc[i].name, g_gdsc_mask);
+			continue;
+		}
+		if (g_gcc[i].cbcr == 0xb028 && (g_gdsc_mask & 4u) == 0) {
+			say("vayu-venus: 1: %s: not asked for (vayu_venus_gdsc %#x), left as found\n",
+			    g_gcc[i].name, g_gdsc_mask);
+			continue;
+		}
 		if (!gcc_branch_up(&g_gcc[i])) {
 			return false;
 		}
@@ -526,22 +577,7 @@ static void
 gcc_video_down(void)
 {
 	for (int i = (int)(sizeof(g_gcc) / sizeof(g_gcc[0])) - 1; i >= 0; i--) {
-		struct venus_gcc_branch *b = &g_gcc[i];
-		uint32_t value;
-
-		if (!*b->ours) {
-			continue;
-		}
-		value = rd(gcc_va + b->cbcr);
-		wr(gcc_va + b->cbcr, value & ~1u);
-		if (!b->delay) {
-			(void)wait_bits(gcc_va, b->cbcr, 1u << 31, true, 500, &value);
-		} else {
-			delay(10);
-			value = rd(gcc_va + b->cbcr);
-		}
-		say("vayu-venus: 1: %s off (cbcr %#x = %#x)\n", b->name, b->cbcr, value);
-		*b->ours = false;
+		gcc_branch_down(&g_gcc[i]);
 	}
 }
 
@@ -623,13 +659,74 @@ gdsc_hw_restore(struct venus_gdsc *g, unsigned index)
 	}
 }
 
+/* F44_02_X8796_DEFERRED_MMCC */
+static bool
+gdsc_mmcc_handshake(struct venus_gdsc *g)
+{
+	uint32_t value;
+	unsigned index = (unsigned)(g - g_gdsc);
+	int mmcc = vayu_venus_mmcc_control(g_pwr);
+	bool acked = false;
+
+	if ((g_gdsc_mask & g->mask) == 0 || g->ctrl == 0) {
+		return true;
+	}
+	g_wrapper_old[index] = rd(venus_va + WRAPPER_BASE + g->ctrl);
+	g_wrapper_ours[index] = true;
+	say("vayu-venus: 1: %s MMCC: status %#x, control %#x before; writing %d%s\n", g->name,
+	    rd(venus_va + WRAPPER_BASE + g->status), g_wrapper_old[index],
+	    mmcc < 0 ? 0 : mmcc, mmcc < 0 ? " (the k25 handshake, a missing ack is fatal)" : "");
+	wr(venus_va + WRAPPER_BASE + g->ctrl, mmcc < 0 ? 0 : (uint32_t)mmcc);
+	acked = wait_bits(venus_va + WRAPPER_BASE, g->status, 1u << 1, true,
+	    mmcc < 0 ? 1000 : 2000, &value);
+	if (!acked) {
+		if (mmcc < 0) {
+			say("vayu-venus: 1: FAILED: %s MMCC handshake did not acknowledge (status %#x)\n",
+			    g->name, value);
+			return false;
+		}
+		/*
+		 * Tolerant modes keep the domain under software control (bit 1 HW_CONTROL stays 0)
+		 * so bring-up continues through VIDC_CTRL_INIT / SYS_INIT.
+		 */
+		say("vayu-venus: 1: %s MMCC handshake: control %d, status %#x after 2 ms: NO ACK; "
+		    "the domain stays under software control (gdscr %#x)\n", g->name,
+		    mmcc < 0 ? 0 : mmcc, value, rd(videoc_va + g->offset));
+		return true;
+	}
+	say("vayu-venus: 1: %s MMCC handshake: control %#x -> %d, status %#x (acknowledged)\n",
+	    g->name, g_wrapper_old[index], mmcc < 0 ? 0 : mmcc, value);
+	if (g->hw_trigger && mmcc >= 0 && g_gdsc_ours[index]) {
+		wr(videoc_va + g->offset, rd(videoc_va + g->offset) | (1u << 1));
+		delay(1);
+		say("vayu-venus: 1: %s GDSC hardware trigger on after the handshake (gdscr %#x)\n", g->name,
+		    rd(videoc_va + g->offset));
+	}
+	return true;
+}
+
+static void
+gdsc_mmcc_down(struct venus_gdsc *g)
+{
+	uint32_t value;
+	unsigned index = (unsigned)(g - g_gdsc);
+
+	if (venus_va != 0 && g_wrapper_ours[index] && g->ctrl != 0) {
+		wr(venus_va + WRAPPER_BASE + g->ctrl, g_wrapper_old[index]);
+		(void)wait_bits(venus_va + WRAPPER_BASE, g->status, 1u << 1,
+		    g_wrapper_old[index] == 0, 1000, &value);
+		g_wrapper_ours[index] = false;
+		say("vayu-venus: 1: %s MMCC handshake put back to %#x (status %#x)\n",
+		    g->name, g_wrapper_old[index], value);
+	}
+}
+
 static bool
 gdsc_up(struct venus_gdsc *g)
 {
 	uint32_t value;
 	unsigned index = (unsigned)(g - g_gdsc);
 	int mmcc = vayu_venus_mmcc_control(g_pwr);
-	bool acked = false, turned_on = false;
 
 	if ((g_gdsc_mask & g->mask) == 0) {
 		say("vayu-venus: 1: %s GDSC: not asked for (vayu_venus_gdsc %#x), left as found (%#x)\n",
@@ -641,7 +738,6 @@ gdsc_up(struct venus_gdsc *g)
 		say("vayu-venus: 1: %s GDSC: on already (%#x), left on\n", g->name, value);
 	} else {
 		g_gdsc_ours[index] = true;
-		turned_on = true;
 		if (g->hw_trigger) {
 			gdsc_hw_record(g, index);
 		}
@@ -653,12 +749,6 @@ gdsc_up(struct venus_gdsc *g)
 			return false;
 		}
 		say("vayu-venus: 1: %s GDSC on (%#x)\n", g->name, value);
-		/*
-		 * The k25 order handed the domain back to the hardware trigger here.  With the MMCC
-		 * handshake asked for (vayu_venus_pwr 1/3), the trigger is set only after the
-		 * handshake acknowledged: a hardware-triggered domain whose MMCC has not asked for
-		 * power is collapsed by the trigger again.
-		 */
 		if (g->hw_trigger && mmcc < 0) {
 			wr(videoc_va + g->offset, rd(videoc_va + g->offset) | (1u << 1));
 			delay(1);
@@ -666,41 +756,12 @@ gdsc_up(struct venus_gdsc *g)
 			    rd(videoc_va + g->offset));
 		}
 	}
-	if (g->ctrl != 0) {
-		g_wrapper_old[index] = rd(venus_va + WRAPPER_BASE + g->ctrl);
-		g_wrapper_ours[index] = true;
-		say("vayu-venus: 1: %s MMCC: status %#x, control %#x before; writing %d%s\n", g->name,
-		    rd(venus_va + WRAPPER_BASE + g->status), g_wrapper_old[index],
-		    mmcc < 0 ? 0 : mmcc, mmcc < 0 ? " (the k25 handshake, a missing ack is fatal)" : "");
-		wr(venus_va + WRAPPER_BASE + g->ctrl, mmcc < 0 ? 0 : (uint32_t)mmcc);
-		acked = wait_bits(venus_va + WRAPPER_BASE, g->status, 1u << 1, true,
-		    mmcc < 0 ? 1000 : 2000, &value);
-		if (!acked) {
-			if (mmcc < 0) {
-				say("vayu-venus: 1: FAILED: %s MMCC handshake did not acknowledge (status %#x)\n",
-				    g->name, value);
-				return false;
-			}
-			/*
-			 * The tolerant modes go on: PWR_ON is what the ARM9 and its AXI port need, and a
-			 * wrong polarity guess must not hide the rest of the bring-up (VIDC_CTRL_INIT,
-			 * SYS_INIT).  The domain is left under software control, never to the trigger.
-			 */
-			say("vayu-venus: 1: %s MMCC handshake: control %d, status %#x after 2 ms: NO ACK; "
-			    "the domain stays under software control (gdscr %#x)\n", g->name,
-			    mmcc < 0 ? 0 : mmcc, value, rd(videoc_va + g->offset));
-		} else {
-			say("vayu-venus: 1: %s MMCC handshake: control %#x -> %d, status %#x (acknowledged)\n",
-			    g->name, g_wrapper_old[index], mmcc < 0 ? 0 : mmcc, value);
-		}
+	if (g->ctrl != 0 && vayu_venus_mmcc_deferred(g_pwr)) {
+		say("vayu-venus: 1: %s MMCC handshake and HW_CONTROL deferred until after core+AXI clocks\n",
+		    g->name);
+		return true;
 	}
-	if (g->hw_trigger && mmcc >= 0 && acked && turned_on) {
-		wr(videoc_va + g->offset, rd(videoc_va + g->offset) | (1u << 1));
-		delay(1);
-		say("vayu-venus: 1: %s GDSC hardware trigger on after the handshake (gdscr %#x)\n", g->name,
-		    rd(videoc_va + g->offset));
-	}
-	return true;
+	return gdsc_mmcc_handshake(g);
 }
 
 static void
@@ -709,14 +770,7 @@ gdsc_down(struct venus_gdsc *g)
 	uint32_t value;
 	unsigned index = (unsigned)(g - g_gdsc);
 
-	if (g_wrapper_ours[index] && g->ctrl != 0) {
-		wr(venus_va + WRAPPER_BASE + g->ctrl, g_wrapper_old[index]);
-		(void)wait_bits(venus_va + WRAPPER_BASE, g->status, 1u << 1,
-		    g_wrapper_old[index] == 0, 1000, &value);
-		g_wrapper_ours[index] = false;
-		say("vayu-venus: 1: %s MMCC handshake put back to %#x (status %#x)\n",
-		    g->name, g_wrapper_old[index], value);
-	}
+	gdsc_mmcc_down(g);
 	if (!g_gdsc_ours[index]) {
 		return;
 	}
@@ -940,15 +994,21 @@ cc_branch_up(struct venus_cc_branch *b)
 	}
 	*b->ours = true;
 	wr(videoc_va + b->cbcr, value | 1u);
+	/* F44_02_X8796_CC_VOTED */
 	if (b->voted) {
 		/*
-		 * BRANCH_HALT_VOTED: the CBCR has no CLK_OFF bit to poll (the vendor driver's
-		 * clk_branch does not wait on one either); the enable bit is the whole answer.
-		 * k25 waited on bit 31 here, which a voted branch never sets.
+		 * SM8150 BRANCH_HALT_VOTED branches (0x8f4/0x890/0x8d0) read 0 after enable write
+		 * (enable bit 0 clear, CLK_OFF bit 31 clear: not halted). With g_voted=1 (auto-set
+		 * for Mode 4 or via vayu_venus_voted=1), CLK_OFF==0 counts as on.
 		 */
 		delay(10);
 		value = rd(videoc_va + b->cbcr);
 		if ((value & 1u) == 0) {
+			if (g_voted != 0 && (value & (1u << 31)) == 0) {
+				say("vayu-venus: 1: %s: cbcr %#x = %#x (enable bit reads 0, CLK_OFF clear: "
+				    "not halted, taken as on; vayu_venus_voted=1)\n", b->name, b->cbcr, value);
+				return true;
+			}
 			say("vayu-venus: 1: FAILED: %s does not take its enable (voted branch, cbcr %#x = %#x)\n",
 			    b->name, b->cbcr, value);
 			return false;
@@ -1023,6 +1083,7 @@ venus_regs_dump(const char *when)
 		    when, rd(videoc_va + VIDEOC_PLL0 + PLL_MODE), rd(videoc_va + VIDEOC_IRIS_CFG),
 		    rd(videoc_va + 0x814), rd(videoc_va + 0x874), rd(videoc_va + 0x8b4));
 	}
+	/* F45_03_X8796_VPU5_CLK_CFG_AND_DUMP */
 	if (venus_va != 0) {
 		say("vayu-venus: 1: regs (%s) wrapper: hw %#x, power %#x, mmcc0 status %#x control %#x, "
 		    "mmcc1 status %#x control %#x, intr status %#x mask %#x\n", when,
@@ -1032,26 +1093,89 @@ venus_regs_dump(const char *when)
 		    rd(venus_va + WRAPPER_BASE + WRAPPER_INTR_STATUS), rd(venus_va + WRAPPER_BASE + WRAPPER_INTR_MASK));
 		if (g_power_up) {
 			say("vayu-venus: 1: regs (%s) cpu: arg0 %#x, arg1 %#x, arg2 %#x, uc %#x/%#x, sfr %#x, "
-			    "status %#x%s, cgc_dis %#x\n", when,
+			    "status %#x%s, cgc_dis %#x, clk_cfg %#x\n", when,
 			    rd(venus_va + CPU_CS_BASE + CPU_CS_SCIACMDARG0), rd(venus_va + CPU_CS_BASE + CPU_CS_SCIACMDARG1),
 			    rd(venus_va + CPU_CS_BASE + CPU_CS_SCIACMDARG2), rd(venus_va + CPU_CS_BASE + UC_REGION_ADDR),
 			    rd(venus_va + CPU_CS_BASE + UC_REGION_SIZE), rd(venus_va + CPU_CS_BASE + SFR_ADDR),
 			    rd(venus_va + WRAPPER_BASE + WRAPPER_CPU_STATUS),
 			    (rd(venus_va + WRAPPER_BASE + WRAPPER_CPU_STATUS) & WRAPPER_CPU_STATUS_WFI) != 0 ? " (WFI)" : "",
-			    rd(venus_va + WRAPPER_BASE + WRAPPER_CPU_CGC_DIS));
+			    rd(venus_va + WRAPPER_BASE + WRAPPER_CPU_CGC_DIS),
+			    rd(venus_va + WRAPPER_BASE + WRAPPER_CPU_CLOCK_CONFIG));
+			say("vayu-venus: 1: regs (%s) dsp/bounds: dsp_qtbl %#x, dsp_uc %#x/%#x, "
+			    "shared [%#x..%#x), sfr %#x, memprot=%u(%s)\n", when,
+			    rd(venus_va + CPU_CS_BASE + HFI_DSP_QTBL_ADDR),
+			    rd(venus_va + CPU_CS_BASE + HFI_DSP_UC_REGION_ADDR),
+			    rd(venus_va + CPU_CS_BASE + HFI_DSP_UC_REGION_SIZE),
+			    g_table_iova, g_table_iova + (uint32_t)g_shared_bytes, g_sfr_iova,
+			    g_memprot, g_memprot == 0u ? "off" : (g_memprot_ok ? "ok" : "unconfirmed"));
 		}
 	}
 }
 
-/* The four block resets, then the firmware's line masked and its leftovers acknowledged. */
+/*
+ * Official Xiaomi vayu-r-oss __clock_config_on_enable_vpu5():
+ * Must clear VIDC_WRAPPER_CPU_CGC_DIS (WRAPPER_BASE + 0x2010) and
+ * VIDC_WRAPPER_CPU_CLOCK_CONFIG (WRAPPER_BASE + 0x2000) to 0 after clocks/resets
+ * are enabled AND before VIDC_CTRL_INIT.
+ */
+static void
+clock_config_on_enable_vpu5(const char *when)
+{
+	uint32_t cgc_before = rd(venus_va + WRAPPER_BASE + WRAPPER_CPU_CGC_DIS);
+	uint32_t clk_before = rd(venus_va + WRAPPER_BASE + WRAPPER_CPU_CLOCK_CONFIG);
+	uint32_t cgc_after, clk_after;
+
+	wr(venus_va + WRAPPER_BASE + WRAPPER_CPU_CGC_DIS, 0u);
+	wr(venus_va + WRAPPER_BASE + WRAPPER_CPU_CLOCK_CONFIG, 0u);
+	cgc_after = rd(venus_va + WRAPPER_BASE + WRAPPER_CPU_CGC_DIS);
+	clk_after = rd(venus_va + WRAPPER_BASE + WRAPPER_CPU_CLOCK_CONFIG);
+	say("vayu-venus: 1: vpu5 clk_cfg (%s): cgc_dis %#x -> %#x, clk_cfg %#x -> %#x%s\n",
+	    when, cgc_before, cgc_after, clk_before, clk_after,
+	    (cgc_after == 0u && clk_after == 0u) ? "" : " (NON-ZERO READBACK)");
+}
+
+/*
+ * Official Xiaomi vayu-r-oss __interrupt_init_vpu5():
+ * Reset value of WRAPPER_INTR_MASK is 0x1f6 (all masked). Clear ONLY A2HWD | A2HCPU
+ * (0x10 | 0x04) -> 0x1e2, preserving A2HVCODEC bit 3 and upper masked bits (never write
+ * 0x8 directly). Explicit vayu_venus_imask overrides for single-variable diagnostics.
+ */
+static void
+interrupt_init_vpu5(void)
+{
+	uint32_t before = rd(venus_va + WRAPPER_BASE + WRAPPER_INTR_MASK);
+	uint32_t seed = (before == 0u || before == 0xffffffffu) ? VENUS_VPU5_INTR_MASK_RESET : before;
+	uint32_t want = g_intr_mask_override ? g_intr_mask : (seed & ~VENUS_VPU5_INTR_UNMASK);
+	uint32_t after;
+
+	wr(venus_va + WRAPPER_BASE + WRAPPER_INTR_MASK, want);
+	after = rd(venus_va + WRAPPER_BASE + WRAPPER_INTR_MASK);
+	say("vayu-venus: 1: vpu5 intr_mask: %#x -> %#x (readback %#x, %s)\n",
+	    before, want, after,
+	    g_intr_mask_override ? "vayu_venus_imask override" : "cleared A2HWD|A2HCPU 0x14");
+}
+
+/* F44_02_X8796_MODE4_EXEC */
+/* The active block resets (gated on g_gdsc_mask), VPU5 clk_cfg clear, then all interrupts masked (0x1f6). */
 static void
 venus_resets(void)
 {
 	venus_reset_pulse(gcc_va, "gcc video_axic", 0xb02c);
 	venus_reset_pulse(videoc_va, "video_cc mvsc_core", 0x850);
-	venus_reset_pulse(gcc_va, "gcc video_axi0", 0xb024);
-	venus_reset_pulse(gcc_va, "gcc video_axi1", 0xb028);
-	wr(venus_va + WRAPPER_BASE + WRAPPER_INTR_MASK, 0);
+	if ((g_gdsc_mask & 2u) != 0) {
+		venus_reset_pulse(gcc_va, "gcc video_axi0", 0xb024);
+	} else {
+		say("vayu-venus: 1: reset gcc video_axi0 (0xb024): skipped (vayu_venus_gdsc %#x)\n",
+		    g_gdsc_mask);
+	}
+	if ((g_gdsc_mask & 4u) != 0) {
+		venus_reset_pulse(gcc_va, "gcc video_axi1", 0xb028);
+	} else {
+		say("vayu-venus: 1: reset gcc video_axi1 (0xb028): skipped (vayu_venus_gdsc %#x)\n",
+		    g_gdsc_mask);
+	}
+	clock_config_on_enable_vpu5("after resets");
+	wr(venus_va + WRAPPER_BASE + WRAPPER_INTR_MASK, VENUS_VPU5_INTR_MASK_RESET);
 	wr(venus_va + CPU_CS_BASE + CPU_CS_A2HSOFTINTCLR, 1);
 	wr(venus_va + WRAPPER_BASE + WRAPPER_INTR_CLEAR, VENUS_INTR_ALL);
 }
@@ -1069,6 +1193,24 @@ venus_power_step(uint32_t step)
 		return gcc_video_ahb_up();
 	case VAYU_VENUS_POWER_GCC_REST:
 		return gcc_video_rest_up();
+	case VAYU_VENUS_POWER_GCC_XO:
+		return gcc_branch_up(&g_gcc[1]);
+	case VAYU_VENUS_POWER_GCC_AXIC:
+		return gcc_branch_up(&g_gcc[2]);
+	case VAYU_VENUS_POWER_GCC_AXI0:
+		if ((g_gdsc_mask & 2u) == 0) {
+			say("vayu-venus: 1: gcc video_axi0: not asked for (vayu_venus_gdsc %#x), left as found\n",
+			    g_gdsc_mask);
+			return true;
+		}
+		return gcc_branch_up(&g_gcc[3]);
+	case VAYU_VENUS_POWER_GCC_AXI1:
+		if ((g_gdsc_mask & 4u) == 0) {
+			say("vayu-venus: 1: gcc video_axi1: not asked for (vayu_venus_gdsc %#x), left as found\n",
+			    g_gdsc_mask);
+			return true;
+		}
+		return gcc_branch_up(&g_gcc[4]);
 	case VAYU_VENUS_POWER_CC_XO:
 		return cc_branch_up(&g_cc[0]);
 	case VAYU_VENUS_POWER_PLL0:
@@ -1099,6 +1241,11 @@ venus_power_step(uint32_t step)
 		return gdsc_up(&g_gdsc[1]);
 	case VAYU_VENUS_POWER_GDSC_MVS1:
 		return gdsc_up(&g_gdsc[2]);
+	case VAYU_VENUS_POWER_MMCC_HANDSHAKE:
+		if (!gdsc_mmcc_handshake(&g_gdsc[1])) {
+			return false;
+		}
+		return gdsc_mmcc_handshake(&g_gdsc[2]);
 	case VAYU_VENUS_POWER_RESETS:
 		venus_resets();
 		return true;
@@ -1124,8 +1271,7 @@ venus_power_up(void)
 		return false;
 	}
 	say("vayu-venus: 1: power-up plan %u (%s, MMCC control %d): %u steps\n", g_pwr,
-	    vayu_venus_clocks_first(g_pwr) ? "clocks first" : "the k25 order",
-	    vayu_venus_mmcc_control(g_pwr), steps);
+	    vayu_venus_power_mode_name(g_pwr), vayu_venus_mmcc_control(g_pwr), steps);
 	for (unsigned i = 0; i < steps; i++) {
 		say("vayu-venus: 1: power step %u/%u: %s\n", i + 1, steps,
 		    vayu_venus_power_step_name(plan[i]));
@@ -1149,15 +1295,46 @@ venus_power_up(void)
 static void
 venus_power_down(void)
 {
-	for (int i = (int)(sizeof(g_cc) / sizeof(g_cc[0])) - 1; i >= 0; i--) {
-		cc_branch_down(&g_cc[i]);
+	if (vayu_venus_mmcc_deferred(g_pwr)) {
+		/* Exact 17-step reverse teardown of mode 4: MMCC -> per-domain AXI/core/GDSC -> base clks -> BCM */
+		gdsc_mmcc_down(&g_gdsc[2]);
+		gdsc_mmcc_down(&g_gdsc[1]);
+		gcc_branch_down(&g_gcc[4]);     /* gcc video_axi1 */
+		if (videoc_va != 0) {
+			cc_branch_down(&g_cc[4]);       /* video_cc_mvs1_core */
+			gdsc_down(&g_gdsc[2]);          /* GDSC mvs1 */
+		}
+		gcc_branch_down(&g_gcc[3]);     /* gcc video_axi0 */
+		if (videoc_va != 0) {
+			cc_branch_down(&g_cc[3]);       /* video_cc_mvs0_core */
+			gdsc_down(&g_gdsc[1]);          /* GDSC mvs0 */
+		}
+		gcc_branch_down(&g_gcc[2]);     /* gcc video_axic */
+		if (videoc_va != 0) {
+			cc_branch_down(&g_cc[2]);       /* video_cc_mvsc_core */
+			gdsc_down(&g_gdsc[0]);          /* GDSC mvsc */
+			cc_branch_down(&g_cc[1]);       /* video_cc_iris_ahb */
+			iris_rcg_down();
+			pll0_down();
+		}
+		gcc_branch_down(&g_gcc[1]);     /* gcc video_xo */
+		if (videoc_va != 0) {
+			cc_branch_down(&g_cc[0]);       /* video_cc_xo */
+		}
+		gcc_branch_down(&g_gcc[0]);     /* gcc video_ahb */
+	} else {
+		if (videoc_va != 0) {
+			for (int i = (int)(sizeof(g_cc) / sizeof(g_cc[0])) - 1; i >= 0; i--) {
+				cc_branch_down(&g_cc[i]);
+			}
+			iris_rcg_down();
+			pll0_down();
+			for (int i = (int)(sizeof(g_gdsc) / sizeof(g_gdsc[0])) - 1; i >= 0; i--) {
+				gdsc_down(&g_gdsc[i]);
+			}
+		}
+		gcc_video_down();
 	}
-	iris_rcg_down();
-	pll0_down();
-	for (int i = (int)(sizeof(g_gdsc) / sizeof(g_gdsc[0])) - 1; i >= 0; i--) {
-		gdsc_down(&g_gdsc[i]);
-	}
-	gcc_video_down();
 	bcm_down();                             /* last: nothing above may touch DDR after this */
 	if (g_rails_voted) {
 		say("vayu-venus: 1: RPMh: mmcx.lvl/mx.lvl left at level %u: a shared rail, never voted down\n",
@@ -1240,18 +1417,23 @@ smmu_find(void)
 	if (contexts > sizeof(used) / sizeof(used[0])) {
 		contexts = sizeof(used) / sizeof(used[0]);
 	}
+	/* F44_02_X8796_SMMU_FIND */
 	page = (idr1 >> 31) ? 0x10000 : 0x1000;
 	pages = 2u << ((idr1 >> 28) & 7);
+	g_smmu_sid = VENUS_SID;
+	g_smmu_sid_mask = VENUS_SID_MASK;
 	g_smmu_match = ~0u;
+	g_smmu_context = 0;
 	for (uint32_t n = 0; n < matches && SMMU_SMR(n) < 0xc00; n++) {
 		uint32_t smr = rd(g_smmu_va + SMMU_SMR(n)), s2cr = rd(g_smmu_va + SMMU_S2CR(n));
-		uint32_t stream = smr & 0x7fff, mask = (smr >> 16) & 0x7fff;
+		uint32_t stream = smr & 0x7fffu, mask = (smr >> 16) & 0x7fffu;
 
 		if ((smr >> 31) != 0) {
 			used[s2cr & 0xff] = true;
-			if (((stream ^ VENUS_SID) & ~mask) == 0) {
-				say("vayu-venus: 1: FAILED: match register %u covers streams %#x/%#x already "
-				    "(smr %#x, s2cr %#x): somebody's, left alone\n", n, VENUS_SID, VENUS_SID_MASK, smr, s2cr);
+			if (((stream ^ g_smmu_sid) & ~(mask | g_smmu_sid_mask) & 0x7fffu) == 0) {
+				say("vayu-venus: 1: FAILED: match register %u overlaps streams %#x/%#x already "
+				    "(smr %#x, s2cr %#x): somebody's, left alone\n", n, g_smmu_sid, g_smmu_sid_mask, smr, s2cr);
+				g_smmu_match = ~0u;
 				return false;
 			}
 		} else if (g_smmu_match == ~0u) {
@@ -1260,52 +1442,91 @@ smmu_find(void)
 			g_smmu_old_s2cr = s2cr;
 		}
 	}
-	for (g_smmu_context_n = 0; g_smmu_context_n < contexts && used[g_smmu_context_n]; g_smmu_context_n++) {
-	}
-	if (g_smmu_match == ~0u || g_smmu_context_n >= contexts) {
-		say("vayu-venus: 1: FAILED: no match register or no context left\n");
+	if (g_smmu_match == ~0u) {
+		say("vayu-venus: 1: FAILED: no match register left\n");
 		return false;
 	}
-	g_smmu_second = ml_io_map(APPS_SMMU_PHYS + page, 0x1000);
-	g_smmu_context = ml_io_map(APPS_SMMU_PHYS + (uint64_t)(pages + g_smmu_context_n) * page, 0x1000);
-	if (g_smmu_second == 0 || g_smmu_context == 0) {
-		say("vayu-venus: 1: FAILED: match register %u and context %u cannot be mapped\n",
-		    g_smmu_match, g_smmu_context_n);
+	if (g_smmu_second == 0) {
+		g_smmu_second = ml_io_map(APPS_SMMU_PHYS + page, 0x1000);
+	}
+	if (g_smmu_second == 0) {
+		say("vayu-venus: 1: FAILED: SMMU global-1 page cannot be mapped for match register %u\n",
+		    g_smmu_match);
+		g_smmu_match = ~0u;
 		return false;
 	}
-	g_smmu_old_sctlr = rd(g_smmu_context + SMMU_CB_SCTLR);
+	for (g_smmu_context_n = 0; g_smmu_context_n < contexts; g_smmu_context_n++) {
+		vm_offset_t cb_va;
+		uint32_t cb_sctlr;
+
+		if (used[g_smmu_context_n]) {
+			continue;
+		}
+		cb_va = ml_io_map(APPS_SMMU_PHYS + (uint64_t)(pages + g_smmu_context_n) * page, 0x1000);
+		if (cb_va == 0) {
+			say("vayu-venus: 1: FAILED: match register %u and context %u cannot be mapped\n",
+			    g_smmu_match, g_smmu_context_n);
+			g_smmu_match = ~0u;
+			return false;
+		}
+		cb_sctlr = rd(cb_va + SMMU_CB_SCTLR);
+		if ((cb_sctlr & 1u) != 0) {
+			say("vayu-venus: 1: smmu: unreferenced context %u is already on (sctlr %#x); trying the next\n",
+			    g_smmu_context_n, cb_sctlr);
+			ml_io_unmap(cb_va, 0x1000);
+			continue;
+		}
+		g_smmu_context = cb_va;
+		g_smmu_old_sctlr = cb_sctlr;
+		break;
+	}
+	if (g_smmu_context == 0 || g_smmu_context_n >= contexts) {
+		say("vayu-venus: 1: FAILED: no free disabled context left (match register %u)\n", g_smmu_match);
+		g_smmu_match = ~0u;
+		return false;
+	}
 	say("vayu-venus: 1: smmu: free: match register %u (smr %#x, s2cr %#x), context %u at %#lx (sctlr %#x)\n",
 	    g_smmu_match, g_smmu_old_smr, g_smmu_old_s2cr, g_smmu_context_n,
 	    (unsigned long)(APPS_SMMU_PHYS + (pages + g_smmu_context_n) * page), g_smmu_old_sctlr);
-	if ((g_smmu_old_sctlr & 1) != 0) {
-		say("vayu-venus: 1: FAILED: context %u is on although no stream uses it: somebody's, left alone\n",
-		    g_smmu_context_n);
-		return false;
-	}
 	return true;
 }
 
+/* F44_02_X8796_SMMU_UP */
 /*
- * The queues' and (M2) the buffer pool's physical pages at VENUS_IOVA behind a stage-1 context
- * of ours: context first, then the match register, exactly vayu_camera.c's order
- * (vayu_camera.c:2403-2521). The two blocks are contiguous in IOVA space -- the pool starts
- * at VENUS_IOVA + VENUS_SHARED_BYTES, a 2 MB boundary -- but not in physical memory.
+ * The 3 MiB HFI block (0x25800000..0x25afffff) and (M2) the buffer pool (0x25b00000+)
+ * mapped at 4 KiB L3 granularity behind a stage-1 context of ours: context first, then
+ * the match register. Notice 0x25b00000 starts at L2 slot 301, L3 index 256 (1 MiB boundary).
  */
 static bool
 smmu_up(vm_offset_t base, uint64_t bytes, vm_offset_t pool, uint64_t pool_bytes)
 {
-	uint64_t *root, *second, *third, table_root, total = bytes + pool_bytes;
-	uint32_t thirds = (uint32_t)((total + 0x1fffff) >> 21), pages = (uint32_t)(total >> 12);
+	uint64_t *root, *second, *third, table_pa, table_root, total = bytes + pool_bytes;
+	uint32_t l2_start = (uint32_t)((VENUS_IOVA >> 21) & 0x1ffu);
+	uint32_t thirds = (uint32_t)((total + 0x1fffffULL) >> 21), pages = (uint32_t)(total >> 12);
 	uint32_t shared_pages = (uint32_t)(bytes >> 12);
-	uint32_t value, sees = 1u << 31 | (uint32_t)VENUS_SID_MASK << 16 | VENUS_SID;
+	uint32_t value, sees = 0;
 
 	if (bytes == 0 || base == 0 || (bytes & 0xfff) != 0 ||
-	    (pool_bytes != 0 && (pool == 0 || (pool_bytes & 0xfff) != 0))) {
-		say("vayu-venus: 1: FAILED: no queue memory to map\n");
+	    (pool_bytes != 0 && (pool == 0 || (pool_bytes & 0xfff) != 0)) ||
+	    total < bytes || l2_start + thirds > 512u) {
+		say("vayu-venus: 1: FAILED: invalid queue/pool geometry to map (%llu + %llu bytes)\n",
+		    (unsigned long long)bytes, (unsigned long long)pool_bytes);
 		return false;
 	}
 	lck_mtx_lock(&hakios_smmu_lock);
 	if (!smmu_find()) {
+		lck_mtx_unlock(&hakios_smmu_lock);
+		return false;
+	}
+	/* Compute SMR AFTER smmu_find() initializes g_smmu_sid/g_smmu_sid_mask; guard SM8150 HYP denylist. */
+	sees = (1u << 31) | ((g_smmu_sid_mask & 0x7fffu) << 16) | (g_smmu_sid & 0x7fffu);
+	if (g_smmu_sid == 0 || (g_smmu_sid & ~0x7fffu) != 0 || (g_smmu_sid_mask & ~0x7fffu) != 0 ||
+	    (sees & 0x80007fffu) == 0x80000000u || (sees & 0x80007fffu) == 0x800002e0u) {
+		say("vayu-venus: 1: FAILED: refusing invalid/HYP-denylisted SMR %#x (sid %#x mask %#x)\n",
+		    sees, g_smmu_sid, g_smmu_sid_mask);
+		ml_io_unmap(g_smmu_context, 0x1000);
+		g_smmu_context = 0;
+		g_smmu_match = ~0u;
 		lck_mtx_unlock(&hakios_smmu_lock);
 		return false;
 	}
@@ -1314,6 +1535,21 @@ smmu_up(vm_offset_t base, uint64_t bytes, vm_offset_t pool, uint64_t pool_bytes)
 	if (kmem_alloc(kernel_map, &g_smmu_tables, (vm_size_t)g_smmu_tables_bytes,
 	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		say("vayu-venus: 1: FAILED: no memory for the SMMU page tables\n");
+		ml_io_unmap(g_smmu_context, 0x1000);
+		g_smmu_context = 0;
+		g_smmu_match = ~0u;
+		lck_mtx_unlock(&hakios_smmu_lock);
+		return false;
+	}
+	table_pa = kvtophys(g_smmu_tables);
+	if (table_pa == 0 || (table_pa & 0x0000fffffffff000ULL) != table_pa) {
+		say("vayu-venus: 1: FAILED: SMMU table root PA %#llx is invalid\n", (unsigned long long)table_pa);
+		kmem_free(kernel_map, g_smmu_tables, (vm_size_t)g_smmu_tables_bytes);
+		g_smmu_tables = 0;
+		g_smmu_tables_bytes = 0;
+		ml_io_unmap(g_smmu_context, 0x1000);
+		g_smmu_context = 0;
+		g_smmu_match = ~0u;
 		lck_mtx_unlock(&hakios_smmu_lock);
 		return false;
 	}
@@ -1323,25 +1559,38 @@ smmu_up(vm_offset_t base, uint64_t bytes, vm_offset_t pool, uint64_t pool_bytes)
 	for (uint32_t t = 0; t < thirds; t++) {
 		third = (uint64_t *)(g_smmu_tables + (2 + t) * 4096);
 
-		second[((VENUS_IOVA >> 21) & 0x1ff) + t] = kvtophys((vm_offset_t)third) | 3;
+		second[l2_start + t] = kvtophys((vm_offset_t)third) | 3;
 		for (uint32_t p = 0; p < 512 && t * 512 + p < pages; p++) {
 			uint32_t index = t * 512 + p;
 			vm_offset_t phys = index < shared_pages ? base + 4096ull * index :
 			                   pool + 4096ull * (index - shared_pages);
+			uint64_t page_pa = kvtophys(phys);
 
-			third[p] = kvtophys(phys) | VENUS_PTE;
+			if (page_pa == 0 || (page_pa & 0x0000fffffffff000ULL) != page_pa) {
+				say("vayu-venus: 1: FAILED: SMMU L3 page %u PA %#llx is invalid\n",
+				    index, (unsigned long long)page_pa);
+				kmem_free(kernel_map, g_smmu_tables, (vm_size_t)g_smmu_tables_bytes);
+				g_smmu_tables = 0;
+				g_smmu_tables_bytes = 0;
+				ml_io_unmap(g_smmu_context, 0x1000);
+				g_smmu_context = 0;
+				g_smmu_match = ~0u;
+				lck_mtx_unlock(&hakios_smmu_lock);
+				return false;
+			}
+			third[p] = page_pa | VENUS_PTE;
 		}
 	}
 	for (vm_offset_t line = g_smmu_tables; line < g_smmu_tables + (2 + thirds) * 4096; line += 64) {
-		__asm__ volatile ("dc civac, %0" : : "r" (line));
+		__asm__ volatile ("dc civac, %0" : : "r" (line) : "memory");
 	}
-	__asm__ volatile ("dsb sy");
-	table_root = kvtophys(g_smmu_tables) | (uint64_t)g_smmu_context_n << 48;
-	say("vayu-venus: 1: smmu: context %u gets our tables for %llu KB at %#llx%s; match register %u sends "
-	    "streams %#x/%#x through it\n", g_smmu_context_n, (unsigned long long)(total >> 10),
-	    (unsigned long long)VENUS_IOVA,
-	    pool_bytes != 0 ? " and the buffer pool after them" : "",
-	    g_smmu_match, VENUS_SID, VENUS_SID_MASK);
+	__asm__ volatile ("dsb sy" : : : "memory");
+	table_root = table_pa | (uint64_t)g_smmu_context_n << 48;
+	say("vayu-venus: 1: smmu: context %u gets our tables for %llu KB (%u L3 tables) at %#llx%s; "
+	    "match register %u sends streams %#x/%#x through it\n", g_smmu_context_n,
+	    (unsigned long long)(total >> 10), thirds, (unsigned long long)VENUS_IOVA,
+	    pool_bytes != 0 ? " and the buffer pool at 0x25b00000" : "",
+	    g_smmu_match, g_smmu_sid, g_smmu_sid_mask);
 	if (!put(g_smmu_context, "smmu sctlr", SMMU_CB_SCTLR, 0, ~0u) ||
 	    !put(g_smmu_second, "smmu cba2r", SMMU_CBA2R(g_smmu_context_n), SMMU_CBA2R_64_BIT, ~0u) ||
 	    !put(g_smmu_second, "smmu cbar", SMMU_CBAR(g_smmu_context_n), SMMU_CBAR_STAGE_1, 0x30000) ||
@@ -1385,9 +1634,10 @@ smmu_up(vm_offset_t base, uint64_t bytes, vm_offset_t pool, uint64_t pool_bytes)
 		lck_mtx_unlock(&hakios_smmu_lock);
 		return false;
 	}
+	__asm__ volatile ("dsb sy" : : : "memory");
 	lck_mtx_unlock(&hakios_smmu_lock);
 	say("vayu-venus: 1: smmu: streams %#x/%#x go through context %u with our page tables\n",
-	    VENUS_SID, VENUS_SID_MASK, g_smmu_context_n);
+	    g_smmu_sid, g_smmu_sid_mask, g_smmu_context_n);
 	return true;
 }
 
@@ -1475,28 +1725,149 @@ smmu_down_quiesce(void)
 	g_smmu_match = ~0u;
 }
 
-/* ---- the HFI shared memory ------------------------------------------------------------------------ */
+/* ---- the HFI shared memory (R44-01 exact 3 MiB SM8150 layout + R44-08 cache-sync) ---------------- */
+/* F44_02_X8796_HFI_LAYOUT_AND_SYNC */
 
-#define VENUS_SFR_OFF           0
-#define VENUS_SFR_BYTES         0x1000
-#define VENUS_TABLE_OFF         0x1000
+#define VENUS_DMA_LINE          64u
+#define VENUS_TABLE_OFF         0
 /* The table and the queue headers are sys/vayu_venus_hfi.h's, so the host test checks these bytes. */
-#define VENUS_TABLE_BYTES       VAYU_HFI_TABLE_BYTES
-#define VENUS_QHDR_OFF          VAYU_HFI_QHDR_OFFSET  /* sizeof(struct hfi_queue_table_header) */
-#define VENUS_QHDR_BYTES        VAYU_HFI_QHDR_BYTES   /* sizeof(struct hfi_queue_header) */
-#define VENUS_QUEUE_COUNT       VAYU_HFI_IFACEQ_NUM
-#define VENUS_QUEUE_BYTES       VAYU_HFI_QUEUE_BYTES  /* 1024 * 50 * 16, hfi_venus.c:36-44 */
-#define VENUS_QUEUES_OFF        (VENUS_TABLE_OFF + VENUS_TABLE_BYTES)
-#define VENUS_SHARED_BYTES      0x2600000       /* ALIGN(4K + table + 3 rings + 4K, 1M), hfi_venus.c:88-94 */
-#define VENUS_POOL_IOVA         (VENUS_IOVA + VENUS_SHARED_BYTES)       /* 0x27e00000 */
+#define VENUS_TABLE_BYTES       VAYU_HFI_TABLE_BYTES          /* 0xc0 */
+#define VENUS_QHDR_OFF          VAYU_HFI_QHDR_OFFSET          /* 0x18 */
+#define VENUS_QHDR_BYTES        VAYU_HFI_QHDR_BYTES           /* 0x38 */
+#define VENUS_QUEUE_COUNT       VAYU_HFI_IFACEQ_NUM           /* 3 */
+#define VENUS_QUEUE_BYTES       VAYU_HFI_QUEUE_BYTES          /* 0xc8000 = 1024 * 50 * 16 */
+#define VENUS_QUEUES_OFF        (VENUS_TABLE_OFF + VENUS_TABLE_BYTES) /* 0xc0 */
+#define VENUS_QUEUE_AREA_BYTES  ((VENUS_QUEUES_OFF + VENUS_QUEUE_COUNT * VENUS_QUEUE_BYTES + 0xfffu) & ~0xfffu) /* 0x259000 */
+#define VENUS_SFR_OFF           VENUS_QUEUE_AREA_BYTES        /* 0x259000 */
+#define VENUS_SFR_BYTES         0x1000
+#define VENUS_QDSS_OFF          (VENUS_SFR_OFF + VENUS_SFR_BYTES) /* 0x25a000 */
+#define VENUS_QDSS_BYTES        0x1000
+/* Exact Linux hfi_venus.c SHARED_QSIZE = ALIGN(0x259000 + 0x1000 + 0x1000, 0x100000) = 0x300000 (3 MiB). */
+#define VENUS_SHARED_BYTES      0x300000
+#define VENUS_POOL_IOVA         (VENUS_IOVA + VENUS_SHARED_BYTES) /* 0x25b00000 */
 
-/* The one block must hold what the firmware is told it holds. */
-#if VENUS_SHARED_BYTES < (VENUS_SFR_BYTES + VENUS_TABLE_BYTES + VENUS_QUEUE_COUNT * VENUS_QUEUE_BYTES)
-#error "the HFI shared block is smaller than the SFR, table and queues"
+#if VENUS_SHARED_BYTES < (VENUS_QDSS_OFF + VENUS_QDSS_BYTES)
+#error "the HFI shared block is smaller than the table, queues, SFR and QDSS"
 #endif
-#if VENUS_POOL_IOVA != 0x27e00000ull
-#error "M2's buffers are expected at 0x27e00000, right after the HFI block"
+#if VENUS_POOL_IOVA != 0x25b00000ull
+#error "M2's buffers are expected at 0x25b00000, right after the 3 MiB HFI block"
 #endif
+
+static void
+cache_clean(vm_offset_t address, uint64_t bytes)
+{
+	for (vm_offset_t line = address & ~(vm_offset_t)(VENUS_DMA_LINE - 1u);
+	    line < address + bytes; line += VENUS_DMA_LINE) {
+		__asm__ volatile ("dc civac, %0" : : "r" (line) : "memory");
+	}
+	__asm__ volatile ("dsb sy" : : : "memory");
+}
+
+static void
+cache_invalidate(vm_offset_t address, uint64_t bytes)
+{
+	for (vm_offset_t line = address & ~(vm_offset_t)(VENUS_DMA_LINE - 1u);
+	    line < address + bytes; line += VENUS_DMA_LINE) {
+		__asm__ volatile ("dc ivac, %0" : : "r" (line) : "memory");
+	}
+	__asm__ volatile ("dsb sy" : : : "memory");
+}
+
+static uint32_t
+venus_line_start(uint32_t offset)
+{
+	return offset & ~(VENUS_DMA_LINE - 1u);
+}
+
+static uint32_t
+venus_line_end(uint32_t offset, uint64_t bytes)
+{
+	uint64_t end = ((uint64_t)offset + bytes + (VENUS_DMA_LINE - 1u)) & ~(uint64_t)(VENUS_DMA_LINE - 1u);
+
+	return (uint32_t)end;
+}
+
+/*
+ * Explicit HFI DMA cache-sync helpers (R44-08): on XNU-8796 (XNU_MONITOR=0, __ARM_PTE_PHYSMAP__=0),
+ * the physical aperture maps RAM with WB L2 blocks, so default mode uses pure WB kmem_alloc_contig()
+ * with explicit 64-byte-line maintenance (zero WB/NC alias hazard). When diagnostic vayu_venus_wcomb=1
+ * is explicitly set, g_shared is mapped WCOMB and barriers alone order accesses.
+ */
+static bool
+shared_for_device(uint32_t offset, uint64_t bytes)
+{
+	uint32_t start, end;
+
+	if (g_shared == 0 || g_shared_kva == 0 || bytes == 0 ||
+	    (uint64_t)offset > g_shared_bytes || bytes > g_shared_bytes - offset) {
+		return false;
+	}
+	start = venus_line_start(offset);
+	end = venus_line_end(offset, bytes);
+	if ((uint64_t)end > g_shared_bytes || end <= start) {
+		return false;
+	}
+	if (g_shared_is_wcomb) {
+		__asm__ volatile ("dmb sy" : : : "memory");
+		return true;
+	}
+	cache_clean(g_shared_kva + start, end - start);
+	return true;
+}
+
+static bool
+shared_for_cpu(uint32_t offset, uint64_t bytes)
+{
+	uint32_t start, end;
+
+	if (g_shared == 0 || g_shared_kva == 0 || bytes == 0 ||
+	    (uint64_t)offset > g_shared_bytes || bytes > g_shared_bytes - offset) {
+		return false;
+	}
+	start = venus_line_start(offset);
+	end = venus_line_end(offset, bytes);
+	if ((uint64_t)end > g_shared_bytes || end <= start) {
+		return false;
+	}
+	if (g_shared_is_wcomb) {
+		__asm__ volatile ("dmb sy" : : : "memory");
+		return true;
+	}
+	cache_invalidate(g_shared_kva + start, end - start);
+	return true;
+}
+
+static bool
+table_for_device(void)
+{
+	return shared_for_device(VENUS_TABLE_OFF, VENUS_TABLE_BYTES);
+}
+
+static bool
+table_for_cpu(void)
+{
+	return shared_for_cpu(VENUS_TABLE_OFF, VENUS_TABLE_BYTES);
+}
+
+static bool
+cache_line_ok(void)
+{
+	uint64_t ctr = __builtin_arm_rsr64("CTR_EL0");
+	uint32_t dline = 4u << ((ctr >> 16) & 0xfu);
+	uint32_t cwg = (uint32_t)((ctr >> 24) & 0xfu);
+
+	if (dline != VENUS_DMA_LINE || (cwg != 0 && (4u << cwg) > VENUS_DMA_LINE)) {
+		say("vayu-venus: 1: FAILED: CTR_EL0 %#llx: %u-byte cache line, CWG %u (expected %u)\n",
+		    (unsigned long long)ctr, dline, cwg ? 4u << cwg : 0u, VENUS_DMA_LINE);
+		return false;
+	}
+	if ((VENUS_TABLE_OFF % VENUS_DMA_LINE) != 0 || (VENUS_TABLE_BYTES % VENUS_DMA_LINE) != 0 ||
+	    (VENUS_QUEUES_OFF % VENUS_DMA_LINE) != 0 || (VENUS_SFR_OFF % VENUS_DMA_LINE) != 0) {
+		say("vayu-venus: 1: FAILED: HFI table/queues/SFR not 64-byte cache-line aligned\n");
+		return false;
+	}
+	return true;
+}
 
 static volatile uint32_t *
 shared32(uint32_t offset)
@@ -1517,15 +1888,18 @@ queue_data_off(unsigned index)
 }
 
 /*
- * The one contiguous block: SFR (4 KB), the table (0xc0), the three rings.  It is kmem_alloc_contig()'d
- * (the SMMU needs physical pages), written through a VM_WIMG_WCOMB alias, and the cached alias is
- * cleaned after the allocation so no stale line can ever be written back over the firmware's queue.
+ * Exact 3 MiB contiguous HFI shared block: table (0x0..0xbf), 3 rings (0xc0..0x2580bf),
+ * SFR (0x259000..0x259fff), QDSS (0x25a000..0x25afff). Default mode uses pure WB memory
+ * with explicit 64-byte-line cache sync (no WB/NC alias against XNU-8796 L2 physmap).
  */
 static bool
 queues_alloc(void)
 {
 	volatile uint32_t *table;
 
+	if (!cache_line_ok()) {
+		return false;
+	}
 	if (kmem_alloc_contig(kernel_map, &g_shared_kva, VENUS_SHARED_BYTES, PAGE_MASK, 0, 0,
 	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		say("vayu-venus: 1: FAILED: no %u KB of contiguous memory for the HFI queues\n",
@@ -1533,22 +1907,26 @@ queues_alloc(void)
 		g_shared_kva = 0;
 		return false;
 	}
-	for (vm_offset_t line = g_shared_kva; line < g_shared_kva + VENUS_SHARED_BYTES; line += 64) {
-		__asm__ volatile ("dc civac, %0" : : "r" (line));
-	}
-	__asm__ volatile ("dsb sy");
-	g_shared = ml_io_map_unmappable(kvtophys(g_shared_kva), VENUS_SHARED_BYTES, VM_WIMG_WCOMB);
-	if (g_shared == 0) {
-		say("vayu-venus: 1: FAILED: the HFI queues cannot be mapped uncached\n");
-		kmem_free(kernel_map, g_shared_kva, VENUS_SHARED_BYTES);
-		g_shared_kva = 0;
-		return false;
+	cache_clean(g_shared_kva, VENUS_SHARED_BYTES);
+	if (g_wcomb != 0) {
+		g_shared = ml_io_map_unmappable(kvtophys(g_shared_kva), VENUS_SHARED_BYTES, VM_WIMG_WCOMB);
+		if (g_shared == 0) {
+			say("vayu-venus: 1: FAILED: the HFI queues cannot be mapped WCOMB\n");
+			kmem_free(kernel_map, g_shared_kva, VENUS_SHARED_BYTES);
+			g_shared_kva = 0;
+			return false;
+		}
+		g_shared_is_wcomb = true;
+		say("vayu-venus: 1: HFI queues: diagnostic vayu_venus_wcomb=1 active (WCOMB alias over L2 WB physmap)\n");
+	} else {
+		g_shared = g_shared_kva;
+		g_shared_is_wcomb = false;
 	}
 	g_shared_bytes = VENUS_SHARED_BYTES;
 	g_table_iova = (uint32_t)VENUS_IOVA + VENUS_TABLE_OFF;
 	g_sfr_iova = (uint32_t)VENUS_IOVA + VENUS_SFR_OFF;
 
-	/* the SFR: buf_size, then the firmware's text, hfi_cmds.h:243-246 */
+	/* the SFR at 0x259000 (IOVA 0x25a59000): buf_size, then the firmware's text */
 	shared32(VENUS_SFR_OFF)[0] = VENUS_SFR_BYTES;
 
 	table = shared32(VENUS_TABLE_OFF);
@@ -1559,20 +1937,35 @@ queues_alloc(void)
 		    (uint32_t)VENUS_IOVA + queue_data_off(i));
 	}
 	__asm__ volatile ("dmb sy" : : : "memory");
+	if (!shared_for_device(VENUS_TABLE_OFF, VENUS_TABLE_BYTES) ||
+	    !shared_for_device(VENUS_SFR_OFF, VENUS_SFR_BYTES)) {
+		say("vayu-venus: 1: FAILED: HFI table/SFR cache sync failed\n");
+		if (g_shared_is_wcomb && g_shared != 0) {
+			ml_io_unmap(g_shared, g_shared_bytes);
+		}
+		g_shared = 0;
+		g_shared_is_wcomb = false;
+		kmem_free(kernel_map, g_shared_kva, g_shared_bytes);
+		g_shared_kva = 0;
+		g_shared_bytes = 0;
+		return false;
+	}
 	g_queues_ready = true;
-	say("vayu-venus: 1: HFI queues: %u KB of contiguous memory, phys %#llx, IOVA %#llx, table %#x, SFR %#x, "
-	    "%u rings of %u KB\n", VENUS_SHARED_BYTES >> 10, (unsigned long long)kvtophys(g_shared_kva),
-	    (unsigned long long)VENUS_IOVA, g_table_iova, g_sfr_iova, VENUS_QUEUE_COUNT, VENUS_QUEUE_BYTES >> 10);
+	say("vayu-venus: 1: HFI queues: %u KB contiguous, phys %#llx, IOVA %#llx, table %#x, SFR %#x, "
+	    "%u rings of %u KB (%s)\n", VENUS_SHARED_BYTES >> 10, (unsigned long long)kvtophys(g_shared_kva),
+	    (unsigned long long)VENUS_IOVA, g_table_iova, g_sfr_iova, VENUS_QUEUE_COUNT, VENUS_QUEUE_BYTES >> 10,
+	    g_shared_is_wcomb ? "WCOMB diagnostic" : "WB + explicit 64B cache sync");
 	return true;
 }
 
 static void
 queues_free(void)
 {
-	if (g_shared != 0) {
+	if (g_shared_is_wcomb && g_shared != 0) {
 		ml_io_unmap(g_shared, g_shared_bytes);
-		g_shared = 0;
 	}
+	g_shared = 0;
+	g_shared_is_wcomb = false;
 	if (g_shared_kva != 0) {
 		kmem_free(kernel_map, g_shared_kva, g_shared_bytes);
 		g_shared_kva = 0;
@@ -1581,25 +1974,7 @@ queues_free(void)
 	g_queues_ready = false;
 }
 
-/* ---- M2/M3's buffer pool, right after the HFI block in the same SMMU context ---------------------- */
-
-static void
-cache_clean(vm_offset_t address, uint64_t bytes)
-{
-	for (vm_offset_t line = address & ~(vm_offset_t)63; line < address + bytes; line += 64) {
-		__asm__ volatile ("dc civac, %0" : : "r" (line) : "memory");
-	}
-	__asm__ volatile ("dsb sy" : : : "memory");
-}
-
-static void
-cache_invalidate(vm_offset_t address, uint64_t bytes)
-{
-	for (vm_offset_t line = address & ~(vm_offset_t)63; line < address + bytes; line += 64) {
-		__asm__ volatile ("dc ivac, %0" : : "r" (line) : "memory");
-	}
-	__asm__ volatile ("dsb sy" : : : "memory");
-}
+/* ---- M2/M3's buffer pool, right after the 3 MiB HFI block in the same SMMU context ---------------- */
 
 /*
  * 64 MB first, then 48 and 32: a 1080p NV12 frame is 3 MB, and the firmware's own scratch and
@@ -1722,11 +2097,12 @@ hfi_irq_ack(void)
 	wr(venus_va + WRAPPER_BASE + WRAPPER_INTR_CLEAR, status);
 }
 
+/* F44_02_X8796_HFI_SYNC_AND_SFR */
 static bool
 hfi_write(const void *packet, uint32_t size, bool sync)
 {
 	const uint32_t *src = packet;
-	volatile uint32_t *qhdr = shared32(queue_header_off(0));
+	volatile uint32_t *qhdr;
 	uint32_t base = queue_data_off(0), dwords = size >> 2;
 	uint32_t rd_idx, wr_idx, qsize, empty, first;
 
@@ -1734,6 +2110,12 @@ hfi_write(const void *packet, uint32_t size, bool sync)
 		say("vayu-venus: 1: HFI: a packet of %u bytes is not sent\n", size);
 		return false;
 	}
+	if (!table_for_cpu()) {
+		say("vayu-venus: 1: HFI: the queue table cannot be synced for CPU read\n");
+		return false;
+	}
+	__asm__ volatile ("dmb sy" : : : "memory");
+	qhdr = shared32(queue_header_off(0));
 	rd_idx = qhdr[12];
 	wr_idx = qhdr[13];
 	qsize = qhdr[3];
@@ -1746,6 +2128,7 @@ hfi_write(const void *packet, uint32_t size, bool sync)
 	empty = vayu_hfi_ring_free(qsize, rd_idx, wr_idx);
 	if (empty <= dwords) {
 		qhdr[9] = 1;                    /* tx_req: it is full */
+		(void)table_for_device();
 		say("vayu-venus: 1: HFI: the command queue is full (%u free, %u wanted)\n", empty, dwords);
 		return false;
 	}
@@ -1761,11 +2144,20 @@ hfi_write(const void *packet, uint32_t size, bool sync)
 		*(volatile uint32_t *)(g_shared + base + ((i - first) << 2)) = src[i];
 	}
 	__asm__ volatile ("dmb sy" : : : "memory");
+	if (!shared_for_device(base + (wr_idx << 2), (uint64_t)first << 2) ||
+	    (dwords > first && !shared_for_device(base, (uint64_t)(dwords - first) << 2))) {
+		say("vayu-venus: 1: HFI: command ring cache sync failed\n");
+		return false;
+	}
 	qhdr[13] = vayu_hfi_ring_advance(qsize, wr_idx, dwords);
 	if (sync) {
 		shared32(queue_header_off(1))[8] = 1;   /* the message queue's rx_req */
 	}
 	__asm__ volatile ("dmb sy" : : : "memory");
+	if (!table_for_device()) {
+		say("vayu-venus: 1: HFI: queue table cache sync failed\n");
+		return false;
+	}
 	hfi_doorbell();
 	return true;
 }
@@ -1774,14 +2166,17 @@ hfi_write(const void *packet, uint32_t size, bool sync)
 static uint32_t
 hfi_read(void *packet, uint32_t max)
 {
-	volatile uint32_t *qhdr = shared32(queue_header_off(1));
+	volatile uint32_t *qhdr;
 	uint32_t base = queue_data_off(1);
 	uint32_t *to = packet;
 	uint32_t rd_idx, wr_idx, qsize, dwords, first;
+	bool need_doorbell;
 
-	if (!g_queues_ready) {
+	if (!g_queues_ready || !table_for_cpu()) {
 		return 0;
 	}
+	__asm__ volatile ("dmb sy" : : : "memory");
+	qhdr = shared32(queue_header_off(1));
 	rd_idx = qhdr[12];
 	wr_idx = qhdr[13];
 	qsize = qhdr[3];
@@ -1793,18 +2188,27 @@ hfi_read(void *packet, uint32_t max)
 		    rd_idx, wr_idx, qsize);
 		return 0;
 	}
+	if (!shared_for_cpu(base + (rd_idx << 2), sizeof(uint32_t))) {
+		return 0;
+	}
 	__asm__ volatile ("dmb sy" : : : "memory");
 	dwords = *(volatile uint32_t *)(g_shared + base + (rd_idx << 2)) >> 2;
 	if (dwords < 2 || dwords > VAYU_HFI_MESSAGE_MAX / 4 || dwords > max / 4) {
 		say("vayu-venus: 1: HFI: a bad message (dwords %u, read %u, size %u): the queue is dropped\n",
 		    dwords, rd_idx, qsize);
 		qhdr[12] = wr_idx;
+		(void)table_for_device();
 		return 0;
 	}
 	first = qsize - rd_idx;
 	if (first > dwords) {
 		first = dwords;
 	}
+	if (!shared_for_cpu(base + (rd_idx << 2), (uint64_t)first << 2) ||
+	    (dwords > first && !shared_for_cpu(base, (uint64_t)(dwords - first) << 2))) {
+		return 0;
+	}
+	__asm__ volatile ("dmb sy" : : : "memory");
 	for (uint32_t i = 0; i < first; i++) {
 		to[i] = *(volatile uint32_t *)(g_shared + base + ((rd_idx + i) << 2));
 	}
@@ -1815,11 +2219,15 @@ hfi_read(void *packet, uint32_t max)
 	qhdr[12] = vayu_hfi_ring_advance(qsize, rd_idx, dwords);
 	/* The firmware is asked for another interrupt only when the queue is empty (hfi_venus.c:288-303). */
 	qhdr[8] = qhdr[12] == qhdr[13] ? 1u : 0u;
-	if (qhdr[9] != 0) {             /* the firmware asked for the queue to be read */
+	need_doorbell = (qhdr[9] != 0);
+	if (need_doorbell) {            /* the firmware asked for the queue to be read */
 		qhdr[9] = 0;
-		hfi_doorbell();
 	}
 	__asm__ volatile ("dmb sy" : : : "memory");
+	(void)table_for_device();
+	if (need_doorbell) {
+		hfi_doorbell();
+	}
 	return dwords << 2;
 }
 
@@ -1839,14 +2247,20 @@ printable(char *to, size_t size, const uint8_t *from, uint32_t length)
 	to[i] = 0;
 }
 
-/* The SFR, if the firmware left text there (hfi_venus.c:1034-1052). */
+/* The SFR, if the firmware left text there (hfi_venus.c:1034-1052); cache invalidated + dmb sy BEFORE reading sfr[0]. */
 static void
 show_sfr(void)
 {
-	volatile uint32_t *sfr = shared32(VENUS_SFR_OFF);
-	uint32_t size = sfr[0];
+	volatile uint32_t *sfr;
+	uint32_t size;
 	char text[200];
 
+	if (!shared_for_cpu(VENUS_SFR_OFF, VENUS_SFR_BYTES)) {
+		return;
+	}
+	__asm__ volatile ("dmb sy" : : : "memory");
+	sfr = shared32(VENUS_SFR_OFF);
+	size = sfr[0];
 	if (size < 8 || size > VENUS_SFR_BYTES) {
 		return;
 	}
@@ -2639,23 +3053,50 @@ step_m2(void)
 	return true;
 }
 
+/* F44_02_X8796_VENUS_RUN */
+/* F45_03_X8796_VPU5_VENUS_RUN */
 static bool
 venus_run(void)
 {
 	uint32_t arg0 = 0, version;
+	uint32_t uc_base = g_table_iova;                /* == 0x25800000 (1 MiB-aligned, == CPU_CS_SCIACMDARG2) */
+	uint32_t uc_size = (uint32_t)g_shared_bytes;    /* == 0x300000 (3 MiB, exact Linux SHARED_QSIZE) */
+	bool bounds_ok = (uc_base == (uint32_t)VENUS_IOVA) &&
+	    (uc_size == VENUS_SHARED_BYTES) &&
+	    (g_sfr_iova > uc_base) &&
+	    ((uint64_t)g_sfr_iova + VENUS_SFR_BYTES <= (uint64_t)uc_base + uc_size);
 
-	if (!put(venus_va + CPU_CS_BASE, "UC_REGION_ADDR", UC_REGION_ADDR, g_table_iova, ~0u) ||
-	    !put(venus_va + CPU_CS_BASE, "UC_REGION_SIZE", UC_REGION_SIZE, VENUS_SHARED_BYTES, ~0u) ||
+	say("vayu-venus: 1: vpu5 bounds: %s uc=[%#x..%#x) (%#x), dsp_qtbl=%#x, dsp_uc=[%#x..%#x), "
+	    "sfr=%#x, pool=[%#x..%#x), memprot=%u(%s)\n",
+	    bounds_ok ? "OK" : "MISMATCH",
+	    uc_base, uc_base + uc_size, uc_size,
+	    g_table_iova, uc_base, uc_base + uc_size,
+	    g_sfr_iova,
+	    g_pool_bytes != 0 ? g_pool_iova : 0u,
+	    g_pool_bytes != 0 ? g_pool_iova + (uint32_t)g_pool_bytes : 0u,
+	    g_memprot, g_memprot == 0u ? "off" : (g_memprot_ok ? "ok" : "unconfirmed"));
+	/* Fix #2 (vayu-r-oss clock_config_on_enable_vpu5): clear 0x2010 and 0x2000 after auth_and_reset() & before VIDC_CTRL_INIT. */
+	clock_config_on_enable_vpu5("before VIDC_CTRL_INIT");
+	/* Fix #3 (vayu-r-oss setup_dsp_uc_memmap_vpu5): program DSP QTBL/UC region regs alongside CPU UC regs. */
+	if (!put(venus_va + CPU_CS_BASE, "UC_REGION_ADDR", UC_REGION_ADDR, uc_base, ~0u) ||
+	    !put(venus_va + CPU_CS_BASE, "UC_REGION_SIZE", UC_REGION_SIZE, uc_size, ~0u) ||
 	    !put(venus_va + CPU_CS_BASE, "CPU_CS_SCIACMDARG2", CPU_CS_SCIACMDARG2, g_table_iova, ~0u) ||
 	    !put(venus_va + CPU_CS_BASE, "CPU_CS_SCIACMDARG1", CPU_CS_SCIACMDARG1, 1, ~0u) ||
-	    !put(venus_va + CPU_CS_BASE, "SFR_ADDR", SFR_ADDR, g_sfr_iova, ~0u)) {
+	    !put(venus_va + CPU_CS_BASE, "SFR_ADDR", SFR_ADDR, g_sfr_iova, ~0u) ||
+	    !put(venus_va + CPU_CS_BASE, "HFI_DSP_QTBL_ADDR", HFI_DSP_QTBL_ADDR, g_table_iova, ~0u) ||
+	    !put(venus_va + CPU_CS_BASE, "HFI_DSP_UC_REGION_ADDR", HFI_DSP_UC_REGION_ADDR, uc_base, ~0u) ||
+	    !put(venus_va + CPU_CS_BASE, "HFI_DSP_UC_REGION_SIZE", HFI_DSP_UC_REGION_SIZE, uc_size, ~0u)) {
 		say("vayu-venus: 1: FAILED: the firmware's registers did not take what was written\n");
 		return false;
 	}
-	say("vayu-venus: 1: registers: UC region %#x/%#x, table %#x, SFR %#x (read back); VIDC_CTRL_INIT\n",
-	    g_table_iova, VENUS_SHARED_BYTES, g_table_iova, g_sfr_iova);
+	wr(venus_va + CPU_CS_BASE + CPU_CS_SCIACMDARG0, 0);
+	/* Fix #4 (vayu-r-oss interrupt_init_vpu5): clear ONLY A2HWD|A2HCPU (0x14) from 0x1f6 -> 0x1e2. */
+	interrupt_init_vpu5();
+	say("vayu-venus: 1: registers: UC %#x/%#x, DSP %#x/%#x/%#x, table %#x, SFR %#x (read back); VIDC_CTRL_INIT\n",
+	    uc_base, uc_size, g_table_iova, uc_base, uc_size, g_table_iova, g_sfr_iova);
 	wr(venus_va + CPU_CS_BASE + VIDC_CTRL_INIT, 1);
-	for (unsigned i = 0; i < 100; i++) {
+	__asm__ volatile ("dsb sy" : : : "memory");
+	for (unsigned i = 0; i < 500; i++) {
 		arg0 = rd(venus_va + CPU_CS_BASE + CPU_CS_SCIACMDARG0);
 		if (arg0 != 0) {
 			break;
@@ -2663,22 +3104,32 @@ venus_run(void)
 		IOSleep(1);
 	}
 	if (arg0 == 0 || arg0 == 0xffffffffu) {
-		say("vayu-venus: 1: FAILED: the firmware did not answer VIDC_CTRL_INIT (arg0 %#x after 100 ms: "
+		say("vayu-venus: 1: FAILED: the firmware did not answer VIDC_CTRL_INIT (arg0 %#x after 500 ms: "
 		    "no clock, no power, or nothing behind the bus)\n", arg0);
 		venus_regs_dump("VIDC_CTRL_INIT");
+		show_sfr();
 		return false;
 	}
-	if ((arg0 & 0xfe) == 4) {
-		say("vayu-venus: 1: FAILED: the firmware says the UC region is invalid (arg0 %#x)\n", arg0);
+	if ((arg0 & 0xfe) != 0) {
+		if ((arg0 & 0xfe) == 4) {
+			say("vayu-venus: 1: FAILED: the firmware says the UC region is invalid (arg0 %#x)\n", arg0);
+		} else {
+			say("vayu-venus: 1: FAILED: the firmware reported VIDC_CTRL_INIT error (arg0 %#x)\n", arg0);
+		}
+		venus_regs_dump("VIDC_CTRL_INIT");
+		show_sfr();
 		return false;
 	}
 	version = rd(venus_va + WRAPPER_BASE + WRAPPER_HW_VERSION);
-	say("vayu-venus: 1: the firmware took VIDC_CTRL_INIT (arg0 %#x); wrapper version %u.%u.%u%s; "
-	    "cpu status %#x%s\n", arg0,
-	    (version >> 28) & 0xf, (version >> 16) & 0xfff, version & 0xffff,
-	    version == 0xffffffffu ? " (ALL ONES: the block may not be powered)" : "",
+	say("vayu-venus: 1: the firmware took VIDC_CTRL_INIT (arg0 %#x); wrapper version %u.%u.%u (%#x%s); "
+	    "cpu status %#x%s, cgc_dis %#x, clk_cfg %#x, intr_mask %#x\n", arg0,
+	    (version >> 28) & 0xf, (version >> 16) & 0xfff, version & 0xffff, version,
+	    version == 0xffffffffu ? ", ALL ONES" : (version == VENUS_VPU5_HW_VERSION ? ", VPU5" : ""),
 	    rd(venus_va + WRAPPER_BASE + WRAPPER_CPU_STATUS),
-	    (rd(venus_va + WRAPPER_BASE + WRAPPER_CPU_STATUS) & WRAPPER_CPU_STATUS_WFI) != 0 ? " (WFI)" : "");
+	    (rd(venus_va + WRAPPER_BASE + WRAPPER_CPU_STATUS) & WRAPPER_CPU_STATUS_WFI) != 0 ? " (WFI)" : "",
+	    rd(venus_va + WRAPPER_BASE + WRAPPER_CPU_CGC_DIS),
+	    rd(venus_va + WRAPPER_BASE + WRAPPER_CPU_CLOCK_CONFIG),
+	    rd(venus_va + WRAPPER_BASE + WRAPPER_INTR_MASK));
 	return true;
 }
 
@@ -2709,21 +3160,18 @@ venus_scm(uint64_t convention, uint64_t command, uint64_t arguments, uint64_t fi
 }
 
 /*
- * TrustZone's MEM_PROTECT_VIDEO_VAR: the ranges the video firmware may keep for content
- * protection, given once before it is authenticated (mainline venus firmware.c calls
- * qcom_scm_mem_protect_video_var() from venus_boot(), with the SoC's cp_* table).  The port
- * does not need it for a non-secure session, which is all M2/M3 opens, so it is behind
- * vayu_venus_memprot and its failure never stops the boot -- but the answer is logged, because
- * a secure session later would need it.
- *
- * Two namings of the same call are tried: the vendor BSP's SMC service (0x0c, the one this
- * kernel's MEM_PROT_ASSIGN uses, vayu_pas.c:1647-1660) and mainline's QCOM_SCM_SVC_MP 0x04 /
- * 0x0d.  The four values are plain VAL arguments: vayu_scm.c puts the type word in x1, so the
- * layout here is 4 << 0 | 1 << 4 | 1 << 8 | 1 << 12 | 1 << 16.
+ * TrustZone's QCOM_SCM_MP_VIDEO_VAR (official Xiaomi vayu-r-oss SM8150 VPU5):
+ *   QCOM_SCM_SVC_MP = 0x0c, QCOM_SCM_MP_VIDEO_VAR = 0x08 -> SCM_CALL(0x0c, 0x08).
+ *   NOT (0x0c, 0x02) (RESTORE_SEC_CFG -> -5) and NOT (0x04, 0x0d) (-1).
+ *   Qualcomm SCM arginfo encodes 4 plain VAL arguments as 4ull.
+ *   MUST be called AFTER auth_and_reset() with (0, 0x25800000, 0x01000000, 0x24800000).
  */
-#define SCM_FOUR_VALUES          0x11114ull
-#define SCM_MP_VIDEO_VAR_VENDOR  SCM_CALL(0x0c, 0x02)
-#define SCM_MP_VIDEO_VAR_LINUX   SCM_CALL(0x04, 0x0d)
+/* F44_02_X8796_SCM_FOUR_VALUES */
+/* F45_03_X8796_VPU5_MEMPROT */
+#define SCM_FOUR_VALUES          4ull
+#define QCOM_SCM_SVC_MP          0x0cu
+#define QCOM_SCM_MP_VIDEO_VAR    0x08u
+#define SCM_MP_VIDEO_VAR         SCM_CALL(QCOM_SCM_SVC_MP, QCOM_SCM_MP_VIDEO_VAR)
 
 struct venus_memprot_range {
 	const char *name;
@@ -2731,16 +3179,13 @@ struct venus_memprot_range {
 };
 
 /*
- * The SoC's table.  Mainline has no sm8150 entry; the two HFI 4xx parts that carry one -- sdm845
- * v2 (core.c:998-1001) and sc7180 (:1049-1052) -- both say 0x70800000, and the HFI 6xx sc7280
- * (:1173-1176) says 0x25800000.  Every one of them puts the *non-pixel* range at
- * 0x01000000+0x24800000, which ends exactly at the 0x25800000 this port maps the HFI block and
- * the buffer pool behind (VENUS_IOVA): the non-secure side of the map is the same everywhere,
- * only the protected size differs.  So 0x70800000 is asked first, sc7280's second.
+ * Range 2 (default on vayu SM8150 VPU5): CP 0+0x25800000, nonpixel 0x01000000+0x24800000,
+ * matching VENUS_IOVA = 0x25800000 with zero overlap. Range 1 is kept only as a legacy
+ * diagnostic toggle (vayu_venus_memprot=1); 0 skips the call for A/B diagnosis.
  */
 static const struct venus_memprot_range g_memprot_ranges[] = {
-	{ "0x70800000, the HFI 4xx tables (sdm845 v2, sc7180)", 0, 0x70800000, 0x01000000, 0x24800000 },
-	{ "0x25800000, the HFI 6xx sc7280's table", 0, 0x25800000, 0x01000000, 0x24800000 },
+	{ "0x70800000, legacy HFI 4xx (sdm845 v2, sc7180; overlaps 0x25800000!)", 0, 0x70800000, 0x01000000, 0x24800000 },
+	{ "0x25800000, SM8150 VPU5 (official Xiaomi vayu-r-oss)", 0, 0x25800000, 0x01000000, 0x24800000 },
 };
 
 /* The one call with four values (vayu_scm_call() itself takes four; venus_scm()'s callers use three). */
@@ -2756,40 +3201,40 @@ venus_scm4(uint64_t convention, uint64_t command, uint64_t first, uint64_t secon
 static bool
 venus_mem_protect(void)
 {
-	static const struct {
-		uint64_t command;
-		const char *name;
-	} commands[] = {
-		{ SCM_MP_VIDEO_VAR_VENDOR, "svc 0x0c cmd 0x02 (the vendor BSP's service, as MEM_PROT_ASSIGN)" },
-		{ SCM_MP_VIDEO_VAR_LINUX, "svc 0x04 cmd 0x0d (mainline qcom_scm's)" },
-	};
 	const struct venus_memprot_range *range;
+	uint64_t cp_end, nonpixel_end;
 
+	g_memprot_ok = false;
 	if (g_memprot == 0 || g_memprot > sizeof(g_memprot_ranges) / sizeof(g_memprot_ranges[0])) {
+		say("vayu-venus: 1: TrustZone memprot: skipped (vayu_venus_memprot=%u)\n", g_memprot);
 		return true;
 	}
 	range = &g_memprot_ranges[g_memprot - 1];
-	say("vayu-venus: 1: TrustZone memprot: CP %#x+%#x, nonpixel %#x+%#x (%s)\n", range->cp_start,
-	    range->cp_size, range->nonpixel_start, range->nonpixel_size, range->name);
-	for (unsigned c = 0; c < sizeof(commands) / sizeof(commands[0]); c++) {
-		for (unsigned attempt = 0; attempt < 2; attempt++) {
-			uint64_t convention = attempt == 0 ? g_scm_convention : 0;
-			uint64_t answer = ~0ull;
-			int32_t result = venus_scm4(convention, commands[c].command, range->cp_start,
-			    range->cp_size, range->nonpixel_start, range->nonpixel_size, &answer);
+	cp_end = (uint64_t)range->cp_start + (uint64_t)range->cp_size;
+	nonpixel_end = (uint64_t)range->nonpixel_start + (uint64_t)range->nonpixel_size;
+	say("vayu-venus: 1: TrustZone memprot bounds: CP [%#x..%#llx), nonpixel [%#x..%#llx), "
+	    "ns_iova=%#llx (%s)%s\n",
+	    range->cp_start, (unsigned long long)cp_end,
+	    range->nonpixel_start, (unsigned long long)nonpixel_end,
+	    (unsigned long long)VENUS_IOVA, range->name,
+	    cp_end > VENUS_IOVA ? " [WARNING: CP OVERLAPS VENUS_IOVA]" : "");
+	for (unsigned attempt = 0; attempt < 2; attempt++) {
+		uint64_t convention = attempt == 0 ? g_scm_convention : 0;
+		uint64_t answer = ~0ull;
+		int32_t result = venus_scm4(convention, SCM_MP_VIDEO_VAR, range->cp_start,
+		    range->cp_size, range->nonpixel_start, range->nonpixel_size, &answer);
 
-			say("vayu-venus: 1: TrustZone memprot, %s, %s: %d, answer %#llx\n", commands[c].name,
-			    convention == SCM_64 ? "SMC64" : "SMC32", result, answer);
-			if (result == 0 && answer == 0) {
-				return true;
-			}
-			if (result != -1) {     /* a real refusal: the other convention will not help */
-				break;
-			}
+		say("vayu-venus: 1: TrustZone QCOM_SCM_MP_VIDEO_VAR (svc 0x0c cmd 0x08), %s: %d, answer %#llx\n",
+		    convention == SCM_64 ? "SMC64" : "SMC32", result, answer);
+		if (result == 0 && answer == 0) {
+			g_memprot_ok = true;
+			return true;
+		}
+		if (result != -1) {     /* a real refusal: the other convention will not help */
+			break;
 		}
 	}
-	say("vayu-venus: 1: TrustZone did not take the memprot ranges; going on without them: a "
-	    "non-secure session (M2/M3) does not need them, a secure one would\n");
+	say("vayu-venus: 1: TrustZone QCOM_SCM_MP_VIDEO_VAR did not take bounds; continuing for diagnostics\n");
 	return false;
 }
 
@@ -2827,6 +3272,7 @@ firmware_up(void)
 	uint64_t answer = ~0ull;
 	int32_t result;
 
+	g_memprot_ok = false;
 	if (!vayu_pas_supported(&venus)) {
 		say("vayu-venus: 1: FAILED: TrustZone does not answer IS_CALL_AVAILABLE either way\n");
 		return false;
@@ -2835,12 +3281,16 @@ firmware_up(void)
 		say("vayu-venus: 1: FAILED: Venus's image is not loaded\n");
 		return false;
 	}
-	/* Before TrustZone authenticates it: the ranges it may keep (mainline venus_boot()'s order). */
-	(void)venus_mem_protect();
 	if (!auth_and_reset()) {
 		return false;
 	}
 	g_firmware_up = true;
+	/*
+	 * Fix #1 (official Xiaomi vayu-r-oss SM8150 VPU5 ordering): QCOM_SCM_MP_VIDEO_VAR
+	 * (0x0c, 0x08) MUST be called AFTER auth_and_reset() so TrustZone programs the video
+	 * XPU bounds (0, 0x25800000, 0x01000000, 0x24800000) on the running subsystem.
+	 */
+	(void)venus_mem_protect();
 	/* mainline venus_resume(): qcom_scm_set_remote_state(1, 0), its EINVAL ignored (firmware.c:61-67) */
 	result = venus_scm(g_scm_convention, SCM_BOOT_SET_REMOTE_STATE, 2, 1, 0, 0, &answer);
 	say("vayu-venus: 1: TrustZone SET_REMOTE_STATE(1): %d, answer %#llx%s\n", result, answer,
@@ -2941,18 +3391,20 @@ step_m1(void)
 	return true;
 }
 
+/* F45_03_X8796_VPU5_MASK_ON_DOWN */
 static void
 venus_down(void)
 {
 	if (g_power_up && venus_va != 0) {
-		wr(venus_va + WRAPPER_BASE + WRAPPER_INTR_MASK, 0);
+		wr(venus_va + WRAPPER_BASE + WRAPPER_INTR_MASK, VENUS_VPU5_INTR_MASK_RESET);
 		hfi_irq_ack();
 	}
 	firmware_down();
 	smmu_down();
 	queues_free();
 	pool_free();
-	if (videoc_va != 0) {
+	/* F44_02_X8796_MODE4_QUIESCE */
+	if (g_power_started) {
 		venus_power_down();
 	}
 	say("vayu-venus: 1: everything taken down\n");
@@ -2972,7 +3424,7 @@ vayu_venus_quiesce(void)
 	vayu_scm_quiescing();           /* the shutdown below is asked without the shared lock (vayu_scm.c) */
 	loader_log_line("vayu-venus: quiesce: the kernel is on its way back to the loader");
 	if (g_power_up && venus_va != 0) {
-		wr(venus_va + WRAPPER_BASE + WRAPPER_INTR_MASK, 0);
+		wr(venus_va + WRAPPER_BASE + WRAPPER_INTR_MASK, VENUS_VPU5_INTR_MASK_RESET);
 		wr(venus_va + CPU_CS_BASE + CPU_CS_A2HSOFTINTCLR, 1);
 		wr(venus_va + WRAPPER_BASE + WRAPPER_INTR_CLEAR, VENUS_INTR_ALL);
 	}
@@ -2988,48 +3440,109 @@ vayu_venus_quiesce(void)
 		smmu_down_quiesce();
 		loader_log_line("vayu-venus: quiesce: the SMMU's match register and context put back");
 	}
-	if (videoc_va != 0) {
-		if (g_rcg_set) {
-			wr(videoc_va + VIDEOC_IRIS_CFG, g_rcg_old);
-			wr(videoc_va + VIDEOC_IRIS_CMD, rd(videoc_va + VIDEOC_IRIS_CMD) | VIDEOC_CMD_UPDATE);
-			g_rcg_set = false;
-		}
-		if (g_pll0_ours) {
-			wr(videoc_va + VIDEOC_PLL0 + PLL_MODE,
-			    rd(videoc_va + VIDEOC_PLL0 + PLL_MODE) & ~PLL_OUTCTRL);
-			wr(videoc_va + VIDEOC_PLL0 + PLL_USER_CTL,
-			    rd(videoc_va + VIDEOC_PLL0 + PLL_USER_CTL) & ~PLL_OUT_MASK);
-			wr(videoc_va + VIDEOC_PLL0 + PLL_OPMODE, PLL_STANDBY);
-			g_pll0_ours = false;
-		}
-		for (int i = (int)(sizeof(g_cc) / sizeof(g_cc[0])) - 1; i >= 0; i--) {
-			if (*g_cc[i].ours) {
-				wr(videoc_va + g_cc[i].cbcr, rd(videoc_va + g_cc[i].cbcr) & ~1u);
-				*g_cc[i].ours = false;
-			}
-		}
+	if (venus_va != 0) {
 		for (int i = (int)(sizeof(g_gdsc) / sizeof(g_gdsc[0])) - 1; i >= 0; i--) {
 			if (g_wrapper_ours[i] && g_gdsc[i].ctrl != 0) {
 				wr(venus_va + WRAPPER_BASE + g_gdsc[i].ctrl, g_wrapper_old[i]);
 				g_wrapper_ours[i] = false;
 			}
-			if (g_gdsc_ours[i]) {
-				if (g_gdsc[i].hw_trigger) {
-					/* HW_CONTROL first, or the switch ignores SW_COLLAPSE (gdsc.c:222-241) */
-					wr(videoc_va + g_gdsc[i].offset,
-					    rd(videoc_va + g_gdsc[i].offset) & ~(1u << 1));
+		}
+	}
+	if (vayu_venus_mmcc_deferred(g_pwr)) {
+		/* Mode 4 panic/quiesce cut in exact reverse domain order (no poll, no sleep): AXI -> core -> GDSC */
+		for (int dom = 2; dom >= 0; dom--) {
+			int gcc_idx = dom == 2 ? 4 : (dom == 1 ? 3 : 2);
+			int cc_idx = dom == 2 ? 4 : (dom == 1 ? 3 : 2);
+
+			if (gcc_va != 0 && *g_gcc[gcc_idx].ours) {
+				wr(gcc_va + g_gcc[gcc_idx].cbcr, rd(gcc_va + g_gcc[gcc_idx].cbcr) & ~1u);
+				*g_gcc[gcc_idx].ours = false;
+			}
+			if (videoc_va != 0 && *g_cc[cc_idx].ours) {
+				wr(videoc_va + g_cc[cc_idx].cbcr, rd(videoc_va + g_cc[cc_idx].cbcr) & ~1u);
+				*g_cc[cc_idx].ours = false;
+			}
+			if (videoc_va != 0 && g_gdsc_ours[dom]) {
+				if (g_gdsc[dom].hw_trigger) {
+					wr(videoc_va + g_gdsc[dom].offset,
+					    rd(videoc_va + g_gdsc[dom].offset) & ~(1u << 1));
 				}
-				wr(videoc_va + g_gdsc[i].offset, rd(videoc_va + g_gdsc[i].offset) | 1u);
-				g_gdsc_ours[i] = false;
+				wr(videoc_va + g_gdsc[dom].offset, rd(videoc_va + g_gdsc[dom].offset) | 1u);
+				g_gdsc_ours[dom] = false;
 			}
 		}
-		loader_log_line("vayu-venus: quiesce: PLL0, RCG, branches and GDSCs cut (no poll); the shared rails stay");
-	}
-	if (gcc_va != 0) {
-		for (int i = (int)(sizeof(g_gcc) / sizeof(g_gcc[0])) - 1; i >= 0; i--) {
-			if (*g_gcc[i].ours) {
-				wr(gcc_va + g_gcc[i].cbcr, rd(gcc_va + g_gcc[i].cbcr) & ~1u);
-				*g_gcc[i].ours = false;
+		if (videoc_va != 0) {
+			if (*g_cc[1].ours) {
+				wr(videoc_va + g_cc[1].cbcr, rd(videoc_va + g_cc[1].cbcr) & ~1u);
+				*g_cc[1].ours = false;
+			}
+			if (g_rcg_set) {
+				wr(videoc_va + VIDEOC_IRIS_CFG, g_rcg_old);
+				wr(videoc_va + VIDEOC_IRIS_CMD, rd(videoc_va + VIDEOC_IRIS_CMD) | VIDEOC_CMD_UPDATE);
+				g_rcg_set = false;
+			}
+			if (g_pll0_ours) {
+				wr(videoc_va + VIDEOC_PLL0 + PLL_MODE,
+				    rd(videoc_va + VIDEOC_PLL0 + PLL_MODE) & ~PLL_OUTCTRL);
+				wr(videoc_va + VIDEOC_PLL0 + PLL_USER_CTL,
+				    rd(videoc_va + VIDEOC_PLL0 + PLL_USER_CTL) & ~PLL_OUT_MASK);
+				wr(videoc_va + VIDEOC_PLL0 + PLL_OPMODE, PLL_STANDBY);
+				g_pll0_ours = false;
+			}
+		}
+		if (gcc_va != 0 && *g_gcc[1].ours) {
+			wr(gcc_va + g_gcc[1].cbcr, rd(gcc_va + g_gcc[1].cbcr) & ~1u);
+			*g_gcc[1].ours = false;
+		}
+		if (videoc_va != 0 && *g_cc[0].ours) {
+			wr(videoc_va + g_cc[0].cbcr, rd(videoc_va + g_cc[0].cbcr) & ~1u);
+			*g_cc[0].ours = false;
+		}
+		if (gcc_va != 0 && *g_gcc[0].ours) {
+			wr(gcc_va + g_gcc[0].cbcr, rd(gcc_va + g_gcc[0].cbcr) & ~1u);
+			*g_gcc[0].ours = false;
+		}
+		loader_log_line("vayu-venus: quiesce: mode 4 AXI, cores, GDSCs, PLL0, RCG, AHB cut (no poll); shared rails stay");
+	} else {
+		if (videoc_va != 0) {
+			if (g_rcg_set) {
+				wr(videoc_va + VIDEOC_IRIS_CFG, g_rcg_old);
+				wr(videoc_va + VIDEOC_IRIS_CMD, rd(videoc_va + VIDEOC_IRIS_CMD) | VIDEOC_CMD_UPDATE);
+				g_rcg_set = false;
+			}
+			if (g_pll0_ours) {
+				wr(videoc_va + VIDEOC_PLL0 + PLL_MODE,
+				    rd(videoc_va + VIDEOC_PLL0 + PLL_MODE) & ~PLL_OUTCTRL);
+				wr(videoc_va + VIDEOC_PLL0 + PLL_USER_CTL,
+				    rd(videoc_va + VIDEOC_PLL0 + PLL_USER_CTL) & ~PLL_OUT_MASK);
+				wr(videoc_va + VIDEOC_PLL0 + PLL_OPMODE, PLL_STANDBY);
+				g_pll0_ours = false;
+			}
+			for (int i = (int)(sizeof(g_cc) / sizeof(g_cc[0])) - 1; i >= 0; i--) {
+				if (*g_cc[i].ours) {
+					wr(videoc_va + g_cc[i].cbcr, rd(videoc_va + g_cc[i].cbcr) & ~1u);
+					*g_cc[i].ours = false;
+				}
+			}
+			for (int i = (int)(sizeof(g_gdsc) / sizeof(g_gdsc[0])) - 1; i >= 0; i--) {
+				if (g_gdsc_ours[i]) {
+					if (g_gdsc[i].hw_trigger) {
+						/* HW_CONTROL first, or the switch ignores SW_COLLAPSE (gdsc.c:222-241) */
+						wr(videoc_va + g_gdsc[i].offset,
+						    rd(videoc_va + g_gdsc[i].offset) & ~(1u << 1));
+					}
+					wr(videoc_va + g_gdsc[i].offset, rd(videoc_va + g_gdsc[i].offset) | 1u);
+					g_gdsc_ours[i] = false;
+				}
+			}
+			loader_log_line("vayu-venus: quiesce: PLL0, RCG, branches and GDSCs cut (no poll); the shared rails stay");
+		}
+		if (gcc_va != 0) {
+			for (int i = (int)(sizeof(g_gcc) / sizeof(g_gcc[0])) - 1; i >= 0; i--) {
+				if (*g_gcc[i].ours) {
+					wr(gcc_va + g_gcc[i].cbcr, rd(gcc_va + g_gcc[i].cbcr) & ~1u);
+					*g_gcc[i].ours = false;
+				}
 			}
 		}
 	}
@@ -3112,15 +3625,25 @@ vayu_venus_init(void)
 	}
 	PE_parse_boot_argn("vayu_venus_debug", &g_debug, sizeof(g_debug));
 	PE_parse_boot_argn("vayu_venus_bcm", &g_bcm, sizeof(g_bcm));
+	/* F44_02_X8796_INIT_ARGS */
 	PE_parse_boot_argn("vayu_venus_pwr", &g_pwr, sizeof(g_pwr));
 	if (g_pwr >= VAYU_VENUS_POWER_MODES) {
-		say("vayu-venus: vayu_venus_pwr=%u is not one of 0/1/2/3; 0 (the k25 order) is used\n", g_pwr);
+		say("vayu-venus: vayu_venus_pwr=%u is not one of 0..4; 0 (the k25 order) is used\n", g_pwr);
 		g_pwr = VAYU_VENUS_POWER_LEGACY;
 	}
+	{
+		bool have_voted = PE_parse_boot_argn("vayu_venus_voted", &g_voted, sizeof(g_voted));
+		if (!have_voted && g_pwr == VAYU_VENUS_POWER_GDSC_THEN_REST) {
+			g_voted = 1u;
+		}
+	}
+	/* F45_03_X8796_VPU5_INIT_ARGS */
+	g_intr_mask_override = PE_parse_boot_argn("vayu_venus_imask", &g_intr_mask, sizeof(g_intr_mask));
+	PE_parse_boot_argn("vayu_venus_wcomb", &g_wcomb, sizeof(g_wcomb));
 	PE_parse_boot_argn("vayu_venus_memprot", &g_memprot, sizeof(g_memprot));
 	if (g_memprot > 2) {
-		say("vayu-venus: vayu_venus_memprot=%u is not 0/1/2; 0 (no call) is used\n", g_memprot);
-		g_memprot = 0;
+		say("vayu-venus: vayu_venus_memprot=%u is not 0/1/2; 2 (SM8150 VPU5 0x25800000) is used\n", g_memprot);
+		g_memprot = 2u;
 	}
 	PE_parse_boot_argn("vayu_venus_regs", &g_regs, sizeof(g_regs));
 	if (g_level >= 2) {
@@ -3162,9 +3685,10 @@ vayu_venus_init(void)
 		g_dump = dump != 0;
 	}
 	say("vayu-venus: vayu_venus=%u wait=%u secs=%u rails=%u level=%u rate=%u xo=%u gdsc=%#x debug=%#x bcm=%u "
-	    "pwr=%u memprot=%u regs=%u\n",
+	    "pwr=%u voted=%u imask=%#x%s wcomb=%u memprot=%u regs=%u\n",
 	    g_level, g_wait_ms, g_secs, g_rails, g_rail_level, g_rate_mhz, g_xo, g_gdsc_mask, g_debug, g_bcm,
-	    g_pwr, g_memprot, g_regs);
+	    g_pwr, g_voted, g_intr_mask, g_intr_mask_override ? "(override)" : "(vpu5)",
+	    g_wcomb, g_memprot, g_regs);
 	if (g_level >= 2) {
 		say("vayu-venus: M2/M3: %s %ux%u at %u fps, %u bit/s, %u ms for one frame, dump %s, session %#x\n",
 		    g_codec == VAYU_HFI_CODEC_HEVC ? "HEVC" : "H.264", g_width, g_height, g_fps,

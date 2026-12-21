@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.hakios.wifi-native</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/redwood/bin/vayu-wifi-up</string>
+	</array>
+	<!-- macOS 13.4 native Wi-Fi en0 bringup + system cache/preferences dir setup:
+	     - Creates /private/var/db/hakios-metal-cache (01777), /private/var/tmp/hakios-metal-cache (01777),
+	       /Users/*/Library/Preferences/ByHost, and /Library/Preferences/OpenDirectory to stop cfprefsd ENOENT.
+	     - When macos_wifi_native=1: waits for en0, powers radio ON, joins from on-device wifi.conf / PMK
+	       file if present (zero hardcoded secrets), registers en0 with configd (fixes Rank=Never), and
+	       wakes on-demand airportd. Exits 0 cleanly when complete. -->
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>LimitLoadToSessionType</key>
+	<string>System</string>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>ThrottleInterval</key>
+	<integer>15</integer>
+	<key>StandardOutPath</key>
+	<string>/dev/console</string>
+	<key>StandardErrorPath</key>
+	<string>/dev/console</string>
+</dict>
+</plist>

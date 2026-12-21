@@ -43,6 +43,7 @@
 #include <sys/wait.h>
 #include <sys/vayu_12377_abi.h>
 #include <sys/vayu_i27_perf_sleep_logic.h>  /* F41_06_PROCLOG_INC */
+#include <sys/vayu_i27_fluency_f45_logic.h>  /* F45_05_PROCLOG_INC */
 
 #pragma clang diagnostic error "-Wuninitialized"
 #pragma clang diagnostic error "-Wsometimes-uninitialized"
@@ -292,15 +293,7 @@ static struct {
 	uint32_t throttled;
 } vayu_calm_tbl[VAYU_CALM_SLOTS];
 
-static const char *const vayu_calm_whitelist[] = {
-	"launchd", "SpringBoard", "backboardd", "Preferences", "sweetd",
-	"mediaserverd", "audiomxd", "bluetoothd", "wifid", "securityd",
-	"lsd", "installd", "MobileSafari", "AppStore", "Camera", "Photos",
-	"MiRemote", "vayu_irsend", "sh", "bash", "zsh", "cfprefsd",
-	"runningboardd", "assertiond", "usernoted", "chronod", "WindowServer",
-	"iconservicesagen", "WidgetRenderer_D", "mDNSResponder", "configd",
-	"nfcd", "sharingd", "CommCenter", "coreaudiod", "biometrickitd",
-};
+/* F43_04_DEDUP_PROTECTED: unified protection list lives in vayu_calm27_is_protected() (vayu_i27_perf_sleep_logic.h) */
 
 static struct vayu_calm27_tracker vayu_calm_f41_tr;  /* F41_06_CALM27_MODE */
 static uint32_t vayu_calm_f41_sleepers;
@@ -324,20 +317,6 @@ vayu_calm27_on(void)
 	return vayu_calm27_mode_get() != VAYU_CALM27_OFF ? 1 : 0;
 }
 
-static bool
-vayu_calm27_protected(const char *name)
-{
-	if (name == NULL || name[0] == '\0') {
-		return true;
-	}
-	for (size_t i = 0; i < sizeof(vayu_calm_whitelist) / sizeof(vayu_calm_whitelist[0]); i++) {
-		if (strncmp(name, vayu_calm_whitelist[i], MAXCOMLEN) == 0) {
-			return true;
-		}
-	}
-	return false;
-}
-
 static void
 vayu_calm27_on_exit(proc_t p, int rv)
 {
@@ -345,42 +324,90 @@ vayu_calm27_on_exit(proc_t p, int rv)
 	int sig, idx = -1, oldest = 0;
 	uint64_t oldest_ts = ~0ULL;
 
-	enum vayu_calm27_mode cmode = vayu_calm27_mode_get();  /* F42_04_CALM27_EXIT_PACE */
+	enum vayu_calm27_mode cmode = vayu_calm27_mode_get();  /* F43_04_CALM27_EXIT_PACE */
 	if (cmode == VAYU_CALM27_OFF || p == NULL) {
-		return;
-	}
-	if (vayu_calm27_protected(p->p_comm) || vayu_calm27_is_protected(p->p_comm)) {
 		return;
 	}
 	if (cmode == VAYU_CALM27_EXIT_PACE) {
 		uint32_t hold_ms = 0, bursts = 0;
 		enum vayu_calm27_exit_kind ekind = VAYU_CALM27_EXIT_IGNORE;
 		int ecode = 0;
+		os_reason_t er = p->p_exit_reason;
+		bool is_jetsam = (er != OS_REASON_NULL && er->osr_namespace == OS_REASON_JETSAM);
 		bool can_sleep = (get_preemption_level() == 0 && !ml_at_interrupt_context());
-		if (vayu_calm27_classify_wait_status(rv, &ecode) == VAYU_CALM27_EXIT_IGNORE) {
-			return;
-		}
+		bool emit_summary = false;
+		struct vayu_calm27_top_slot top6[VAYU_CALM27_TOP_N];
+		uint32_t top_cnt = 0, sum_sleepers = 0, sum_capped = 0;
+
+		bzero(top6, sizeof(top6));
 		absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
 		lck_mtx_lock(&vayu_calm_mtx);
 		vayu_calm_f41_tr.active_sleepers = os_atomic_load(&vayu_calm_f41_sleepers, relaxed);
-		hold_ms = vayu_calm27_record_exit_status(&vayu_calm_f41_tr, cmode, p->p_comm, rv,
-		    now_ns, can_sleep, &bursts, &ekind, &ecode);
-		if (hold_ms > 0) {
-			os_atomic_inc(&vayu_calm_f41_sleepers, relaxed);
+		vayu_calm27_summary_record(&vayu_calm_f41_tr, p->p_comm, rv, is_jetsam, now_ns);
+		emit_summary = vayu_calm27_summary_maybe_collect(&vayu_calm_f41_tr, now_ns,
+		    top6, &top_cnt, &sum_sleepers, &sum_capped);
+		if (!vayu_calm27_is_protected(p->p_comm)) {
+			static int xpc_cap = -1;  /* F45_05_CALM27_XPCPROXY_CAP */
+			if (xpc_cap < 0) {
+				struct vayu_i27_fluency_cfg f45;
+				vayu_f45_fluency_resolve(PE_boot_args(), &f45);
+				xpc_cap = (int)f45.xpcproxy_cap_ms;
+			}
+			hold_ms = vayu_calm27_record_exit_status(&vayu_calm_f41_tr, cmode, p->p_comm, rv,
+			    is_jetsam, now_ns, can_sleep, &bursts, &ekind, &ecode);
+			hold_ms = vayu_f45_calm27_adjust_hold_ms(p->p_comm, hold_ms, (uint32_t)xpc_cap);
+			if (hold_ms > 0) {
+				os_atomic_inc(&vayu_calm_f41_sleepers, relaxed);
+			}
 		}
 		lck_mtx_unlock(&vayu_calm_mtx);
+
+		if (emit_summary && top_cnt > 0) {
+			char sbuf[320];
+			size_t spos = 0;
+			int sn = snprintf(sbuf, sizeof(sbuf), "vayu-calm27: top exits");
+			if (sn > 0 && (size_t)sn < sizeof(sbuf)) {
+				spos = (size_t)sn;
+			}
+			for (uint32_t ti = 0; ti < top_cnt && spos + 1 < sizeof(sbuf); ti++) {
+				sn = snprintf(sbuf + spos, sizeof(sbuf) - spos, " %s=%u(%u/%u/%u)",
+				    top6[ti].name, top6[ti].total, top6[ti].sig, top6[ti].st, top6[ti].js);
+				if (sn > 0 && spos + (size_t)sn < sizeof(sbuf)) {
+					spos += (size_t)sn;
+				} else {
+					break;
+				}
+			}
+			printf("%s sleepers=%u/%u capped=%u\n", sbuf, sum_sleepers,
+			    VAYU_CALM27_MAX_SLEEPERS, sum_capped);
+		}
 		if (hold_ms > 0) {
-			printf("vayu-calm27: %s %s %u times in 30s (%s=%d) -> exit-pace %u ms in child (burst %u, sleepers=%u/%u, ZERO ENOEXEC)\n",
-			    p->p_comm,
-			    ekind == VAYU_CALM27_EXIT_NONZERO_CODE ? "exited nonzero" : "crashed",
-			    VAYU_CALM27_THRESHOLD,
-			    ekind == VAYU_CALM27_EXIT_NONZERO_CODE ? "status" : "sig",
-			    ecode, hold_ms, bursts,
+			const char *verb = "crashed";
+			const char *tag = "sig";
+			uint32_t thr = VAYU_CALM27_THRESHOLD;
+			uint32_t win_s = 30u;
+			if (ekind == VAYU_CALM27_EXIT_NONZERO_CODE) {
+				verb = "exited nonzero";
+				tag = "status";
+			} else if (ekind == VAYU_CALM27_EXIT_JETSAM) {
+				verb = "jetsam-killed";
+				tag = "sig";
+			} else if (ekind == VAYU_CALM27_EXIT_RAPID_ZERO) {
+				verb = "rapid exit(0)";
+				tag = "status";
+				thr = VAYU_CALM27_ZERO_THRESHOLD;
+				win_s = 5u;
+			}
+			printf("vayu-calm27: %s %s %u times in %us (%s=%d) -> exit-pace %u ms in child (burst %u, sleepers=%u/%u, ZERO ENOEXEC)\n",
+			    p->p_comm, verb, thr, win_s, tag, ecode, hold_ms, bursts,
 			    os_atomic_load(&vayu_calm_f41_sleepers, relaxed),
 			    VAYU_CALM27_MAX_SLEEPERS);
 			IOSleep(hold_ms);
 			os_atomic_dec(&vayu_calm_f41_sleepers, relaxed);
 		}
+		return;
+	}
+	if (vayu_calm27_is_protected(p->p_comm)) {
 		return;
 	}
 	if (!WIFSIGNALED(rv)) {
@@ -466,7 +493,7 @@ vayu_calm27_check_spawn(proc_t parent, user_addr_t user_path)
 		}
 	}
 	strlcpy(comm, base, sizeof(comm));
-	if (vayu_calm27_protected(comm)) {
+	if (vayu_calm27_is_protected(comm)) {  /* F43_04_SPAWN_UNIFIED_PROTECTED */
 		return 0;
 	}
 

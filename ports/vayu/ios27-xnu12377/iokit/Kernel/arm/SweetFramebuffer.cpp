@@ -65,6 +65,9 @@ extern "C" uint64_t a5xelte_power_pressed_at;   /* bsd/dev/a5xelte_keys.c */
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <sys/proc.h>
+#if defined(ARM64_BOARD_CONFIG_VAYU)
+#include "../../../bsd/sys/vayu_i27_perf_sleep_logic.h"  /* F41_06_FB_INC */
+#endif
 extern "C" uint32_t sweet_speed_flags(void);     /* boot-arg sweetspeed (osfmk/arm64/sweet_a64e.c) */
 /*
  * boot-arg sweetfb_prof=1 (off by default): where a frame waits, in the ten-second lines the gap histogram is printed with
@@ -518,6 +521,7 @@ public:
 	uint32_t      fLogicalW, fLogicalH;     /* size reported to userland */
 	int32_t       fOffX, fOffY;             /* logical origin of the panel */
 	bool          fScaled;                  /* sweetfb_scale: logical = 2/3 panel, x1.5 */
+	bool          fContigDefault;           /* vayu_fb_contig_default=1: 64B-aligned contig fSurface */
 	bool          fGpu;                     /* sweetfb_gpu: scaled by the Mali, bilinear */
 	uintptr_t     fPixels;          /* kernel mapping of the panel memory */
 	IOMemoryMap  *fMap;
@@ -606,6 +610,9 @@ static bool sweet_fb_vayu_rearm(AppleCLCD *fb, IOTimerEventSource *sender);
 static uint64_t sweet_fb_vayu_zero(AppleCLCD *fb, const uint8_t *rec, uint32_t sh, uint32_t mask);
 static void sweet_fb_vayu_zero_after_copy(void);
 /* fb_flip=1: a frame drawn into a buffer the panel is not reading, shown by its address (8aa0667) */
+extern "C" uint32_t (*hakios_display_frames)(void);
+static uint64_t sweet_fb_vayu_last_present_ns;
+static uint32_t sweet_fb_vayu_display_frames_cb(void);
 static uint64_t sweet_fb_vayu_flip_frame(AppleCLCD *fb, const uint8_t *rec, uint32_t sh, uint32_t mask);
 static void sweet_fb_vayu_flip_back(void);
 static void sweet_fb_vayu_flip_quiesce(AppleCLCD *fb);
@@ -752,9 +759,29 @@ AppleCLCD::start(IOService *provider)
 	 * of its own, and when it was the panel's top-left part every other
 	 * frame landed on the panel unscaled (iPadOS 18 boot52: the doubled
 	 * band above the scaled picture). */
-	fSurface = fScaled ? sweet_surface_create_buffer(fLogicalW, fLogicalH, SWEET_FB_FORMAT_BGRA) :
-	    sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
-	fPixels = fSurface != NULL && !fScaled ? fSurface->kernelAddress() : 0;
+	fContigDefault = false;
+#if defined(ARM64_BOARD_CONFIG_VAYU)
+	if (!fScaled) {
+		int cd = 0;
+		PE_parse_boot_argn("vayu_fb_contig_default", &cd, sizeof(cd));
+		if (cd != 0) {
+			fSurface = sweet_surface_create_contig(fLogicalW, fLogicalH, SWEET_FB_FORMAT_BGRA);
+			if (fSurface != NULL) {
+				fContigDefault = true;
+				SweetSurface *panel = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes,
+				    SWEET_FB_FORMAT_BGRA);
+				fPixels = panel != NULL ? panel->kernelAddress() : 0;
+				IOLog("SWEET FB: vayu_fb_contig_default=1: default surface %u contig %ux%u bpr %u pa 0x%llx (zero-copy 64B-aligned)\n",
+				    fSurface->id, fSurface->width, fSurface->height, fSurface->bytesPerRow, fSurface->contigPA);
+			}
+		}
+	}
+#endif
+	if (!fContigDefault) {
+		fSurface = fScaled ? sweet_surface_create_buffer(fLogicalW, fLogicalH, SWEET_FB_FORMAT_BGRA) :
+		    sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
+		fPixels = fSurface != NULL && !fScaled ? fSurface->kernelAddress() : 0;
+	}
 	/* Scaled, scaledCopy() writes the whole panel, so it needs a mapping of
 	 * all of it (with the panel's top-left part as the default surface, the
 	 * lower rows went past its end: black lower third and stray writes, seen
@@ -1970,6 +1997,12 @@ AppleCLCD::present(const uint8_t *rec)
 			flipped = sweet_fb_vayu_flip_frame(this, rec, sh, mask);
 		}
 		if (flipped != 0) {
+			uint64_t pnow_ns = 0;  /* F45_05_FB_RECORD_PRESENT_NS */
+			absolutetime_to_nanoseconds(mach_absolute_time(), &pnow_ns);
+			__atomic_store_n(&sweet_fb_vayu_last_present_ns, pnow_ns, __ATOMIC_RELEASE);
+			if (hakios_display_frames == NULL) {
+				__atomic_store_n(&hakios_display_frames, sweet_fb_vayu_display_frames_cb, __ATOMIC_RELEASE);
+			}
 			if (sweet_fb_first_present == 0) {
 				sweet_fb_first_present = mach_absolute_time();
 			}
@@ -1996,7 +2029,7 @@ AppleCLCD::present(const uint8_t *rec)
 			    s ? s->pixelFormat : 0, s ? s->bytesPerRow : 0, sx, sy, get32(a, 8),
 			    get32(a, 12), dx, dy, w, h);
 		}
-		if (s == NULL || (s == fSurface && !fScaled)) {
+		if (s == NULL || (s == fSurface && !fScaled && !fContigDefault)) {
 			OSSafeReleaseNULL(s);
 			continue;
 		}
@@ -3104,6 +3137,8 @@ IOMobileFramebufferUserClient::setProperties(OSObject *properties)
  *    again and the light comes back.
  */
 extern "C" bool vayu27_enabled(void);           /* bsd/dev/vayu_board.c */
+extern "C" bool vayu_i27_f43_on(void);
+extern "C" bool vayu_arg_or(const char *name, bool umbrella_implied);
 extern "C" unsigned char iso_font[256 * 16];    /* osfmk/console/iso_font.c */
 
 /* bsd/dev/vayu_vsync.c's panel timing (vayu_vsync=2): set once it has measured INTF1, read by nothing here yet */
@@ -3431,10 +3466,24 @@ sweet_fb_vayu_rearm(AppleCLCD *fb, IOTimerEventSource *sender)
  * shown (a half-drawn frame is not one), counted. For a copy the CPU's view is then refreshed (dc ivac, A-K8's
  * GPU -> CPU half); a flip needs nothing more (the MDP reads memory, the GPU's CACHE_FLUSH event wrote it there).
  */
+#include "../../../bsd/sys/vayu_i27_fluency_f45_logic.h"  /* F45_05_FB_INC_AND_HOOKS */
 extern "C" {
 bool hakios_gpu_done(uint32_t fence);
 void hakios_gpu_for_cpu(void *start, uint64_t size);
 bool HakiosGPUFillSurface(uint32_t surface, uint32_t *fence);
+void vayu_gpu_wait_tick(uint32_t fence, uint32_t fallback_us) __attribute__((weak));
+bool vayu_gpu_irq_on(void) __attribute__((weak));
+extern uint32_t (*hakios_display_frames)(void);
+}
+/* sweet_fb_vayu_last_present_ns declared above */
+static uint32_t
+sweet_fb_vayu_display_frames_cb(void)
+{
+	uint64_t now_ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+	return vayu_f45_display_frames_active(
+	    __atomic_load_n(&sweet_fb_vayu_last_present_ns, __ATOMIC_ACQUIRE),
+	    now_ns, VAYU_F45_DISPLAY_ACTIVE_NS);
 }
 static uint32_t sweet_fb_vayu_gpu_waits, sweet_fb_vayu_gpu_late;
 
@@ -3457,6 +3506,12 @@ sweet_fb_vayu_gpu_ready(SweetSurface *s, bool for_cpu)
 		nanoseconds_to_absolutetime((uint64_t)(ms > 1000 ? 1000 : ms) * NSEC_PER_MSEC, &patience);
 		t0 = mach_absolute_time();
 		sweet_fb_vayu_gpu_waits++;
+		static int irq_wait = -1;  /* F45_05_FB_GPU_IRQ_WAIT */
+		if (irq_wait < 0) {
+			struct vayu_i27_fluency_cfg f45;
+			vayu_f45_fluency_resolve(PE_boot_args(), &f45);
+			irq_wait = f45.fb_irq_wait ? 1 : 0;
+		}
 		while (!hakios_gpu_done(fence)) {
 			if (mach_absolute_time() - t0 > patience) {
 				if (sweet_fb_vayu_gpu_late++ < 16) {
@@ -3465,7 +3520,11 @@ sweet_fb_vayu_gpu_ready(SweetSurface *s, bool for_cpu)
 				}
 				return false;
 			}
-			delay(100);
+			if (irq_wait != 0 && vayu_gpu_irq_on != NULL && vayu_gpu_irq_on() && vayu_gpu_wait_tick != NULL) {
+				vayu_gpu_wait_tick(fence, 100);
+			} else {
+				delay(100);
+			}
 		}
 	}
 	if (for_cpu) {
@@ -3505,6 +3564,7 @@ static uint32_t sweet_fb_vayu_zstale;
 #define SWEET_FB_VAYU_ZSTALE_MAX        8       /* frames not ready in a row: the zero-copy path is given up */
 static bool sweet_fb_vayu_zero_copy;            /* the test's last frame: copied, so that it stays after the run */
 static SweetSurface *sweet_fb_vayu_zshown;      /* the surface VIG0 fetches now (held), or NULL: the boot framebuffer */
+static bool sweet_fb_vayu_flip_shown;           /* F41_06_FB_ZERO_CLR_FLIP: hoisted so fb_zero can clear it */
 static bool sweet_fb_vayu_zback;                /* a frame was copied while VIG0 fetched a surface: put it back after */
 static uint32_t sweet_fb_vayu_zflips, sweet_fb_vayu_zfails, sweet_fb_vayu_zcopies, sweet_fb_vayu_zlast_id;
 static uint64_t sweet_fb_vayu_zlast_pa;
@@ -3568,6 +3628,7 @@ sweet_fb_vayu_zero(AppleCLCD *fb, const uint8_t *rec, uint32_t sh, uint32_t mask
 		}
 		old = sweet_fb_vayu_zshown;
 		sweet_fb_vayu_zshown = s;               /* (the reference from sweet_surface_copy is kept) */
+		sweet_fb_vayu_flip_shown = false;       /* F41_06_FB_ZERO_SET_CLR: enforce !(zshown && flip_shown) */
 		__atomic_add_fetch(&sweet_fb_vayu_scan_gen, 1, __ATOMIC_RELEASE);
 		if (sweet_fb_vayu_scan_lock != NULL) {
 			IOLockUnlock(sweet_fb_vayu_scan_lock);
@@ -3625,9 +3686,10 @@ sweet_fb_vayu_zero_after_copy(void)
  * it was before.
  */
 static uint32_t sweet_fb_vayu_flip_on;
+static uint32_t sweet_fb_vayu_flip_safe;                /* F41_06_FB_FLIP_STATE: vayu_fb_flip_safe=1 */
+static uint32_t sweet_fb_vayu_flip_stale;
 static SweetSurface *sweet_fb_vayu_flip_pair[2];        /* the buffers a frame is drawn into and shown from */
 static unsigned sweet_fb_vayu_flip_front;               /* ... the one on the panel */
-static bool sweet_fb_vayu_flip_shown;                   /* the MDP fetches one of the pair, not the boot framebuffer */
 static uint32_t sweet_fb_vayu_flip_frames, sweet_fb_vayu_flip_fails;
 static uint64_t sweet_fb_vayu_flip_copies;
 
@@ -3674,12 +3736,15 @@ sweet_fb_vayu_flip_setup(AppleCLCD *fb)
 		 * What the panel shows now goes into both: a frame that does not cover the screen keeps what was there.
 		 * Aligned 8-byte loads and stores alone, as the panel's memory under the hypervisor wants them.
 		 */
-		for (uint32_t y = 0; y < fb->fHeight; y++) {
-			from = (const volatile uint64_t *)(fb->fPixels + (uint64_t)y * fb->fRowBytes);
-			to = (volatile uint64_t *)(s->kernelAddress() + (uint64_t)y * s->bytesPerRow);
+		/* F41_06_FB_FLIP_SKIP_WC: skip 2x10.4MB WC-RAM volatile reads (12+ s fWorkLoop stall!) when vayu_fb_flip_safe=1 */
+		if (vayu_fb_flip_needs_wc_prime(sweet_fb_vayu_flip_safe != 0)) {
+			for (uint32_t y = 0; y < fb->fHeight; y++) {
+				from = (const volatile uint64_t *)(fb->fPixels + (uint64_t)y * fb->fRowBytes);
+				to = (volatile uint64_t *)(s->kernelAddress() + (uint64_t)y * s->bytesPerRow);
 
-			for (uint32_t x = 0; x < fb->fWidth / 2; x++) {
-				to[x] = from[x];
+				for (uint32_t x = 0; x < fb->fWidth / 2; x++) {
+					to[x] = from[x];
+				}
 			}
 		}
 		sweet_surface_sync_for_device(s);
@@ -3719,7 +3784,7 @@ sweet_fb_vayu_flip_frame(AppleCLCD *fb, const uint8_t *rec, uint32_t sh, uint32_
 		return 0;
 	}
 	s = sweet_surface_copy(id);
-	if (s == NULL || s == fb->fSurface || s->bytesPerElement != 4 || s->offset != 0 ||
+	if (s == NULL || (s == fb->fSurface && !fb->fContigDefault) || s->bytesPerElement != 4 || s->offset != 0 ||
 	    s->width != fb->fLogicalW || s->height != fb->fLogicalH) {
 		OSSafeReleaseNULL(s);
 		sweet_fb_vayu_flip_back();
@@ -3728,8 +3793,15 @@ sweet_fb_vayu_flip_frame(AppleCLCD *fb, const uint8_t *rec, uint32_t sh, uint32_
 	/* (the GPU's frame not done: nothing shown, and nothing copied over it -- as fb_zero's own path answers) */
 	if (!sweet_fb_vayu_gpu_ready(s, true)) {
 		OSSafeReleaseNULL(s);
+		if (sweet_fb_vayu_flip_safe != 0 && ++sweet_fb_vayu_flip_stale >= SWEET_FB_VAYU_ZSTALE_MAX) {  /* F41_06_FB_FLIP_STALE */
+			sweet_fb_vayu_flip_on = 0;
+			sweet_fb_vayu_flip_stale = 0;
+			IOLog("VAYU FB: fb_flip: %u frames in a row not ready from GPU: flipping off (vayu_fb_flip_safe=1)\n",
+			    SWEET_FB_VAYU_ZSTALE_MAX);
+		}
 		return (uint64_t)fb->fWidth * fb->fHeight * 4;
 	}
+	sweet_fb_vayu_flip_stale = 0;
 	if (!sweet_fb_vayu_flip_setup(fb)) {
 		sweet_fb_vayu_flip_on = 0;
 		OSSafeReleaseNULL(s);
@@ -3948,6 +4020,21 @@ sweet_fb_vayu_power(bool off)
 		AppleCLCD *fb = __atomic_load_n(&sweet_fb_vayu_fb, __ATOMIC_ACQUIRE);
 		if (fb != NULL) {
 			sweet_fb_vayu_flip_quiesce(fb);
+			if (sweet_fb_vayu_flip_safe != 0 && sweet_fb_vayu_zshown != NULL) {  /* F41_06_FB_POWER_QUIESCE */
+				SweetSurface *old_z = NULL;
+				if (vayu_mdp_unscanout()) {
+					if (sweet_fb_vayu_scan_lock != NULL) {
+						IOLockLock(sweet_fb_vayu_scan_lock);
+					}
+					old_z = sweet_fb_vayu_zshown;
+					sweet_fb_vayu_zshown = NULL;
+					__atomic_add_fetch(&sweet_fb_vayu_scan_gen, 1, __ATOMIC_RELEASE);
+					if (sweet_fb_vayu_scan_lock != NULL) {
+						IOLockUnlock(sweet_fb_vayu_scan_lock);
+					}
+					OSSafeReleaseNULL(old_z);
+				}
+			}
 		}
 		done = power != NULL && power(false);
 		vayu_display_power_state(false);
@@ -4087,10 +4174,20 @@ sweet_fb_vayu_config(AppleCLCD *fb)
 		    "vayu_mdp=2; vayu_surface_contig=1 makes the window server's surfaces contiguous)\n");
 	}
 	v = 0;
+	if (PE_parse_boot_argn("vayu_fb_flip_safe", &v, sizeof(v)) && v != 0) {  /* F41_06_FB_CONFIG_SAFE */
+		sweet_fb_vayu_flip_safe = 1;
+	}
+	v = 0;
 	if (PE_parse_boot_argn("fb_flip", &v, sizeof(v)) && v != 0) {
-		sweet_fb_vayu_flip_on = 1;
-		IOLog("VAYU FB: fb_flip=1: a frame is drawn into a buffer the panel is not reading and shown by its address "
-		    "(needs vayu_mdp=2)\n");
+		if (vayu_fb_flip_should_enable(true, sweet_fb_vayu_zero_on != 0, fb->fContigDefault, sweet_fb_vayu_flip_safe != 0)) {
+			sweet_fb_vayu_flip_on = 1;
+			IOLog("VAYU FB: fb_flip=1: a frame is drawn into a buffer the panel is not reading and shown by its address "
+			    "(needs vayu_mdp=2%s)\n", sweet_fb_vayu_flip_safe ? ", vayu_fb_flip_safe=1" : "");
+		} else {
+			sweet_fb_vayu_flip_on = 0;
+			IOLog("VAYU FB: vayu_fb_flip_safe=1: fb_flip skipped (fb_zero=1 + vayu_fb_contig_default=1 already zero-copy, "
+			    "preserving 20.9 MB <4GB contig DMA pool)\n");
+		}
 	}
 }
 
@@ -4584,18 +4681,29 @@ sweet_fb_vayu_nosleep(IOService *provider)
 	IOPMrootDomain *root;
 	IOPMDriverAssertionID id;
 
-	if (!PE_parse_boot_argn("vayu_nosleep", &on, sizeof(on)) || on == 0) {
+	uint32_t sleep_f41 = 0;
+	(void)PE_parse_boot_argn("vayu_nosleep", &on, sizeof(on));
+	/* F43_06_FB_SLEEP_UMBRELLA: vayu_i27_f43=1 implies vayu_sleep_f41=1 (explicit =0 overrides) */
+	sleep_f41 = vayu_arg_or("vayu_sleep_f41", vayu_i27_f43_on()) ? 1 : 0;  /* F41_06_FB_NOSLEEP_CPU */
+	if (on == 0 && sleep_f41 == 0) {
 		return;
 	}
 	if (!vayu27_enabled()) {
-		IOLog("VAYU FB: vayu_nosleep=1 needs vayu27=1: no assertion\n");
+		IOLog("VAYU FB: vayu_nosleep/vayu_sleep_f41 needs vayu27=1: no assertion\n");
 		return;
 	}
 	root = IOService::getPMRootDomain();
-	id = root != NULL ? root->createPMAssertion(kIOPMDriverAssertionPreventSystemIdleSleepBit,
-	    kIOPMDriverAssertionLevelOn, provider, "vayu-bench: no system sleep (vayu_nosleep=1)") : 0;
-	IOLog("VAYU FB: vayu_nosleep=1: %s\n", id != 0 ? "PreventSystemIdleSleep driver assertion held for the run" :
-	    "the assertion could NOT be made");
+	uint64_t bits = vayu_sleep_pm_assertion_bits(on != 0, sleep_f41 != 0);
+	IOPMDriverAssertionType mask = 0;
+	if (bits & VAYU_PM_ASSERT_PREVENT_IDLE_SLEEP_BIT) mask |= kIOPMDriverAssertionPreventSystemIdleSleepBit;
+	if (bits & VAYU_PM_ASSERT_CPU_BIT) mask |= kIOPMDriverAssertionCPUBit;
+	id = root != NULL && mask != 0 ? root->createPMAssertion(mask,
+	    kIOPMDriverAssertionLevelOn, provider, sleep_f41 != 0 ?
+	    "vayu-f41: prevent idle+demand system sleep (display sleep allowed)" :
+	    "vayu-bench: no system sleep (vayu_nosleep=1)") : 0;
+	IOLog("VAYU FB: vayu_nosleep=%u vayu_sleep_f41=%u: %s\n", on, sleep_f41,
+	    id != 0 ? (sleep_f41 != 0 ? "CPU+PreventSystemIdleSleep assertion held (blocks demand sleep reboot)" :
+	    "PreventSystemIdleSleep driver assertion held for the run") : "the assertion could NOT be made");
 }
 
 /* ---- vayu_armbl=1: AppleARMBacklight for iOS 27's brightness system (B-EDR) ------------------------------------- */

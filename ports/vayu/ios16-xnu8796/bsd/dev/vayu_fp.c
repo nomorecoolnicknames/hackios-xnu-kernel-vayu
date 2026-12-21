@@ -178,6 +178,7 @@
 #include <sys/vayu_fp.h>
 #include <sys/vayu_fp_ta.h>
 #include <sys/vayu_fp_f43_logic.h> /* F43-11: shared GF_CMD & routing logic */
+#include <sys/vayu_fp_f45_logic.h> /* F45-01: IRQ debounce, lift gate & FDT drift guard */
 #include <sys/vayu_pas.h>
 #include <sys/vayu_scm.h>
 
@@ -569,6 +570,10 @@ static uint64_t fp_gf_op_id;
 static uint32_t fp_auth_owner_on;               /* vayu_fp_auth_owner=1: single auth owner pid */
 static uint32_t fp_enroll_rem;                  /* vayu_fp_enroll_rem=1: track enroll done via TA rem */
 static uint32_t fp_btn_guard;                   /* vayu_fp_btn_guard=1: enroll, =2: +short Lock Screen auth IRQ guard */
+/* F45-01: opt-in vayu_fp_f45 / vayu_f45 state */
+static struct vayu_fp_f45_cfg fp_f45_cfg;
+static struct vayu_fp_f45_fdt_guard fp_f45_fdt;
+static bool fp_f45_fdt_inited;
 static uint32_t fp_qual_retry;                  /* f37/f38: =1 -ENOENT, =2 internal retry + -EAGAIN on quality err */
 /* n06-f38: vayu_fp_sleep_fix */
 static uint32_t fp_sleep_fix;                   /* f38 (vayu_fp_sleep_fix=1): 15ms sleep poll, wake boost, cancel gen, AUTH_START recovery */
@@ -2534,6 +2539,150 @@ fp_bio_auth(struct vayu_fp_auth *auth, int pid)
 		}
 		uint32_t start_cgen = __atomic_load_n(&fp_gf_cancel_gen, __ATOMIC_ACQUIRE);
 		fp_gf_cancel_req = 0;
+		/* F45-01: hardware-accurate rising-edge debounce + lift gate + FDT drift guard */
+		if (fp_f45_cfg.f45_enabled) {
+			struct vayu_fp_f45_irq_sm irq_sm;
+			uint64_t end_us = fp_now_us() + (uint64_t)wait_ms * 1000u;
+			bool clean_idle_seen = false;
+			if (!fp_f45_fdt_inited) {
+				vayu_fp_f45_fdt_init(&fp_f45_fdt);
+				fp_f45_fdt_inited = true;
+			}
+			vayu_fp_f45_irq_init(&irq_sm, fp_f45_cfg.lift_low_samples,
+			    fp_f45_cfg.edge_high_samples, fp_f45_cfg.max_pre_drains, 5u);
+			auth->finger_id = 0;
+			auth->result = -EAGAIN;
+			/* Wait for clean air-idle LOW (draining any pre-lock residual IRQ safely) */
+			if (fp.irq_pin != 0) {
+				uint64_t lift_deadline = fp_now_us() + 400000ULL;
+				while (fp_now_us() < lift_deadline && irq_sm.state != VAYU_FP_F45_IRQ_ARMED) {
+					if (fp_gf_cancel_req != 0) {
+						auth->result = -ECANCELED;
+						fp_bio_auth_release(pid);
+						return 0;
+					}
+					int lvl = (*(volatile uint32_t *)(fp.irq_pin + TLMM_IO_OFF) & TLMM_IO_IN) != 0;
+					enum vayu_fp_f45_irq_action act = vayu_fp_f45_irq_sample(&irq_sm, lvl);
+					if (act == VAYU_FP_F45_ACT_DRAIN) {
+						uint32_t d_irq = 0, d_op = 0, d_mode = 0, d_grp = 0, d_fid = 0, d_rem = 0;
+						int32_t d_rc = 0;
+						(void)vayu_fp_ta_gf_irq(&d_irq, &d_op, &d_mode, &d_grp, &d_fid, &d_rem, &d_rc);
+						(void)vayu_fp_ta_gf_cancel(NULL);
+					} else if (act == VAYU_FP_F45_ACT_FAULT_BACKOFF) {
+						fp_say("auth(f45): GPIO %u stuck HIGH on idle air -> FDT recal/backoff (0 false NO_MATCH)\n",
+						    fp_gpio_irq);
+						if (fp_f45_cfg.fdt_auto_recal) {
+							(void)vayu_fp_ta_gf_recal_fdt(NULL);
+							vayu_fp_f45_fdt_note_recalibrated(&fp_f45_fdt);
+						}
+						auth->result = -EAGAIN;
+						fp_bio_auth_release(pid);
+						return 0;
+					}
+					delay_for_interval(10, NSEC_PER_MSEC);
+				}
+				if (irq_sm.state == VAYU_FP_F45_IRQ_ARMED) {
+					clean_idle_seen = true;
+					vayu_fp_f45_fdt_note_clean_idle(&fp_f45_fdt);
+				}
+			}
+			/* Now arm AUTH_START cleanly and wait ONLY for a debounced rising edge */
+			error = vayu_fp_ta_gf_auth_start(0, op_id, &ta_rc);
+			if (error != 0) {
+				fp_say("auth(f45): AUTH_START err=%d ta_rc=%d\n", error, ta_rc);
+				auth->finger_id = 0;
+				auth->result = -error;
+				fp_bio_auth_release(pid);
+				return error;
+			}
+			while (fp_now_us() < end_us) {
+				if (fp_gf_cancel_req != 0) {
+					auth->result = -ECANCELED;
+					break;
+				}
+				if (fp.irq_pin == 0) {
+					delay_for_interval(10, NSEC_PER_MSEC);
+					continue;
+				}
+				int lvl = (*(volatile uint32_t *)(fp.irq_pin + TLMM_IO_OFF) & TLMM_IO_IN) != 0;
+				enum vayu_fp_f45_irq_action act = vayu_fp_f45_irq_sample(&irq_sm, lvl);
+				if (act == VAYU_FP_F45_ACT_NONE) {
+					delay_for_interval(fp_irq_poll_us != 0 ? fp_irq_poll_us : 2000u, NSEC_PER_USEC);
+					continue;
+				}
+				if (act == VAYU_FP_F45_ACT_FAULT_BACKOFF) {
+					fp_say("auth(f45): stuck-HIGH IRQ fault during wait -> silent -EAGAIN\n");
+					if (fp_f45_cfg.fdt_auto_recal) {
+						(void)vayu_fp_ta_gf_recal_fdt(NULL);
+						vayu_fp_f45_fdt_note_recalibrated(&fp_f45_fdt);
+					}
+					auth->result = -EAGAIN;
+					break;
+				}
+				if (act == VAYU_FP_F45_ACT_DRAIN) {
+					uint32_t d_irq = 0, d_op = 0, d_mode = 0, d_grp = 0, d_fid = 0, d_rem = 0;
+					int32_t d_rc = 0;
+					(void)vayu_fp_ta_gf_irq(&d_irq, &d_op, &d_mode, &d_grp, &d_fid, &d_rem, &d_rc);
+					delay_for_interval(10, NSEC_PER_MSEC);
+					continue;
+				}
+				/* act == VAYU_FP_F45_ACT_CAPTURE: genuine debounced rising edge */
+				if (fp_btn_guard >= 2) {
+					fp_auth_guard_until_us = fp_now_us() + 700000ULL;
+				}
+				uint32_t irq_type = 0, op = 0, mode = 0, grp = 0, fid = 0, rem = 0;
+				int gerr = vayu_fp_ta_gf_irq(&irq_type, &op, &mode, &grp, &fid, &rem, &ta_rc);
+				if (gerr != 0 || irq_type == 0xffffffffu || fid == 0xffffffffu) {
+					fp_say("auth(f45): transient SPI/DMA err=%d irq=%#x -> silent retry\n", gerr, irq_type);
+					vayu_fp_f45_irq_require_lift(&irq_sm);
+					delay_for_interval(15, NSEC_PER_MSEC);
+					continue;
+				}
+				if ((irq_type & VAYU_FP_F45_GF_IRQ_IMAGE) == 0u) {
+					/* RESET / FDT_UP / NAV / UPDATE_BASE: NOT a finger mismatch */
+					vayu_fp_f45_irq_require_lift(&irq_sm);
+					continue;
+				}
+				if (ta_rc == 0 && vayu_fp_f45_finger_id_valid(fid)) {
+					fp_say("auth(f45): REAL MATCH fid=%u grp=%u!\n", fid, grp);
+					vayu_fp_f45_fdt_note_clean_idle(&fp_f45_fdt);
+					auth->finger_id = fid;
+					auth->result = 0;
+					(void)vayu_fp_ta_gf_cancel(NULL);
+					(void)fp_wait_irq_low(400);
+					fp_bio_auth_release(pid);
+					return 0;
+				}
+				if (ta_rc == VAYU_FP_F45_GF_ERR_NOT_MATCH) {
+					bool accept = vayu_fp_f45_fdt_accept_mismatch(&fp_f45_fdt,
+					    fp_now_us(), clean_idle_seen, 0u);
+					clean_idle_seen = false;
+					if (!accept && fp_f45_cfg.fdt_auto_recal) {
+						fp_say("auth(f45): air-drift FDT storm detected -> recalibrating (suppressing phantom -ENOENT)\n");
+						(void)vayu_fp_ta_gf_recal_fdt(NULL);
+						vayu_fp_f45_fdt_note_recalibrated(&fp_f45_fdt);
+						auth->result = -EAGAIN;
+						break;
+					}
+					fp_say("auth(f45): genuine wrong finger (ta_rc=1064) -> -ENOENT + wait lift\n");
+					(void)vayu_fp_ta_gf_cancel(NULL);
+					(void)fp_wait_irq_low(400);
+					auth->finger_id = 0;
+					auth->result = -ENOENT;
+					fp_bio_auth_release(pid);
+					return 0;
+				}
+				/* Quality / partial capture code (1094..1099 etc.): silent re-arm, NEVER -ENOENT */
+				fp_say("auth(f45): quality/non-match ta_rc=%d -> silent re-arm\n", ta_rc);
+				(void)vayu_fp_ta_gf_cancel(NULL);
+				vayu_fp_f45_irq_require_lift(&irq_sm);
+				if (fp_gf_op_id_on != 0) op_id = ++fp_gf_op_id;
+				if (vayu_fp_ta_gf_auth_start(0, op_id, &ta_rc) != 0) break;
+			}
+			(void)vayu_fp_ta_gf_cancel(NULL);
+			fp_bio_auth_release(pid);
+			return 0;
+		}
 		if (fp_auth_settle == 1) {
 			(void)vayu_fp_ta_gf_cancel(NULL);
 			if (!fp_wait_irq_low(400)) {
@@ -3443,6 +3592,15 @@ fp_parse_args(void)
 	(void)PE_parse_boot_argn("vayu_fp_btn_guard", &fp_btn_guard, sizeof(fp_btn_guard));
 	(void)PE_parse_boot_argn("vayu_fp_qual_retry", &fp_qual_retry, sizeof(fp_qual_retry));
 	(void)PE_parse_boot_argn("vayu_fp_sleep_fix", &fp_sleep_fix, sizeof(fp_sleep_fix));
+	/* F45-01: parse vayu_fp_f45 / vayu_f45 with explicit =0 override */
+	{
+		struct vayu_fp_f45_boot_inputs fin;
+		memset(&fin, 0, sizeof(fin));
+		fin.has_f45 = PE_parse_boot_argn("vayu_f45", &fin.f45, sizeof(fin.f45));
+		fin.has_fp_f45 = PE_parse_boot_argn("vayu_fp_f45", &fin.fp_f45, sizeof(fin.fp_f45));
+		fin.has_fdt_recal = PE_parse_boot_argn("vayu_fp_fdt_recal", &fin.fdt_recal, sizeof(fin.fdt_recal));
+		vayu_fp_f45_resolve_cfg(&fin, &fp_f45_cfg);
+	}
 
 	if (fp_dummy > 4) {
 		fp_dummy = 4;
@@ -3527,10 +3685,15 @@ fp_probe(void)
 			uint32_t id = 0;
 			int chip_error = fp_milan_chip_id(&id);
 
-			if (chip_error == 0) {
+			/* F45-01: reject dead-bus 0x00000000 / 0xffffffff chip_id */
+			if (chip_error == 0 && vayu_fp_f45_chip_id_valid(id)) {
 				fp.chip.fc_chip_id = id;
 				fp.chip.fc_flags |= VAYU_FP_CF_PROBED;
 				fp_say("chip: register %#06x answers %#010x\n", GF_REG_CHIP_ID, id);
+			} else if (chip_error == 0) {
+				fp.chip.fc_chip_id = id;
+				fp_say("chip: register %#06x returned dead-bus %#010x (all-0x00/0xFF rejected)\n",
+				    GF_REG_CHIP_ID, id);
 			} else {
 				fp_say("chip: register %#06x did not answer (%d): the SE is configured, the "
 				    "part is not (vayu_fp_rst=1 pulses GPIO %u, in case the loader left it in "

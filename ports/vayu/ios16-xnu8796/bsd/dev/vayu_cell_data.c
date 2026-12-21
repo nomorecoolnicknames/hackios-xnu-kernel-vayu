@@ -146,6 +146,7 @@
 #include <sys/vayu_ipa_data.h>
 #include <sys/vayu_ipa_qmi.h>
 #include <sys/vayu_pas.h>
+#include <sys/vayu_i16_outdoor_f45_logic.h>
 
 #include "vayu_bb_qmux.h"
 
@@ -1971,28 +1972,25 @@ vayu_cell_data_start(struct vayu_qrtr *q)
 		if (PE_parse_boot_argn("vayu_cell_wda_ul_agg", &v, sizeof(v)) && v == 0) {
 			data.wda_ul_agg = 0;
 		}
-		data.wda_dl_agg = VAYU_CELL_QMAP;
 		{
-			/* f41-04: vayu_cell_failover enforces WDA DL agg=0 + 1x16384 */
-			uint32_t f37 = 0, f38 = 0, cf = 0;
-			if (PE_parse_boot_argn("vayu_f37", &f37, sizeof(f37)) && f37 != 0) data.wda_dl_agg = 0;
-			if ((PE_parse_boot_argn("vayu_f38", &f38, sizeof(f38)) && f38 != 0) ||
-			    (PE_parse_boot_argn("vayu_cell_failover", &cf, sizeof(cf)) && cf != 0)) cell_lte_fix = 1;
-			PE_parse_boot_argn("vayu_lte_fix", &cell_lte_fix, sizeof(cell_lte_fix));
-			if (cell_lte_fix != 0) {
-				data.wda_dl_agg = 0;
-				uint32_t tmp = 0;
-				if (!PE_parse_boot_argn("vayu_cell_wda_dl_datagrams", &tmp, sizeof(tmp))) {
-					data.wda_dl_datagrams = 1;
-				}
-				if (!PE_parse_boot_argn("vayu_cell_wda_dl_size", &tmp, sizeof(tmp))) {
-					data.wda_dl_size = VAYU_BBQ_WDA_DL_SIZE_FIX;
-				}
-			}
-		}
-		v = data.wda_dl_agg;
-		if (PE_parse_boot_argn("vayu_cell_wda_dl_agg", &v, sizeof(v)) && v <= 0x11) {
-			data.wda_dl_agg = v;
+			/* f45-10: enforce data.wda_dl_agg = 0 whenever vayu_cell_failover != 0 (not only vayu_f37) */
+			uint32_t f37 = 0, f38 = 0, cf = 0, lte_val = 0, tmp = 0, agg_val = 0;
+			bool has_lte, has_dgrams, has_sz, has_agg;
+			struct vayu_f45_wda_cfg wcfg;
+			(void)PE_parse_boot_argn("vayu_f37", &f37, sizeof(f37));
+			(void)PE_parse_boot_argn("vayu_f38", &f38, sizeof(f38));
+			(void)PE_parse_boot_argn("vayu_cell_failover", &cf, sizeof(cf));
+			has_lte = PE_parse_boot_argn("vayu_lte_fix", &lte_val, sizeof(lte_val));
+			has_dgrams = PE_parse_boot_argn("vayu_cell_wda_dl_datagrams", &tmp, sizeof(tmp));
+			has_sz = PE_parse_boot_argn("vayu_cell_wda_dl_size", &tmp, sizeof(tmp));
+			has_agg = PE_parse_boot_argn("vayu_cell_wda_dl_agg", &agg_val, sizeof(agg_val));
+			wcfg = vayu_f45_resolve_wda_dl_cfg(VAYU_CELL_QMAP, data.wda_dl_datagrams,
+			    data.wda_dl_size, VAYU_BBQ_WDA_DL_SIZE_FIX,
+			    f37, f38, cf, has_lte, lte_val, has_dgrams, has_sz, has_agg, agg_val);
+			data.wda_dl_agg = wcfg.wda_dl_agg;
+			data.wda_dl_datagrams = wcfg.wda_dl_datagrams;
+			data.wda_dl_size = wcfg.wda_dl_size;
+			cell_lte_fix = wcfg.cell_lte_fix;
 		}
 		v = 0;
 		data.wda_norm = PE_parse_boot_argn("vayu_cell_wda_norm", &v, sizeof(v)) && v == 1;

@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.hakios.sweetd</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/redwood/bin/sweetd</string>
+	</array>
+	<!-- macOS 13.4 remote command runner on TCP 5143 bound strictly to en2 (USB CDC-ECM 10.11.0.2/24).
+	     Gated by boot-arg sweetd=1 (exits 0 cleanly if unset; KeepAlive only restarts non-zero exits).
+	     Requires /redwood/etc/sweetd.token (mode 0600, staged at pack time, NEVER in git), compatible
+	     with gunwest:~/vayu-claude/eyes/eyes.py SWEETD_TOKEN with zero changes on gunwest. -->
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>LimitLoadToSessionType</key>
+	<string>System</string>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>POSIXSpawnType</key>
+	<string>Adaptive</string>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>StandardOutPath</key>
+	<string>/dev/console</string>
+	<key>StandardErrorPath</key>
+	<string>/dev/console</string>
+</dict>
+</plist>

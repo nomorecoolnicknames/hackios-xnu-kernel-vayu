@@ -483,6 +483,21 @@ vmt_reset_gesture_state(struct vmt_state *s)
 	s->four_peak = 0u;
 }
 
+/* F44_05_TP_SET_MODE: safe runtime toggle for applyMode()/toggleMode() when no fingers are down */
+static inline bool
+vmt_set_mode(struct vmt_state *s, bool trackpad_mode)
+{
+	if (s == NULL || !s->cfg.enabled || s->active_count != 0u) {
+		return false;
+	}
+	if (s->trackpad_mode == trackpad_mode) {
+		return true;
+	}
+	s->trackpad_mode = trackpad_mode;
+	vmt_reset_gesture_state(s);
+	return true;
+}
+
 static inline void
 vmt_emit_rel_accel(struct vmt_state *s, int32_t dx, int32_t dy, uint64_t dt_us,
     uint8_t buttons, uint16_t tag, struct vmt_out *out, int out_cap, int *count)
@@ -830,10 +845,11 @@ vmt_touch(struct vmt_state *s, uint32_t type, uint32_t finger, uint32_t raw_x, u
 			}
 			int32_t dist = vmt_dist_px(f->start_x, f->start_y, px, py);
 			if (dist >= s->cfg.tap_slop_px) {
+				/* F44_05_TP_INIT_DELTA: preserve initial displacement from start_x/start_y */
 				s->state = VMT_ONE_MOVE;
 				s->four_ruined = true;
-				uint64_t dt = now_us > prev_us ? (now_us - prev_us) : 0ULL;
-				vmt_emit_rel_accel(s, px - prev_x, py - prev_y, dt, 0u, VMT_TAG_MOVE, out, out_cap, &count);
+				uint64_t dt = now_us > f->down_us ? (now_us - f->down_us) : 0ULL;
+				vmt_emit_rel_accel(s, px - f->start_x, py - f->start_y, dt, 0u, VMT_TAG_MOVE, out, out_cap, &count);
 			}
 			return count;
 		}
@@ -853,14 +869,14 @@ vmt_touch(struct vmt_state *s, uint32_t type, uint32_t finger, uint32_t raw_x, u
 			}
 			int32_t dist = vmt_dist_px(f->start_x, f->start_y, px, py);
 			if (dist >= 4) {
-				/* Moved during double-tap-and-hold -> engage drag lock immediately */
+				/* F44_05_TP_DRAG_INIT_DELTA: preserve initial drag displacement from start_x/start_y */
 				s->state = VMT_DRAG;
 				s->held_buttons = 1u;
 				s->has_last_tap = false;
 				s->four_ruined = true;
-				uint64_t dt = now_us > prev_us ? (now_us - prev_us) : 0ULL;
+				uint64_t dt = now_us > f->down_us ? (now_us - f->down_us) : 0ULL;
 				vmt_emit(out, out_cap, &count, VMT_OUT_REL, 1u, 0, 0, 0u, 0u, VMT_TAG_DRAG);
-				vmt_emit_rel_accel(s, px - prev_x, py - prev_y, dt, 1u, VMT_TAG_DRAG, out, out_cap, &count);
+				vmt_emit_rel_accel(s, px - f->start_x, py - f->start_y, dt, 1u, VMT_TAG_DRAG, out, out_cap, &count);
 			}
 			return count;
 		}
@@ -914,7 +930,7 @@ vmt_touch(struct vmt_state *s, uint32_t type, uint32_t finger, uint32_t raw_x, u
 			if (cdist >= s->cfg.scroll_thresh_px) {
 				s->state = VMT_SCROLL;
 				s->four_ruined = true;
-				int32_t sign = s->cfg.natural_scroll ? 1 : -1;
+				int32_t sign = s->cfg.natural_scroll ? -1 : 1; /* F44_05_TP_SCROLL_SIGN_PENDING */
 				int32_t sx = (cx - s->two_last_cx) * sign;
 				int32_t sy = (cy - s->two_last_cy) * sign;
 				s->two_last_cx = cx;
@@ -947,7 +963,7 @@ vmt_touch(struct vmt_state *s, uint32_t type, uint32_t finger, uint32_t raw_x, u
 			const struct vmt_finger *b = &s->fingers[s->two_f1];
 			int32_t cx = (a->x + b->x) / 2;
 			int32_t cy = (a->y + b->y) / 2;
-			int32_t sign = s->cfg.natural_scroll ? 1 : -1;
+			int32_t sign = s->cfg.natural_scroll ? -1 : 1; /* F44_05_TP_SCROLL_SIGN_ACTIVE */
 			int32_t sx = (cx - s->two_last_cx) * sign;
 			int32_t sy = (cy - s->two_last_cy) * sign;
 			s->two_last_cx = cx;

@@ -112,6 +112,7 @@
 #include <sys/sysctl.h>
 #include <sys/vayu_fp_ta.h>
 #include <sys/vayu_fp_f43_logic.h> /* F43-11: shared TA default resolver */
+#include <sys/vayu_fp_f45_logic.h> /* F45-01: hardware-accurate Touch ID logic */
 #include <sys/vayu_scm.h>
 #include <sys/vayu_pas.h>
 extern void loader_log_putc(char c);
@@ -1356,7 +1357,8 @@ ta_memcpy_safe(void *dst, const void *src, size_t len)
 #define TA_FS_LISTENER_ID       0x0au           /* QSEECOM FILE_SERVICE (cmnlib open/close for fts_open O_RDONLY) */
 #define TA_FS_SB_SIZE           (64u * 1024u)
 #define TA_FS_SB_OFF            0x980000ULL
-#define TA_GPFILE_MAX_FILES     16u
+/* F45-01: expanded GPFILE slots (5 fingers + cal/OTP/FDT/nav/group) */
+#define TA_GPFILE_MAX_FILES     32u
 #define TA_GPFILE_MAX_FILE_SZ   (512u * 1024u)
 #define TA_GPFILE_MAX_NAME      120u
 
@@ -1378,6 +1380,11 @@ static uint64_t  ta_fs_sb_phys = 0;
 static bool      ta_fs_registered = false;
 static bool      ta_gpfile_preloaded = false;
 static uint32_t  ta_gpfile_req_count = 0;
+/* F45-01: track manifest preload count + late-mount active-group reload */
+static uint32_t  ta_gpfile_preloaded_files = 0;
+static bool      ta_gf_bringup_done = false;
+static bool      ta_gf_group_reloaded = false;
+static bool      ta_gf_group_reloading = false;
 
 static void
 ta_read_safe(void *dst, const void *src_wc, size_t len)
@@ -1557,6 +1564,12 @@ ta_gpfile_preload_one(const char *name)
 		kfree_data(buf, sz);
 		return;
 	}
+	/* F45-01: reject all-0x00/0xFF corrupted SFS calibration blobs */
+	if (!vayu_fp_f45_sfs_blob_valid(buf, sz, 4u)) {
+		note("gpfile: ignoring corrupted all-0x00/0xFF SFS blob %s (%u B)\n", full, sz);
+		kfree_data(buf, sz);
+		return;
+	}
 	struct ta_gpfile_slot *s = ta_gpfile_alloc_slot(name);
 	if (s == NULL) {
 		kfree_data(buf, sz);
@@ -1566,6 +1579,7 @@ ta_gpfile_preload_one(const char *name)
 	s->size = sz;
 	s->dirty = false;
 	s->deleted = false;
+	ta_gpfile_preloaded_files++;
 	note("gpfile: preloaded %s (%u B)\n", full, sz);
 }
 
@@ -1976,7 +1990,23 @@ vayu_fp_ta_gf_cmd(uint32_t operation_id, uint32_t cmd_id, void *payload, uint32_
 	int err = 0;
 
 	if (ta_gpfile_registered && !ta_gpfile_preloaded && rootvnode != NULLVP) {
+		uint32_t before = ta_gpfile_preloaded_files;
 		ta_gpfile_preload_manifest();
+		uint32_t loaded_now = ta_gpfile_preloaded_files - before;
+		if (!ta_gf_group_reloading &&
+		    vayu_fp_f45_need_group_reload(ta_gf_bringup_done, ta_gpfile_preloaded,
+		        loaded_now, ta_gf_group_reloaded)) {
+			ta_gf_group_reloading = true;
+			ta_gf_group_reloaded = true;
+			uint8_t gbuf[192];
+			int32_t grc = -1;
+			memset(gbuf, 0, sizeof(gbuf));
+			*(uint32_t *)(gbuf + 96) = 0;
+			(void)vayu_fp_ta_gf_cmd(1, GF_CMD_SET_ACTIVE_GROUP, gbuf, sizeof(gbuf), &grc);
+			note("gpfile: late-mount reload (%u file(s)) -> SET_ACTIVE_GROUP(0) rc=%d\n",
+			    loaded_now, grc);
+			ta_gf_group_reloading = false;
+		}
 	}
 	lck_mtx_lock(ta_gf_lock);
 	if (ta_app_id == 0) {
@@ -2072,12 +2102,12 @@ vayu_fp_ta_gf_irq(uint32_t *irq_type_out, uint32_t *op_out, uint32_t *mode_out,
 		return err;
 	}
 
+	/* F45-01: GF_CMD_IRQ accumulator fixes best_fid=0 freeze, ta_rc_err poison & 0xffffffff garbage */
 	uint32_t step = 1;
 	int32_t ta_rc = -1;
-	int32_t ta_rc_err = 0;
 	uint32_t irq_type = 0, op = 0, mode = 0, grp = 0, fid = 0, rem = 0, extra = 0;
-	uint32_t best_irq = 0, best_op = 0, best_mode = 0, best_grp = 0, best_fid = 0, best_rem = 0;
-	bool have_best = false;
+	struct vayu_fp_f45_gf_irq_acc acc;
+	vayu_fp_f45_gf_acc_init(&acc);
 
 	for (unsigned pass = 0; pass < 8; pass++) {
 		struct gf_qsee_cmd req;
@@ -2121,11 +2151,8 @@ vayu_fp_ta_gf_irq(uint32_t *irq_type_out, uint32_t *op_out, uint32_t *mode_out,
 			}
 			note("gf_img(step=%u): nonzero_words=%u low_byte_sum=%u\n", step, nonzero, energy);
 		}
-		if (ta_rc != 0 && ta_rc_err == 0) ta_rc_err = ta_rc;
-		if ((irq_type & 0x80u) != 0 && !have_best) {
-			best_irq = irq_type; best_op = op; best_mode = mode;
-			best_grp = grp; best_fid = fid; best_rem = rem;
-			have_best = true;
+		if (err == 0) {
+			vayu_fp_f45_gf_acc_feed(&acc, irq_type, op, mode, grp, fid, rem, ta_rc);
 		}
 		note("gf_irq(pass=%u in_step=%u): err=%d ta_rc=%d irq=%#x op=%u mode=%u grp=%u fid=%u rem=%u ex=%u out_step=%u\n",
 		    pass, step, err, ta_rc, irq_type, op, mode, grp, fid, rem, extra, next_step);
@@ -2148,17 +2175,21 @@ vayu_fp_ta_gf_irq(uint32_t *irq_type_out, uint32_t *op_out, uint32_t *mode_out,
 	}
 	lck_mtx_unlock(ta_gf_lock);
 	ta_gpfile_flush_if_dirty_unlocked();
-	if (have_best && (irq_type & 0x80u) == 0) {
-		irq_type = best_irq; op = best_op; mode = best_mode;
-		grp = best_grp; fid = best_fid; rem = best_rem;
+	{
+		uint32_t final_irq = 0, final_fid = 0;
+		int32_t final_rc = ta_rc;
+		enum vayu_fp_f45_gf_outcome out = vayu_fp_f45_gf_acc_finalize(&acc, &final_irq, &final_fid, &final_rc);
+		if (out == VAYU_FP_F45_GF_GARBAGE && err == 0) {
+			err = EIO;
+		}
+		if (irq_type_out) *irq_type_out = final_irq;
+		if (op_out) *op_out = acc.op;
+		if (mode_out) *mode_out = acc.mode;
+		if (group_out) *group_out = acc.grp;
+		if (finger_out) *finger_out = final_fid;
+		if (samples_rem_out) *samples_rem_out = acc.rem;
+		if (ta_rc_out) *ta_rc_out = final_rc;
 	}
-	if (irq_type_out) *irq_type_out = irq_type;
-	if (op_out) *op_out = op;
-	if (mode_out) *mode_out = mode;
-	if (group_out) *group_out = grp;
-	if (finger_out) *finger_out = fid;
-	if (samples_rem_out) *samples_rem_out = rem;
-	if (ta_rc_out) *ta_rc_out = ta_rc_err != 0 ? ta_rc_err : ta_rc;
 	return err;
 }
 
@@ -2294,6 +2325,41 @@ vayu_fp_ta_gf_remove(uint32_t group_id, uint32_t finger_id, int32_t *ta_rc_out)
 		ta_gpfile_flush_dirty_unlocked();
 	}
 	return ta_gf_return_code(err, ta_rc);
+}
+
+/* F45-01: invalidate stale gf_fdt_base.so and recalibrate FDT on clean air */
+int
+vayu_fp_ta_gf_recal_fdt(int32_t *ta_rc_out)
+{
+	int32_t rc = -1;
+	uint8_t buf[192];
+
+	if (!ta_gf_real_enabled || ta_app_id == 0) {
+		if (ta_rc_out) *ta_rc_out = -1;
+		return ENOTCONN;
+	}
+	(void)vayu_fp_ta_gf_cancel(NULL);
+	lck_mtx_lock(ta_smc_lock);
+	{
+		struct ta_gpfile_slot *fdt = ta_gpfile_find("gf_fdt_base.so");
+		if (fdt != NULL) {
+			if (fdt->data != NULL && fdt->size > 0) {
+				kfree_data(fdt->data, fdt->size);
+			}
+			fdt->data = NULL;
+			fdt->size = 0;
+			fdt->deleted = true;
+			fdt->dirty = true;
+		}
+	}
+	lck_mtx_unlock(ta_smc_lock);
+	ta_gpfile_flush_if_dirty_unlocked();
+	memset(buf, 0, sizeof(buf));
+	int err = vayu_fp_ta_gf_cmd(1, GF_CMD_INIT_FINISHED, buf, sizeof(buf), &rc);
+	ta_gpfile_flush_if_dirty_unlocked();
+	note("gf_recal_fdt: cleared stale gf_fdt_base.so + INIT_FINISHED -> err=%d ta_rc=%d\n", err, rc);
+	if (ta_rc_out) *ta_rc_out = rc;
+	return err;
 }
 
 static int
@@ -2493,9 +2559,11 @@ ta_gf_bringup_real(void)
 			(void)ta_gf_run_step(5);
 		}
 		ta_gpfile_flush_if_dirty_unlocked();
+		ta_gf_bringup_done = true;
 		return;
 	}
 	(void)ta_gf_run_step(10);
+	ta_gf_bringup_done = true;
 }
 
 /*

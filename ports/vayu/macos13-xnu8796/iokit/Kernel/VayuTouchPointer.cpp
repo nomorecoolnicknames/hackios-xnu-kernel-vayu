@@ -117,6 +117,7 @@
 #include <kern/thread_call.h>
 #include <libkern/c++/OSArray.h>
 #include <pexpert/pexpert.h>
+#include <sys/systm.h> /* F44_05_VTP_INC_TPLOG */
 #include <sys/sysctl.h>
 
 #include "hid/IOHIDEventService.h"
@@ -125,7 +126,27 @@
 #include "hid/IOHIDUsageTables.h"
 #include "VayuTouchGesture.h"
 #include "vayu_mac_trackpad.h" /* N08_MAC13_TRACKPAD */
+#include "vayu_mac13_input_disp_f44_logic.h" /* F44_05_VTP_LOGIC_AND_TPLOG */
 #include "MiniDrivers.h"
+
+extern "C" void loader_log_putc(char c);
+static void tpLog(const char * format, ...) __printflike(1, 2);
+
+static void
+tpLog(const char * format, ...)
+{
+	char line[512];
+	va_list list;
+
+	va_start(list, format);
+	vsnprintf(line, sizeof(line), format, list);
+	va_end(list);
+	for (const char * c = line; *c != 0; c++) {
+		loader_log_putc(*c);
+	}
+	(IOLog)("%s", line);
+}
+#define IOLog(...) tpLog(__VA_ARGS__)
 
 extern "C" uint64_t mach_absolute_time(void);
 extern "C" void hakios_touch_panel_size(uint32_t *width, uint32_t *height);
@@ -166,6 +187,7 @@ static bool gVayuPwrBtn;        /* macos_pwr_btn=1: the side button as macOS's p
 static uint64_t gVayuPwrHoldUs; /* how long it is held to be that key (macos_pwr_btn_hold_ms) */
 static uint32_t gVayuReports[4], gVayuKeys;     /* reports by kind, key events: for macos_hid_test */
 static bool gVayuTouchUx;       /* macos_touch_ux=1: the comfortable pointer (and the volume chord) */
+static bool gVayuBtnChords;     /* F44_05_VTP_BTN_CHORDS_FLAG: macos_btn_chords=1 owned by hakios.buttons.c */
 static int gVayuTouchMode;      /* macos_touch_mode / the chord: 0 absolute, 1 trackpad (the machine's, at its next sample) */
 static int gVayuTouchModeSet;   /* what the machine has: 0 absolute, 1 trackpad */
 static uint64_t gVayuVolUpAt, gVayuVolDownAt;   /* when each volume key went down (0: up) */
@@ -224,6 +246,7 @@ class VayuHIDButtons : public IOHIDEventService {
 public:
 	bool configure(void);
 	void key(uint32_t button, bool down, uint64_t stamp);
+	void cancelHold(void); /* F44_05_VTP_CANCEL_HOLD_DECL */
 protected:
 	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return kHIDPage_Consumer; }
 	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return kHIDUsage_Csmr_ConsumerControl; }
@@ -288,6 +311,10 @@ VayuTouchPointer::configureTrackpad(const struct vmt_config *cfg)
 		IOLockLock(fLock);
 	}
 	vmt_init(&fTrackpad, cfg);
+	if (cfg != NULL && cfg->enabled) { /* F44_05_VTP_CFG_TP_SAFE_FALLBACK */
+		/* Keep relative fallback active so 4-finger tap never drops into broken absolute mode */
+		fGesture.cfg.relative = vayu_f44_trackpad_fallback_relative(true, fGesture.cfg.relative);
+	}
 	if (fLock != NULL) {
 		IOLockUnlock(fLock);
 	}
@@ -434,34 +461,65 @@ VayuTouchPointer::deliverTrackpad(const struct vmt_out *out, int count, uint64_t
 		IOHIDEvent *event = NULL;
 
 		switch (o->kind) {
-		case VMT_OUT_REL:
+		case VMT_OUT_REL: /* F44_05_VTP_DELIVER_TP */
 			event = IOHIDEvent::relativePointerEvent(stamp, o->a, o->b, 0, o->buttons, fRelButtons);
 			if (event != NULL) {
 				fRelButtons = o->buttons;
+				gVayuReports[VTG_REL]++;
 			}
 			break;
-		case VMT_OUT_SCROLL: /* F41_08_MAC13_TP_DELIVER: propagate pixel-units flag matching deliver() */
+		case VMT_OUT_SCROLL:
 			event = IOHIDEvent::scrollEvent(stamp, o->a, o->b, 0,
 			    gVayuScrollPx ? kIOHIDEventOptionIsPixelUnits : 0);
-			break;
-		case VMT_OUT_ZOOM:
-			/* Optional magnification bridge; key-combo mode emits VMT_OUT_KEY_COMBO directly */
-			if (gVayuHIDLog) {
-				IOLog("VayuTouchPointer: trackpad zoom delta=%d q8=%d\n", o->a, o->b);
+			if (event != NULL) {
+				gVayuReports[VTG_SCROLL]++;
 			}
 			break;
+		case VMT_OUT_ZOOM: {
+			/* Wire VMT_OUT_ZOOM: Cmd+/Cmd- under pinch_key_mode=1, else native zoomEvent */
+			bool batch_has_pinch_key = false;
+			for (int j = 0; j < count; j++) {
+				if (out[j].kind == VMT_OUT_KEY_COMBO && out[j].tag == VMT_TAG_PINCH) {
+					batch_has_pinch_key = true;
+					break;
+				}
+			}
+			if (fTrackpad.cfg.pinch_key_mode) {
+				uint16_t zmod = 0, zkey = 0;
+				if (!batch_has_pinch_key &&
+				    vayu_f44_zoom_to_key_combo(o->a, fTrackpad.cfg.pinch_thresh_px, &zmod, &zkey)) {
+					if (vmt_dispatch_key_combo(gVayuKeyboard != NULL, vayu_trackpad_hid_key_cb, NULL, zmod, zkey)) {
+						gVayuKeys += 2;
+					}
+				}
+			} else {
+				IOFixed zfix = (IOFixed)vayu_f44_zoom_q8_to_fixed16(o->b);
+				if (zfix != 0) {
+					event = IOHIDEvent::zoomEvent(stamp, 0, 0, zfix, 0);
+				}
+			}
+			if (gVayuHIDLog) {
+				IOLog("VayuTouchPointer: trackpad zoom delta=%d q8=%d pinch_keys=%u\n",
+				    o->a, o->b, fTrackpad.cfg.pinch_key_mode ? 1u : 0u);
+			}
+			break;
+		}
 		case VMT_OUT_KEY_COMBO:
-			/* Real runtime gVayuKeyboard != NULL check (weak symbol check is always true in same TU) */
-			(void)vmt_dispatch_key_combo(gVayuKeyboard != NULL, vayu_trackpad_hid_key_cb, NULL,
-			    o->mod_usage, o->key_usage);
+			if (vmt_dispatch_key_combo(gVayuKeyboard != NULL, vayu_trackpad_hid_key_cb, NULL,
+			    o->mod_usage, o->key_usage)) {
+				gVayuKeys += 2;
+			}
 			break;
 		case VMT_OUT_MODE_TOGGLE:
-			setProperty("VayuMode", o->a ? "trackpad" : (fGesture.cfg.relative ? "trackpad" : "absolute"));
+			gVayuTouchMode = gVayuTouchModeSet = (o->a != 0) ? 1 : 0;
 			if (o->a == 0) {
 				struct vtg_config saved_cfg = fGesture.cfg;
+				saved_cfg.relative = vayu_f44_trackpad_fallback_relative(fTrackpad.cfg.enabled, saved_cfg.relative);
 				vtg_init(&fGesture, &saved_cfg);
 			}
-			IOLog("VayuTouchPointer: 4-finger tap -> %s mode\n", o->a ? "trackpad" : "direct");
+			setProperty("VayuMode", o->a ? "trackpad" : (fGesture.cfg.relative ? "trackpad-basic" : "absolute"));
+			IOLog("VayuTouchPointer: 4-finger tap -> %s mode (clients=%u)\n",
+			    o->a ? "trackpad" : (fGesture.cfg.relative ? "trackpad-basic" : "absolute"), clientCount());
 			break;
 		default:
 			break;
@@ -500,6 +558,7 @@ VayuTouchPointer::post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, u
 	bool scrolled;
 
 	IOLockLock(fLock);
+	applyMode(); /* F44_05_VTP_POST_APPLYMODE: apply kern.macos_touch_mode before trackpad dispatch */
 	if (fTrackpad.cfg.enabled) { /* N08_MAC13_TRACKPAD */
 		bool was_tp = vmt_is_trackpad_mode(&fTrackpad);
 		struct vmt_out tp_out[VMT_OUT_MAX];
@@ -513,7 +572,6 @@ VayuTouchPointer::post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, u
 			return;
 		}
 	}
-	applyMode(); /* F41_08_MAC13_TP_APPLYMODE: restore kern.macos_touch_mode & volume-chord */
 	before = fGesture.state;
 	scrolled = fGesture.scrolled;
 	count = vtg_touch(&fGesture, type, finger, x, y, abs_to_us(stamp), out);
@@ -572,10 +630,35 @@ VayuTouchPointer::timerFired(thread_call_param_t param, thread_call_param_t)
 void
 VayuTouchPointer::applyMode(void)
 {
+	/* F44_05_VTP_APPLY_TOGGLE_MODE: keep fTrackpad.trackpad_mode & safe relative fallback in sync */
 	bool want = gVayuTouchMode != 0;
 
+	if (fTrackpad.cfg.enabled) {
+		bool cur = vmt_is_trackpad_mode(&fTrackpad);
+		if (!gVayuTouchUx) {
+			gVayuTouchMode = cur ? 1 : 0;
+			gVayuTouchModeSet = gVayuTouchMode;
+			return;
+		}
+		if (cur == want) {
+			gVayuTouchModeSet = want ? 1 : 0;
+			return;
+		}
+		if (!vmt_set_mode(&fTrackpad, want)) {
+			gVayuTouchMode = gVayuTouchModeSet;
+			return;
+		}
+		if (!want) {
+			(void)vtg_set_mode(&fGesture, vayu_f44_trackpad_fallback_relative(true, fGesture.cfg.relative));
+		}
+		gVayuTouchModeSet = want ? 1 : 0;
+		setProperty("VayuMode", want ? "trackpad" : "trackpad-basic");
+		IOLog("VayuTouchPointer: %s mode, applied at the next sample (fTrackpad synced)\n",
+		    want ? "trackpad" : "trackpad-basic");
+		return;
+	}
 	if (!gVayuTouchUx) {
-		gVayuTouchMode = gVayuTouchModeSet;     /* (macos_touch_ux=1 only: macos_hid_rel is fixed at start) */
+		gVayuTouchMode = gVayuTouchModeSet;
 		return;
 	}
 	if ((fGesture.cfg.relative ? 1 : 0) == (want ? 1 : 0)) {
@@ -583,7 +666,7 @@ VayuTouchPointer::applyMode(void)
 		return;
 	}
 	if (!vtg_set_mode(&fGesture, want)) {
-		gVayuTouchMode = gVayuTouchModeSet;     /* (a finger is down: the machine keeps the mode it has) */
+		gVayuTouchMode = gVayuTouchModeSet;
 		return;
 	}
 	gVayuTouchModeSet = want;
@@ -602,6 +685,23 @@ VayuTouchPointer::toggleMode(void)
 		return false;
 	}
 	IOLockLock(fLock);
+	if (fTrackpad.cfg.enabled) {
+		bool want = !vmt_is_trackpad_mode(&fTrackpad);
+		ok = vmt_set_mode(&fTrackpad, want);
+		if (ok) {
+			if (!want) {
+				(void)vtg_set_mode(&fGesture, vayu_f44_trackpad_fallback_relative(true, fGesture.cfg.relative));
+			}
+			gVayuTouchMode = want ? 1 : 0;
+			gVayuTouchModeSet = gVayuTouchMode;
+			setProperty("VayuMode", want ? "trackpad" : "trackpad-basic");
+			IOLog("VayuTouchPointer: %s mode (fTrackpad synced)\n", want ? "trackpad" : "trackpad-basic");
+		} else {
+			IOLog("VayuTouchPointer: the mode is not switched while a finger is down\n");
+		}
+		IOLockUnlock(fLock);
+		return ok;
+	}
 	ok = vtg_set_mode(&fGesture, !fGesture.cfg.relative);
 	if (ok) {
 		gVayuTouchMode = fGesture.cfg.relative ? 1 : 0;
@@ -773,12 +873,35 @@ vayuChord(uint32_t button, bool down, uint64_t stamp)
 	return false;
 }
 
+/* F44_05_VTP_CANCEL_HOLD_IMPL: cancel power hold/sleep when Power+Vol chord fires in hakios.buttons.c */
+void
+VayuHIDButtons::cancelHold(void)
+{
+	if (fLock == NULL || fHold == NULL) {
+		return;
+	}
+	IOLockLock(fLock);
+	if (fDown) {
+		fLong = true;
+		thread_call_cancel(fHold);
+	}
+	IOLockUnlock(fLock);
+}
+
+extern "C" void
+vayu_hid_cancel_power_hold(void)
+{
+	if (gVayuButtons != NULL) {
+		gVayuButtons->cancelHold();
+	}
+}
+
 void
 VayuHIDButtons::key(uint32_t button, bool down, uint64_t stamp)
 {
 	UInt32 usage;
 
-	if (gVayuTouchUx && (button == HAKIOS_BUTTON_VOLUME_UP || button == HAKIOS_BUTTON_VOLUME_DOWN) &&
+	if (gVayuTouchUx && !gVayuBtnChords && (button == HAKIOS_BUTTON_VOLUME_UP || button == HAKIOS_BUTTON_VOLUME_DOWN) &&
 	    vayuChord(button, down, stamp)) {
 		return;                 /* (the chord's own keys are not macOS's) */
 	}
@@ -1062,6 +1185,11 @@ VayuTouchPointerStart(void)
 	 */
 	PE_parse_boot_argn("macos_touch_ux", &touch_ux, sizeof(touch_ux));
 	gVayuTouchUx = touch_ux != 0;
+	{
+		uint32_t btn_chords = 0; /* F44_05_VTP_PARSE_CHORDS */
+		PE_parse_boot_argn("macos_btn_chords", &btn_chords, sizeof(btn_chords));
+		gVayuBtnChords = btn_chords != 0;
+	}
 	if (gVayuTouchUx) {
 		if (!slop_given) {
 			slop = 12;              /* (~0.8 mm: a finger held still, not a finger that shakes) */
@@ -1160,7 +1288,9 @@ VayuTouchPointerStart(void)
 			tp_cfg.tap_slop_px = (int32_t)slop;
 			tp_cfg.long_press_us = (uint64_t)long_ms * 1000ULL;
 			pointer->configureTrackpad(&tp_cfg);
-			IOLog("VayuTouchPointer: virtual trackpad ON (natural=%u pinch_keys=%u)\n", tp_nat != 0, tp_pkeys != 0);
+			gVayuTouchMode = gVayuTouchModeSet = 1; /* F44_05_VTP_START_SYNC */
+			IOLog("VayuTouchPointer: virtual trackpad ON (natural=%u pinch_keys=%u rot=%u)\n",
+			    tp_nat != 0, tp_pkeys != 0, rot);
 		}
 		if (attachAndStart(pointer, resources)) {
 			gVayuPointer = pointer;

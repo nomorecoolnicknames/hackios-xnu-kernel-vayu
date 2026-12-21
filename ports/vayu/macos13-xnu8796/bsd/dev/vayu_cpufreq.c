@@ -775,6 +775,7 @@ static struct {
 	bool started;                           /* the thread is up (both boot-args may ask for it) */
 	bool sdp_hold;                          /* charging from a PC port (SDP, 500 mA) with the battery low: level 2 */
 	uint32_t sdp_on, sdp_below;             /* vayu_sdp_slow (default 1), vayu_sdp_below (default 50 %) */
+	uint32_t sdp_icl_lift;                  /* F44_04_SDP_ICL_LIFT_FIELD: vayu_sdp_icl_lift=1 (default 0) */
 	volatile bool stopped;                  /* set by vayu_cpufreq_quiesce(): no more writes */
 } thermal;
 
@@ -1368,12 +1369,38 @@ thermal_apply(void)
  * slowest rows (level 2) -- while plugged into an SDP with the battery under vayu_sdp_below %; let go at 5 % more,
  * or when the cable comes out or the port is not an SDP. vayu_sdp_slow=0: never.
  */
+/* F44_04_SDP_CHECK_ICL_VBAT: read-only PM8150B FG VBAT (0x241, 0xa0/a1 shadow 0xa6/a7) */
+static bool
+sdp_read_vbat_mv(uint32_t *out_mv)
+{
+	uint8_t a[2], b[2];
+
+	for (int tries = 0; tries < 3; tries++) {
+		if (!hakios_spmi_peek(0x241, 0xa0, &a[0]) || !hakios_spmi_peek(0x241, 0xa1, &a[1]) ||
+		    !hakios_spmi_peek(0x241, 0xa6, &b[0]) || !hakios_spmi_peek(0x241, 0xa7, &b[1])) {
+			return false;
+		}
+		if (a[0] == b[0] && a[1] == b[1]) {
+			uint16_t raw = (uint16_t)((uint16_t)a[1] << 8 | a[0]);
+			uint32_t mv = (uint32_t)(((uint64_t)raw * 122070ULL) / 1000000ULL);
+			if (mv > 2500u && mv < 5000u) {
+				*out_mv = mv;
+				return true;
+			}
+			return false;
+		}
+	}
+	return false;
+}
+
 static void
 sdp_check(void)
 {
-	uint8_t usbin, apsd, soc[2];
+	uint8_t usbin, apsd, soc[2], icl_raw = 0;
 	bool plugged, sdp, held = thermal.sdp_hold;
-	uint32_t percent;
+	bool icl_ok = false, vbat_ok = false;
+	uint32_t percent, icl_ma = 0, vbat_mv = 0;
+	const char *why = NULL;
 
 	if (!thermal.sdp_on || !hakios_spmi_peek(0x213, 0x10, &usbin) || !hakios_spmi_peek(0x213, 0x08, &apsd) ||
 	    !hakios_spmi_peek(0x240, 0x09, &soc[0]) || !hakios_spmi_peek(0x240, 0x0a, &soc[1]) || soc[0] != soc[1]) {
@@ -1382,15 +1409,47 @@ sdp_check(void)
 	plugged = (usbin & 0x10) != 0;
 	sdp = (apsd & 0x01) != 0;
 	percent = (soc[0] * 100u + 127) / 255;
-	if (!held && plugged && sdp && percent < thermal.sdp_below) {
-		thermal.sdp_hold = true;
-	} else if (held && (!plugged || !sdp || percent >= thermal.sdp_below + 5)) {
-		thermal.sdp_hold = false;
+	if (thermal.sdp_icl_lift != 0 && plugged && sdp) {
+		icl_ok = hakios_spmi_peek(0x213, 0x70, &icl_raw);
+		if (icl_ok) {
+			icl_ma = (uint32_t)icl_raw * 50u;
+		}
+		vbat_ok = sdp_read_vbat_mv(&vbat_mv);
+		if (vbat_ok && vbat_mv < 3500u) {
+			/* Emergency low-battery guard: never brown out < 3500 mV */
+			thermal.sdp_hold = true;
+			why = "emerg vbat < 3500 mV";
+		} else if (icl_ok && icl_ma >= 900u && vbat_ok && vbat_mv >= 3600u) {
+			/* Raised ICL (>= 900 mA) with healthy VBAT (>= 3600 mV): lift SDP hold */
+			thermal.sdp_hold = false;
+			why = "icl >= 900 mA & vbat >= 3600 mV";
+		} else if (icl_ok && icl_ma >= 900u && vbat_ok && !held) {
+			/* Hysteresis band 3500..3599 mV while already lifted: stay lifted */
+			thermal.sdp_hold = false;
+		} else if (!held && percent < thermal.sdp_below) {
+			thermal.sdp_hold = true;
+		} else if (held && percent >= thermal.sdp_below + 5) {
+			thermal.sdp_hold = false;
+		}
+	} else {
+		if (!held && plugged && sdp && percent < thermal.sdp_below) {
+			thermal.sdp_hold = true;
+		} else if (held && (!plugged || !sdp || percent >= thermal.sdp_below + 5)) {
+			thermal.sdp_hold = false;
+		}
 	}
 	if (thermal.sdp_hold != held) {
-		tell("thermal: vayu: SDP hold %s (cable %s, APSD %#x%s, battery %u %%; below %u %% holds)\n", thermal.sdp_hold ? "ON: the "
-		    "slowest rows while a 500 mA PC port charges" : "off", plugged ? "in" : "out", apsd, sdp ? " = SDP" : "", percent,
-		    thermal.sdp_below);
+		if (thermal.sdp_icl_lift != 0) {
+			tell("thermal: vayu: SDP hold %s (cable %s, APSD %#x%s, battery %u %%; below %u %% holds; "
+			    "icl %u mA, vbat %u mV%s%s)\n",
+			    thermal.sdp_hold ? "ON: the slowest rows while a 500 mA PC port charges" : "off",
+			    plugged ? "in" : "out", apsd, sdp ? " = SDP" : "", percent, thermal.sdp_below,
+			    icl_ma, vbat_mv, why != NULL ? ", " : "", why != NULL ? why : "");
+		} else {
+			tell("thermal: vayu: SDP hold %s (cable %s, APSD %#x%s, battery %u %%; below %u %% holds)\n", thermal.sdp_hold ? "ON: the "
+			    "slowest rows while a 500 mA PC port charges" : "off", plugged ? "in" : "out", apsd, sdp ? " = SDP" : "", percent,
+			    thermal.sdp_below);
+		}
 	}
 }
 
@@ -1698,9 +1757,15 @@ vayu_thermal_init(void)
 	thermal.hold_ms = hold > 60000 ? 60000 : hold;
 	thermal.sdp_on = 1;
 	thermal.sdp_below = 50;
+	thermal.sdp_icl_lift = 0;
 	PE_parse_boot_argn("vayu_sdp_slow", &thermal.sdp_on, sizeof(thermal.sdp_on));
 	PE_parse_boot_argn("vayu_sdp_below", &thermal.sdp_below, sizeof(thermal.sdp_below));
+	PE_parse_boot_argn("vayu_sdp_icl_lift", &thermal.sdp_icl_lift, sizeof(thermal.sdp_icl_lift)); /* F44_04_SDP_ICL_LIFT_BOOTARG */
 	thermal.sdp_below = thermal.sdp_below > 95 ? 95 : thermal.sdp_below;
+	if (thermal.sdp_icl_lift != 0) {
+		tell("thermal: vayu: vayu_sdp_icl_lift=1: lift SDP hold when ICL >= 900 mA & VBAT >= 3600 mV "
+		    "(emergency guard < 3500 mV, sdp_below=%u %%)\n", thermal.sdp_below);
+	}
 	if (on == 0 && !governor.on) {
 		tell("thermal: vayu: off (vayu_thermal=0)\n");
 		return;

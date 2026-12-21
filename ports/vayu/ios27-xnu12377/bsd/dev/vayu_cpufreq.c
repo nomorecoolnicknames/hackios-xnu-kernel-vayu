@@ -128,6 +128,8 @@
 #include <sys/systm.h>
 #include <sys/vayu_12377_abi.h>
 #include <sys/vayu_cpufreq.h>
+#include <sys/vayu_i27_fluency_f45_logic.h>  /* F45_05_CPUFREQ_INC */
+extern uint32_t (*hakios_display_frames)(void);
 #include <sys/vayu_display_power.h>
 #include <sys/vayu_dma_compat.h>
 #include <sys/vayu_input.h>
@@ -136,6 +138,7 @@
 #include <sys/vayu_mdp.h>
 #include <sys/vayu_spmi.h>
 #include <sys/vayu_tzlog.h>
+#include <sys/vayu_i27_outdoor_f45_logic.h>
 #include "vayu_gov_target.h"
 /* B-f33: the floor/boost/thermal-cap arithmetic (vayu_cpufreq_f33_logic.h, host-tested by tools/vayu/tests/f33) */
 #include "vayu_cpufreq_f33_logic.h"
@@ -571,9 +574,11 @@ raise_l3(bool dry)
 	l3_raised.base = base;
 	l3_raised.was = l3_raised.rest = state;
 	{
-		uint32_t _f38 = 0, _l3low = 0;
+		/* F45-09: L3 low via vayu_i27_power_save (explicit vayu_l3_low=0 overrides) */
+		uint32_t _f38 = 0, _pwr = 0, _l3low = 0;
 		(void)PE_parse_boot_argn("vayu_i27_f38", &_f38, sizeof(_f38));
-		_l3low = (_f38 != 0) ? 1u : 0u;
+		(void)PE_parse_boot_argn("vayu_i27_power_save", &_pwr, sizeof(_pwr));
+		_l3low = (_f38 != 0 || _pwr != 0) ? 1u : 0u;
 		(void)PE_parse_boot_argn("vayu_l3_low", &_l3low, sizeof(_l3low));
 		if (_l3low != 0) {
 			l3_raised.rest = 0;
@@ -885,6 +890,7 @@ static struct {
 	uint32_t sdp_on, sdp_below;             /* vayu_sdp_slow (default 1), vayu_sdp_below (default 50 %) */
 	bool sdp_icl;                           /* vayu_sdp_icl=1: the charger's own input limit decides the hold */
 	uint32_t sdp_ma;                        /* vayu_sdp_ma (default 500): the limit of a port that drains */
+	bool sdp_icl_lift;                      /* F45_05_CPUFREQ_THERMAL_FIELDS: vayu_sdp_icl_lift=1 */
 	volatile bool stopped;                  /* set by vayu_cpufreq_quiesce(): no more writes */
 } thermal;
 
@@ -970,6 +976,13 @@ static struct {
 	uint32_t head, up, down, dwell_ms;      /* cpufreq_gov_head/_up/_down/_dwell_ms */
 	uint32_t boost_pct;                     /* cpufreq_touch_boost_pct */
 	bool boost_fix;                         /* cpufreq_touch_boost_fix=1: the hold in real milliseconds */
+	bool touch_poke;                        /* F45_05_CPUFREQ_GOV_FIELDS: cpufreq_touch_poke=1 */
+	uint64_t last_poke_ns;                  /* rate-limit OSM writes on multi-finger touch */
+	uint32_t latch_ms;                      /* cpufreq_touch_boost_latch_ms: inertial scroll tail */
+	uint64_t boost_off_ns;                  /* monotonic ns when touch boost last dropped */
+	uint32_t ui_floor;                      /* cpufreq_ui_floor=1: >=3/4 row while frames present */
+	uint32_t ui_floor_ms;                   /* cpufreq_ui_floor_ms (50..2000, default 200) */
+	uint64_t ui_floor_until;                /* active-display UI floor deadline, ns */
 	bool util;                              /* cpufreq_gov_util=1: the load taken of the top, as ondemand */
 	uint64_t boot_hold_until;               /* cpufreq_boot_hold: the top rows until this uptime, ns (0: none) */
 	bool boot_held;                         /* the last sample was within it (for the one line when it ends) */
@@ -996,6 +1009,7 @@ static struct {
  * these: f33_policy.on is false and governor_floor_sample() returns at its first line.
  */
 static struct vayu_cf33_policy f33_policy;
+static bool cpufreq_power_save_f45;     /* F45-09 (vayu_i27_power_save=1): screen-off floor relaxation */
 static struct vayu_cf33_ladder f33_ladder[OSM_DOMAINS];
 
 /*
@@ -1086,6 +1100,52 @@ vayu_cpufreq_rows(uint32_t row[OSM_DOMAINS], uint32_t mhz[OSM_DOMAINS])
 		row[domain] = wanted_row(domain, &khz);
 		mhz[domain] = khz / 1000;
 	}
+}
+
+/* F45_05_CPUFREQ_TOUCH_POKE_FN: immediate OSM boost on VAYU_TOUCH_DOWN (cuts 0-100ms governor lag) */
+void vayu_cpufreq_touch_poke(void);
+void
+vayu_cpufreq_touch_poke(void)
+{
+	uint64_t now;
+	if (!governor.on || !governor.touch_poke) {
+		return;
+	}
+	now = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+	if (!vayu_f45_touch_poke_allowed(governor.touch_poke, governor.touch_boost != 0,
+	    thermal.stopped, vayu_lowpower != 0, thermal.level, thermal.sdp_hold,
+	    governor.screen_hold, now, governor.last_poke_ns, VAYU_F45_TOUCH_POKE_MIN_GAP_NS)) {
+		return;
+	}
+	governor.last_poke_ns = now;
+	for (uint32_t domain = 0; domain < OSM_DOMAINS && !thermal.stopped; domain++) {
+		struct raised_domain *d = &raised[domain];
+		uint32_t row;
+		if (!d->managed || d->base == 0) {
+			continue;
+		}
+		if (governor.prop && d->steps >= 2) {
+			uint32_t st = vayu_f45_touch_boost_step(d->ladder_khz, d->steps, governor.boost_pct);
+			row = d->ladder_row[st];
+			if (st < governor.step[domain]) {
+				governor.step[domain] = st;
+			}
+		} else {
+			row = d->row[0];
+		}
+		if (row > d->written) {
+			d->wrote = true;
+			*(volatile uint32_t *)(d->base + OSM_PERF_STATE) = row;
+			if (d->per_core) {
+				for (uint32_t core = 1; core < osm_cores[domain]; core++) {
+					*(volatile uint32_t *)(d->base + OSM_PERF_STATE + 4 * core) = row;
+				}
+			}
+			d->written = row;
+		}
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
 }
 
 /*
@@ -1218,19 +1278,21 @@ governor_prop_sample(uint32_t domain, uint32_t most)
 	 */
 	want = ladder_step_for(d, vayu_gov_target_khz(d->ladder_khz[now], d->ladder_khz[0], share, head,
 	    governor.util));
-	if (governor.boost) {
-		uint64_t most_khz = (uint64_t)d->ladder_khz[0] * governor.boost_pct / 100;
-		uint32_t floor = d->steps - 1;
-
-		/* a finger: at least the fastest step at no more than boost_pct of the top */
-		for (uint32_t i = 0; i < d->steps; i++) {
-			if (d->ladder_khz[i] <= most_khz) {
-				floor = i;
-				break;
-			}
-		}
+	nanoseconds = now_ns();  /* F45_05_CPUFREQ_LATCH_UIFLOOR */
+	if (governor.boost || vayu_f45_latch_active(governor.latch_ms, governor.boost_off_ns, nanoseconds)) {
+		uint32_t floor = vayu_f45_touch_boost_step(d->ladder_khz, d->steps, governor.boost_pct);
 		if (floor < want) {
 			want = floor;
+		}
+	}
+	if (governor.ui_floor != 0) {
+		bool active = (hakios_display_frames != NULL && hakios_display_frames() != 0);
+		if (vayu_f45_ui_floor_active(true, governor.display_off, active, nanoseconds,
+		    governor.ui_floor_ms, &governor.ui_floor_until)) {
+			uint32_t fl = ladder_step_for(d, d->khz[1]);
+			if (fl < want) {
+				want = fl;
+			}
 		}
 	}
 	/*
@@ -1317,7 +1379,12 @@ governor_floor_sample(uint32_t domain, uint32_t most, bool wake)
 	in.compile_khz = f33_policy.compile_boost ? raised[domain].khz[1] : 0;
 	in.wake = wake && vayu_cf33_wake_domain(domain, governor.wake_boost_all != 0);
 	in.screen_hold = governor.screen_hold;
-	vayu_cf33_decide(&f33_policy, &in, &f33_ladder[domain], &governor.floor[domain]);
+	if (vayu_f45_cpufreq_should_relax_screen_off_floor(cpufreq_power_save_f45,
+	    governor.screen_hold, in.wake)) {
+		memset(&governor.floor[domain], 0, sizeof(governor.floor[domain]));
+	} else {
+		vayu_cf33_decide(&f33_policy, &in, &f33_ladder[domain], &governor.floor[domain]);
+	}
 	if (governor.floor[domain].on == before.on && governor.floor[domain].row == before.row) {
 		return;                                 /* (one line per change, never one per sample) */
 	}
@@ -1423,6 +1490,9 @@ governor_sample(void)
 			boost = idle == 0 || idle < hold;
 		}
 		if (boost != governor.boosted) {
+			if (!boost) {
+				governor.boost_off_ns = now_ns();  /* F45_05_CPUFREQ_BOOST_OFF_STAMP */
+			}
 			governor.boosted = boost;
 			tell("cpufreq: vayu: touch boost %s: the rows go to the top %s\n", boost ? "on" : "off",
 			    boost ? "while a finger is down" : "back to the load");
@@ -1696,7 +1766,18 @@ sdp_check(void)
 			sdp = false;
 		}
 	}
-	if (!held && plugged && sdp && percent < thermal.sdp_below) {
+	if (thermal.sdp_icl_lift) {  /* F45_05_CPUFREQ_SDP_ICL_LIFT */
+		uint8_t icl_r = 0, vb_lo = 0, vb_hi = 0, vb_lo2 = 0, vb_hi2 = 0;
+		bool icl_ok = hakios_spmi_peek(0x213, 0x70, &icl_r);
+		uint32_t icl_ma = icl_ok ? (uint32_t)icl_r * 50u : 0u;
+		bool vbat_ok = hakios_spmi_peek(0x241, 0xa0, &vb_lo) && hakios_spmi_peek(0x241, 0xa1, &vb_hi) &&
+		    hakios_spmi_peek(0x241, 0xa6, &vb_lo2) && hakios_spmi_peek(0x241, 0xa7, &vb_hi2) &&
+		    vb_lo == vb_lo2 && vb_hi == vb_hi2;
+		uint32_t vbat_raw = ((uint32_t)vb_hi << 8) | (uint32_t)vb_lo;
+		uint32_t vbat_mv = vbat_ok ? (uint32_t)(((uint64_t)vbat_raw * 122070ULL) / 1000000ULL) : 0u;
+		thermal.sdp_hold = vayu_f45_sdp_icl_decide(held, thermal.sdp_on != 0, true,
+		    plugged, sdp, percent, thermal.sdp_below, icl_ok, icl_ma, vbat_ok, vbat_mv);
+	} else if (!held && plugged && sdp && percent < thermal.sdp_below) {
 		thermal.sdp_hold = true;
 	} else if (held && (!plugged || !sdp || percent >= thermal.sdp_below + 5)) {
 		thermal.sdp_hold = false;
@@ -1940,6 +2021,16 @@ governor_power_init(void)
 	uint32_t floor_mhz = 0, compile = 0, busy_pct = VAYU_CF33_BUSY_PCT;
 	uint32_t wake = 0, wake_ms = 3000, wake_all = 0;
 
+	{
+		uint32_t _pwr = 0;
+		if (PE_parse_boot_argn("vayu_i27_power_save", &_pwr, sizeof(_pwr)) && _pwr != 0) {
+			cpufreq_power_save_f45 = true;
+			screen = 1;
+			pct = 75;
+			idle_tick = 1000;
+			tell("cpufreq: vayu: F45-09 vayu_i27_power_save=1: screen_off=1, screen-off floor relaxation, touch_boost_pct=75, idle_tick=1000\n");
+		}
+	}
 	PE_parse_boot_argn("cpufreq_gov_prop", &prop, sizeof(prop));
 	PE_parse_boot_argn("cpufreq_gov_head", &head, sizeof(head));
 	PE_parse_boot_argn("cpufreq_gov_up", &up, sizeof(up));
@@ -2048,6 +2139,20 @@ governor_power_init(void)
 	if (governor.screen_off != 0) {
 		tell("cpufreq: vayu: screen off hold on (cpufreq_screen_off=1): the slowest rows %u ms after iOS turns the "
 		    "display off\n", governor.screen_off_ms);
+	}
+	{  /* F45_05_CPUFREQ_BOOTARGS_INIT: opt-in vayu_fluency27=1 / individual fluency knobs (default 0) */
+		struct vayu_i27_fluency_cfg f45;
+		vayu_f45_fluency_resolve(PE_boot_args(), &f45);
+		governor.touch_poke = governor.on && f45.touch_poke;
+		governor.latch_ms = governor.on ? f45.touch_latch_ms : 0u;
+		governor.ui_floor = (governor.on && f45.ui_floor) ? 1u : 0u;
+		governor.ui_floor_ms = f45.ui_floor_ms;
+		thermal.sdp_icl_lift = f45.sdp_icl_lift;
+		if (governor.touch_poke || governor.latch_ms != 0 || governor.ui_floor != 0 || thermal.sdp_icl_lift) {
+			tell("cpufreq: vayu: f45 fluency: touch_poke=%u latch_ms=%u ui_floor=%u(%u ms) sdp_icl_lift=%u\n",
+			    governor.touch_poke ? 1u : 0u, governor.latch_ms, governor.ui_floor,
+			    governor.ui_floor_ms, thermal.sdp_icl_lift ? 1u : 0u);
+		}
 	}
 }
 

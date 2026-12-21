@@ -7736,8 +7736,8 @@ vayu_bt_init(void)
 	if (PE_parse_boot_argn("vayu_bt_randaddr", &value, sizeof(value))) {
 		g_randaddr_mode = value > 2 ? 2 : value;
 	}
-	value = 0;
-	if (PE_parse_boot_argn("vayu_bt_ble_fix", &value, sizeof(value)) && value != 0) {
+	/* F43_06_BT_UMBRELLA: vayu_i27_f43=1 implies ble_fix, airpods, adv_bridge (explicit =0 overrides) */
+	if (vayu_arg_or("vayu_bt_ble_fix", vayu_i27_f43_on())) {
 		g_ble_fix_enabled = true;
 		g_lelegacy_enabled = true;
 		if (g_randaddr_mode == 0) {
@@ -7746,15 +7746,14 @@ vayu_bt_init(void)
 	}
 	/* F41_09_I27_BT_BOOTARGS: opt-in vayu_bt_airpods=1 & vayu_bt_adv_bridge=1|2 */
 	{
-		uint32_t ap_v = 0, ad_f38 = 0, f41 = 0, br_v = 0;
+		uint32_t ad_f38 = 0, f41 = 0, br_v = 0;
 		bool has_br;
-		(void)PE_parse_boot_argn("vayu_bt_airpods", &ap_v, sizeof(ap_v));
 		(void)PE_parse_boot_argn("vayu_airdrop_f38", &ad_f38, sizeof(ad_f38));
 		(void)PE_parse_boot_argn("vayu_f41_conn", &f41, sizeof(f41));
-		g_airpods_mode = (ap_v != 0);
+		g_airpods_mode = vayu_arg_or("vayu_bt_airpods", vayu_i27_f43_on());
 		has_br = PE_parse_boot_argn("vayu_bt_adv_bridge", &br_v, sizeof(br_v));
 		if (!has_br) {
-			br_v = (g_airpods_mode || ad_f38 != 0 || f41 != 0) ? 1U : 0U;
+			br_v = (g_airpods_mode || ad_f38 != 0 || f41 != 0 || vayu_i27_f43_on()) ? 1U : 0U;
 		}
 		g_adv_bridge_mode = br_v > 2U ? 2U : br_v;
 		vayu_bt_adv_bridge_reset(&g_adv_bridge, (uint8_t)g_adv_bridge_mode);
@@ -7798,10 +7797,8 @@ vayu_bt_init(void)
 		printf("vayu-bt: skywalk: on (bluetoothd's H4BC: the kernel pipe and its UUID on %s%s)\n", BT_KCTL_ALIAS_NAME,
 		    level >= 9 ? "" : "; but vayu_bt < 9 makes no kernel control, so nothing is made");
 	}
-	value = 0;
-	if (PE_parse_boot_argn("vayu_bt_ssp_fix", &value, sizeof(value))) {
-		g_ssp_fix = value != 0;
-	}
+	/* F43_06_BT_SSP_UMBRELLA: vayu_i27_f43=1 implies vayu_bt_ssp_fix=1 (explicit =0 overrides) */
+	g_ssp_fix = vayu_arg_or("vayu_bt_ssp_fix", vayu_i27_f43_on());
 	/*
 	 * vayu_bt_ssp_io/auth/keys/passkey/pin/reject are read only with ssp_fix=1: without it this
 	 * section makes no answer, keeps no key and prints nothing.

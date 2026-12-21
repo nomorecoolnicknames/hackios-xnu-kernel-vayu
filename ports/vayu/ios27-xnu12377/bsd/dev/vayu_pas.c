@@ -41,6 +41,7 @@
 #include <kern/locks.h>
 #include <kern/thread.h>
 #include <sys/vayu_12377_abi.h>
+#include <sys/vayu_display_power.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
@@ -1434,8 +1435,10 @@ our_item_fill(struct vayu_rproc *rp)
 		vayu_smem_poke(rp->our_item + SMP2P_AT_VALUE(1), 0);
 		say("%s: our item also has entry 1 \"%s\" = 0 (vayu_smp2p_extra=1)\n", rp->name, rp->smp2p_extra);
 	}
+	(void)ipa_arg;
+	/* F43_06_PAS_IPA_UMBRELLA: vayu_cell27_data=1 implies vayu_ipa=1 (explicit =0 overrides) */
 	if (rp->smem_host == 1 && rp->smp2p_ours == 428 &&
-	    PE_parse_boot_argn("vayu_ipa", &ipa_arg, sizeof(ipa_arg)) && ipa_arg == 1 && ipa_firmware_up()) {
+	    vayu_arg_eq1_or("vayu_ipa", vayu_cell27_data_on()) && ipa_firmware_up()) {
 		ipa_enabled = true;
 		memset(name, 0, sizeof(name));
 		strlcpy((char *)name, "ipa", sizeof(name));
@@ -3310,8 +3313,9 @@ glink_thread(void *parameter, __unused wait_result_t result)
 	uint32_t idle_passes = 0;
 	uint32_t last_tx = __atomic_load_n(&g->tx_seq, __ATOMIC_ACQUIRE);
 	if (glink_idle_ms_arg < 0) {
-		uint32_t _v = 0, _f38 = 0;
-		if (PE_parse_boot_argn("vayu_i27_f38", &_f38, sizeof(_f38)) && _f38 != 0) _v = 10;
+		uint32_t _v = 0, _f38 = 0, _pwr = 0;
+		if ((PE_parse_boot_argn("vayu_i27_f38", &_f38, sizeof(_f38)) && _f38 != 0) ||
+		    (PE_parse_boot_argn("vayu_i27_power_save", &_pwr, sizeof(_pwr)) && _pwr != 0)) _v = 10;
 		(void)PE_parse_boot_argn("vayu_glink_idle_ms", &_v, sizeof(_v));
 		if (_v > 50) _v = 50;
 		glink_idle_ms_arg = (int32_t)_v;
@@ -3321,7 +3325,9 @@ glink_thread(void *parameter, __unused wait_result_t result)
 	while (g->thread_wanted) {
 		uint32_t _us = 1000;
 		if (glink_idle_ms_arg > 1 && idle_passes >= 100 && now_us() >= 90ULL * 1000000ULL) {
-			_us = (uint32_t)glink_idle_ms_arg * 1000u;
+			uint32_t _ms = (uint32_t)glink_idle_ms_arg;
+			if (vayu_display_is_off() && _ms < 25u) _ms = 25u;
+			_us = _ms * 1000u;
 		}
 		sleep_us(_us);
 		prev = last;

@@ -1,6 +1,5 @@
 #include "hakios-metal/texture.hpp"
 #include "hakios-metal/vayu_metal_wb_f43_logic.hpp"  // F43_08_TEX_WB_FAST_INC
-#include "hakios-metal/hakios_turbo_logic.hpp"  // N04_METAL_TURBO_TEXTURE_INC
 
 #include <algorithm>
 #include <cmath>
@@ -450,9 +449,7 @@ std::shared_ptr<Texture> Texture::make(Gpu& gpu, const TextureDesc& desc, std::s
         // UBWC as Mesa lays it out for this chip (fdl6_layout with the tile mode and UBWC asked for, as turnip asks when
         // an image is optimal): the flag buffer first, then the tiled data, at offsets fdl gives
 #ifdef HAKIOS_METAL_MESA
-        // F41_06_TEX_NO_RT_UBWC: strictly read-only 2D RGBA8/BGRA8 UBWC (RenderTarget UBWC causes kClear refusal + flag-buffer GPU hang)
         if (desc.type != TextureType::k2D || desc.mipLevels != 1 || desc.samples != 1 ||
-            (desc.usage & kTextureUsageRenderTarget) != 0 ||
             (desc.format != PixelFormat::kRGBA8Unorm && desc.format != PixelFormat::kBGRA8Unorm)) {
             refuse(why, std::string("a compressed ") + info->name + " texture: one level of 2D, single-sampled RGBA8Unorm or BGRA8Unorm is what is served");
             return nullptr;
@@ -472,34 +469,9 @@ std::shared_ptr<Texture> Texture::make(Gpu& gpu, const TextureDesc& desc, std::s
         fdl_layout l{};
         l.ubwc = true;
         l.tile_mode = a6xx::TILE6_3;
-        const enum pipe_format pipeFmt = (desc.format == PixelFormat::kRGBA16Float) ? PIPE_FORMAT_R16G16B16A16_FLOAT : PIPE_FORMAT_R8G8B8A8_UNORM;
-        if (dev == nullptr || !fdl6_layout(&l, dev, pipeFmt, 1, desc.width, desc.height, 1, 1, 1, false, false, true, nullptr) || !l.ubwc) {  // N04_METAL_TURBO_TEXTURE_FDL
+        if (dev == nullptr || !fdl6_layout(&l, dev, PIPE_FORMAT_R8G8B8A8_UNORM, 1, desc.width, desc.height, 1, 1, 1, false, false, true, nullptr) || !l.ubwc) {
             refuse(why, "no UBWC layout for a " + n(desc.width) + " x " + n(desc.height) + " texture on this chip");
             return nullptr;
-        }
-        if (turbo::metalTurboEnabled() && (desc.usage & kTextureUsageRenderTarget) != 0) {  // N04_METAL_TURBO_TEXTURE_SAFETY
-            turbo::UbwcCandidate cand{};
-            cand.isIOSurfaceBacked = false;
-            cand.isCpuAccessible = (staging != nullptr);
-            cand.isScanoutLinear = false;
-            cand.isPlanarOrReadback = info->twoPlane;
-            cand.isDepthOrStencil = info->depth || info->stencil;
-            cand.isRenderTarget = (desc.usage & kTextureUsageRenderTarget) != 0;  // F41_06_TEX_CAND_RT
-            cand.is2D = (desc.type == TextureType::k2D);
-            cand.forGmem = false;
-            cand.mipLevels = desc.mipLevels;
-            cand.samples = desc.samples;
-            cand.width = desc.width;
-            cand.height = desc.height;
-            cand.bpp = info->bytesPerPixel;
-            cand.pixelFormat = uint32_t(desc.format);
-            cand.flagPitch = fdl_ubwc_pitch(&l, 0);
-            cand.flagSize = l.ubwc_layer_size;
-            cand.boSize = l.size;
-            if (!turbo::isUbwcSafe(cand)) {
-                refuse(why, "UBWC rejected by scanout/format safety validator");
-                return nullptr;
-            }
         }
         std::shared_ptr<Buffer> buffer = newBuffer(gpu, l.size, why);
         if (buffer == nullptr) return nullptr;
@@ -813,11 +785,7 @@ bool Texture::readSlices(uint32_t level, uint32_t x, uint32_t y, uint32_t z, uin
 a6xx::TexConst Texture::sampledDescriptor() const {
     // PITCHALIGN = log2(pitch alignment / 64) = log2(cpp) for the pitch texturePitch chose (fd6_layout.c:194-201, fd6_view.c:244);
     // a surface's rows carry the alignment their pitch has, wrapSurface worked it out
-    // F42_07_TEX_SAMPLED_PITCHALIGN: enforce FETCHSIZE == PITCHALIGN = min(ctz(pitch)-6, log2(bpp)) on linear textures (preserves tiled UBWC & depth/stencil)
-    const uint32_t effPitchAlign = (!ubwc_ && !info_->depth)
-        ? turbo::f42::sanitizeDescriptorPitchAlign(pitch_, info_->bytesPerPixel, pitchAlign_)
-        : (pitchAlign_ != ~0u ? pitchAlign_ : log2u(info_->bytesPerPixel));
-    a6xx::TexConst d = texture2d(gpuAddress(), desc_.width, desc_.height, uint32_t(pitch_), effPitchAlign,
+    a6xx::TexConst d = texture2d(gpuAddress(), desc_.width, desc_.height, uint32_t(pitch_), pitchAlign_ != ~0u ? pitchAlign_ : log2u(info_->bytesPerPixel),
                                  info_->fmt6, info_->swap, info_->hasAlpha, info_->srgb, desc_.mipLevels, desc_.mipLevels > 1 ? buffer_->length() : 0);
     if (desc_.type == TextureType::k1D) {
         d.dword[2] = (d.dword[2] & ~A6XX_TEX_CONST_2_TYPE__MASK) | A6XX_TEX_CONST_2_TYPE(A6XX_TEX_1D);
@@ -1035,8 +1003,9 @@ std::shared_ptr<Texture> Texture::wrapSurface(Gpu& gpu, uint32_t surfaceId, cons
                         " bytes: the GPU wants a pitch and a start that are multiples of 64 bytes, rows that hold the width, and the rows inside the surface");
         return nullptr;
     }
-    // F42_07_TEX_SURFACE_PITCHALIGN: canonical 64-byte linear FETCHSIZE == PITCHALIGN = min(ctz(rowBytes)-6, log2(bpp), 15)
-    const uint32_t pitchAlign = turbo::f42::computeLinearPitchAlign(s.rowBytes, info->bytesPerPixel);
+    // TEX_CONST_2.PITCHALIGN: the largest k up to log2(cpp) with the pitch a multiple of 64 << k
+    uint32_t pitchAlign = 0;
+    while (pitchAlign < log2u(info->bytesPerPixel) && s.rowBytes % (64u << (pitchAlign + 1)) == 0) pitchAlign++;
     return adopt(new Texture(std::move(buffer), desc, info, s.rowBytes, s.offset, pitchAlign, surfaceId));
 }
 
@@ -1095,8 +1064,8 @@ std::shared_ptr<Texture> Texture::overBuffer(std::shared_ptr<Buffer> buffer, uin
                         "and the rows inside the buffer");
         return nullptr;
     }
-    // F42_07_TEX_BUFFER_PITCHALIGN: canonical 64-byte linear FETCHSIZE == PITCHALIGN for buffer-backed linear textures
-    const uint32_t pitchAlign = turbo::f42::computeLinearPitchAlign(bytesPerRow, info->bytesPerPixel);
+    uint32_t pitchAlign = 0;
+    while (pitchAlign < log2u(info->bytesPerPixel) && bytesPerRow % (64u << (pitchAlign + 1)) == 0) pitchAlign++;
     Texture* t = new Texture(std::move(buffer), desc, info, bytesPerRow, offset, pitchAlign);
     t->overBuffer_ = true;
     return adopt(t);
@@ -1280,12 +1249,8 @@ bool makeSampler(const SamplerDesc& d, Sampler* out, std::string* why) {
     if (d.minFilter > 2 || d.magFilter > 2) {
         return refuse(why, "sampler filters min " + n(d.minFilter) + " mag " + n(d.magFilter) + ": Nearest (0), Linear (1) or bicubic (2)");
     }
-    // the A640 (a6xx_gen2) has no cubic filter in its TP: has_tex_filter_cubic is gen3/gen4's
-    if (!a6xx::kHasTexFilterCubic && (d.minFilter == 2 || d.magFilter == 2)) {
-        return refuse(why, "a bicubic sampler: this chip's TP has no cubic filter (freedreno_devices.py a6xx_gen2)");
-    }
-    // The shared encoder can represent cubic (turnip's tu6_tex_filter), but
-    // the A640 capability check above refuses it.
+    // bicubic is the TP's own cubic filter, which this chip has (freedreno_devices.py a6xx_gen4 has_tex_filter_cubic;
+    // turnip's VK_FILTER_CUBIC_EXT, tu6_tex_filter)
     auto filter = [](uint32_t m) { return m == 2 ? A6XX_TEX_CUBIC : m == 1 ? A6XX_TEX_LINEAR : A6XX_TEX_NEAREST; };
     f.min = filter(d.minFilter);
     f.mag = filter(d.magFilter);

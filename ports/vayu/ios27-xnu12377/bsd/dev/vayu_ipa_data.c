@@ -87,6 +87,7 @@
 #include <sys/vayu_12377_abi.h>
 #include <sys/vayu_f42_03_logic.h>
 #include <sys/vayu_i27_f43_umbrella.h>
+#include <sys/vayu_display_power.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
@@ -1816,9 +1817,13 @@ receive_event(struct channel *ch, const struct event *e, void *context __unused)
 	channel_doorbell(ch);
 }
 
+static volatile uint32_t ipa_tx_seq;
+static int32_t ipa_idle_ms_arg = -1;
+
 bool
 vayu_ipa_data_transmit(uint8_t mux, const void *packet, size_t length)
 {
+	__atomic_add_fetch(&ipa_tx_seq, 1, __ATOMIC_RELEASE);
 	struct channel *ch = WAN_TX;
 	struct vayu_qmap_header header = { .mux_id = mux };
 	uint32_t slot, pad;
@@ -1945,15 +1950,38 @@ receive_qmap(struct channel *ch,const uint8_t *buffer,uint32_t length,uint32_t c
 static void
 ipa_data_thread(void *argument __unused, wait_result_t wait __unused)
 {
+	uint32_t idle_passes = 0;
+	uint32_t last_tx = __atomic_load_n(&ipa_tx_seq, __ATOMIC_ACQUIRE);
+
+	if (ipa_idle_ms_arg < 0) {
+		uint32_t v = 0, pwr = 0;
+		if (PE_parse_boot_argn("vayu_i27_power_save", &pwr, sizeof(pwr)) && pwr != 0) v = 20;
+		PE_parse_boot_argn("vayu_ipa_idle_ms", &v, sizeof(v));
+		if (v > 50) v = 50;
+		ipa_idle_ms_arg = (int32_t)v;
+	}
 	while (!stopping) {
+		unsigned ev = 0;
 		if (ready) {
 			lck_mtx_lock(&ipa_data_lock);
-			channel_events(WAN_RX, receive_event, NULL);
-			channel_events(LAN_RX, receive_event, NULL);
-			channel_events(WAN_TX, transmit_event, NULL);
+			ev += channel_events(WAN_RX, receive_event, NULL);
+			ev += channel_events(LAN_RX, receive_event, NULL);
+			ev += channel_events(WAN_TX, transmit_event, NULL);
 			lck_mtx_unlock(&ipa_data_lock);
 		}
-		delay_for_interval(2, NSEC_PER_MSEC);
+		uint32_t cur_tx = __atomic_load_n(&ipa_tx_seq, __ATOMIC_ACQUIRE);
+		if (ev != 0 || cur_tx != last_tx) {
+			last_tx = cur_tx;
+			idle_passes = 0;
+		} else if (idle_passes < 1000) {
+			idle_passes++;
+		}
+		uint32_t ms = 2;
+		if (ipa_idle_ms_arg > 2 && idle_passes >= 25) {
+			ms = (uint32_t)ipa_idle_ms_arg;
+			if (vayu_display_is_off() && ms < 50) ms = 50;
+		}
+		delay_for_interval(ms, NSEC_PER_MSEC);
 	}
 	thread_running = false;
 	thread_terminate(current_thread());

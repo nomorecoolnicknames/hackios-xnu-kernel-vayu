@@ -81,6 +81,7 @@
 #include <sys/vayu_dma_compat.h>
 #include <sys/vayu_loader.h>
 #include <sys/vayu_usbnet.h>
+#include <sys/vayu_usbnet_mux.h> /* M01_USB_MUX */
 
 extern kern_return_t thread_terminate(thread_t thread);
 extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter, integer_t priority,
@@ -933,6 +934,16 @@ dwc3_endpoints(void)
 			return false;
 		}
 	}
+	if (vayu_usbnet_mux_wanted()) { /* M01_USB_MUX */
+		static const unsigned int mux_phys[] = { USB_EP_MUX_OUT, USB_EP_MUX_IN };
+		for (unsigned int i = 0; i < sizeof(mux_phys) / sizeof(mux_phys[0]); i++) {
+			if (vayu_usbnet_ep_cmd(mux_phys[i], USB_DEPCMD_SETTRANSFRESOURCE, 1, 0, 0) != 0) {
+				printf("vayu-usbnet: ep%u (USBMux) has no transfer resource\n", mux_phys[i]);
+				return true;
+			}
+		}
+		printf("vayu-usbnet: USBMux endpoints 3 OUT/IN have their transfer resources\n");
+	}
 	reg_write_logged("DALEPENA", USB_DALEPENA,
 	    vayu_usbnet_rd(USB_DALEPENA) | (1u << USB_EP_EP0OUT) | (1u << USB_EP_EP0IN));
 	return true;
@@ -1239,6 +1250,7 @@ event_loop(void)
 			interval = usb_unplugged_ms;
 		}
 		/* (vayu_usb_recover=1: what should be running and is not, once a pass) */
+		vayu_usbnet_mux_tick(); /* M01_USB_MUX */
 		vayu_usbnet_ecm_tick();
 		usb_recovery_poll();
 		said += interval;
@@ -1405,9 +1417,12 @@ vayu_usbnet_init(void)
 	}
 	usb_level = level;
 	{
-		uint32_t _f38 = 0;
+		uint32_t _f38 = 0, _pwr = 0;
 		if (PE_parse_boot_argn("vayu_i27_f38", &_f38, sizeof(_f38)) && _f38 != 0) {
 			usb_stable = 1;
+			usb_unplugged_ms = 200;
+		}
+		if (PE_parse_boot_argn("vayu_i27_power_save", &_pwr, sizeof(_pwr)) && _pwr != 0) {
 			usb_unplugged_ms = 200;
 		}
 	}

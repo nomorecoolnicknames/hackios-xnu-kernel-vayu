@@ -92,6 +92,8 @@
 #include <sys/vayu_cell_net.h>
 #include <sys/vayu_i27_cell_wda_f39.h>
 #include <sys/vayu_i27_f43_umbrella.h>
+#include <sys/vayu_i27_outdoor_f45_logic.h>
+extern bool vayu_net_linked(void) __attribute__((weak));
 #include <sys/vayu_cell_probe.h>
 #include <sys/vayu_cell_data.h>
 #include <sys/vayu_ipa_data.h>
@@ -211,6 +213,8 @@ static struct {
 	bool     pending;
 	bool     route_reassert;
 	bool     mru_floor;
+	bool     outdoor_f45;           /* F45-09 (vayu_cell27_outdoor=1): evict stale en0/en2 default route */
+	bool     en2_isolate;           /* F45-09 (vayu_en2_isolate=1): evict stale en2 0.0.0.0/0 */
 	uint32_t request_generation;    /* the last request copied into `request` */
 	struct cell_net_applied applied;
 	uint32_t applied_generation;
@@ -636,17 +640,41 @@ cell_net_apply(const struct cell_net_request *request, struct cell_net_applied *
 				}
 				rtfree(rt);
 			}
-			ract = vayu_i27_route_reassert_plan(cell_net.default_route, request->up,
-			    applied->fully_configured, request->gateway, has_cur, cur_if, cell_net.name);
-			if (ract == VAYU_ROUTE_ACT_SKIP_OTHER_IF) {
-				say("vayu-cell-net: default route belongs to %s; keeping it intact (no hijack)\n",
-				    cur_if);
-				applied->route_set = false;
-			} else if (ract == VAYU_ROUTE_ACT_DELETE_AND_ADD) {
-				cell_net_route_delete(request->gateway);
-				applied->route_set = cell_net_route_add(request->gateway);
-			} else if (ract == VAYU_ROUTE_ACT_ADD_ONLY) {
-				applied->route_set = cell_net_route_add(request->gateway);
+			if (cell_net.outdoor_f45) {
+				bool wifi_up = (vayu_net_linked != NULL) ? vayu_net_linked() : false;
+				enum vayu_f45_route_action oact = vayu_f45_cell_outdoor_route_plan(
+				    true, cell_net.default_route, request->up, applied->fully_configured,
+				    request->gateway, has_cur, cur_if, cell_net.name, wifi_up, cell_net.en2_isolate);
+				if (oact == VAYU_F45_ROUTE_EVICT_STALE_AND_ADD /* apply */) {
+					struct sockaddr_in m0 = { .sin_len = sizeof(m0), .sin_family = AF_INET };
+					int derr = rtrequest(RTM_DELETE, (struct sockaddr *)&dst, NULL,
+					    (struct sockaddr *)&m0, 0, NULL);
+					say("vayu-cell-net: vayu_cell27_outdoor=1: evicted stale %s default route (%d) -> installing %s\n",
+					    cur_if, derr, cell_net.name);
+					applied->route_set = cell_net_route_add(request->gateway);
+				} else if (oact == VAYU_F45_ROUTE_REPLACE_OURS) {
+					cell_net_route_delete(request->gateway);
+					applied->route_set = cell_net_route_add(request->gateway);
+				} else if (oact == VAYU_F45_ROUTE_ADD_ONLY) {
+					applied->route_set = cell_net_route_add(request->gateway);
+				} else if (oact == VAYU_F45_ROUTE_KEEP_OTHER_IF) {
+					say("vayu-cell-net: default route belongs to active %s; keeping it intact (no hijack)\n",
+					    cur_if);
+					applied->route_set = false;
+				}
+			} else {
+				ract = vayu_i27_route_reassert_plan(cell_net.default_route, request->up,
+				    applied->fully_configured, request->gateway, has_cur, cur_if, cell_net.name);
+				if (ract == VAYU_ROUTE_ACT_SKIP_OTHER_IF) {
+					say("vayu-cell-net: default route belongs to %s; keeping it intact (no hijack)\n",
+					    cur_if);
+					applied->route_set = false;
+				} else if (ract == VAYU_ROUTE_ACT_DELETE_AND_ADD) {
+					cell_net_route_delete(request->gateway);
+					applied->route_set = cell_net_route_add(request->gateway);
+				} else if (ract == VAYU_ROUTE_ACT_ADD_ONLY) {
+					applied->route_set = cell_net_route_add(request->gateway);
+				}
 			}
 		} else {
 			applied->route_set = cell_net_route_add(request->gateway);
@@ -906,16 +934,39 @@ cell_net_thread(void *argument __unused, wait_result_t wait __unused)
 				}
 				rtfree(rt);
 			}
-			ract = vayu_i27_route_reassert_plan(cell_net.default_route, request.up,
-			    applied.fully_configured, applied.gateway, has_cur, cur_if, cell_net.name);
-			if (ract == VAYU_ROUTE_ACT_SKIP_OTHER_IF) {
-				say("vayu-cell-net: default route belongs to another interface (%s); leaving it intact\n",
-				    cur_if);
-			} else if (ract == VAYU_ROUTE_ACT_DELETE_AND_ADD) {
-				cell_net_route_delete(applied.gateway);
-				applied.route_set = cell_net_route_add(applied.gateway);
-			} else if (ract == VAYU_ROUTE_ACT_ADD_ONLY) {
-				applied.route_set = cell_net_route_add(applied.gateway);
+			if (cell_net.outdoor_f45) {
+				bool wifi_up = (vayu_net_linked != NULL) ? vayu_net_linked() : false;
+				enum vayu_f45_route_action oact = vayu_f45_cell_outdoor_route_plan(
+				    true, cell_net.default_route, request.up, applied.fully_configured,
+				    applied.gateway, has_cur, cur_if, cell_net.name, wifi_up, cell_net.en2_isolate);
+				if (oact == VAYU_F45_ROUTE_EVICT_STALE_AND_ADD /* reassert */) {
+					struct sockaddr_in m0 = { .sin_len = sizeof(m0), .sin_family = AF_INET };
+					int derr = rtrequest(RTM_DELETE, (struct sockaddr *)&dst, NULL,
+					    (struct sockaddr *)&m0, 0, NULL);
+					say("vayu-cell-net: vayu_cell27_outdoor=1: reassert evicted stale %s default route (%d) -> installing %s\n",
+					    cur_if, derr, cell_net.name);
+					applied.route_set = cell_net_route_add(applied.gateway);
+				} else if (oact == VAYU_F45_ROUTE_REPLACE_OURS) {
+					cell_net_route_delete(applied.gateway);
+					applied.route_set = cell_net_route_add(applied.gateway);
+				} else if (oact == VAYU_F45_ROUTE_ADD_ONLY) {
+					applied.route_set = cell_net_route_add(applied.gateway);
+				} else if (oact == VAYU_F45_ROUTE_KEEP_OTHER_IF) {
+					say("vayu-cell-net: default route belongs to active %s; leaving it intact\n",
+					    cur_if);
+				}
+			} else {
+				ract = vayu_i27_route_reassert_plan(cell_net.default_route, request.up,
+				    applied.fully_configured, applied.gateway, has_cur, cur_if, cell_net.name);
+				if (ract == VAYU_ROUTE_ACT_SKIP_OTHER_IF) {
+					say("vayu-cell-net: default route belongs to another interface (%s); leaving it intact\n",
+					    cur_if);
+				} else if (ract == VAYU_ROUTE_ACT_DELETE_AND_ADD) {
+					cell_net_route_delete(applied.gateway);
+					applied.route_set = cell_net_route_add(applied.gateway);
+				} else if (ract == VAYU_ROUTE_ACT_ADD_ONLY) {
+					applied.route_set = cell_net_route_add(applied.gateway);
+				}
 			}
 		}
 
@@ -1197,7 +1248,13 @@ vayu_cell_net_init(void)
 
 		/* F43_06_CELL_NET_DEFAULT_UMBRELLA: vayu_cell27_data=1 implies vayu_wds_default=1 (explicit =0 overrides) */
 		cell_net.default_route = vayu_arg_eq1_or("vayu_wds_default", vayu_cell27_data_on());
-		cell_net.mru_floor = vayu_cell27_data_on() || vayu_i27_f43_on();
+		cell_net.outdoor_f45 = vayu_arg("vayu_cell27_outdoor");
+		cell_net.en2_isolate = vayu_arg_or("vayu_en2_isolate", cell_net.outdoor_f45);
+		cell_net.mru_floor = vayu_cell27_data_on() || vayu_i27_f43_on() || cell_net.outdoor_f45;
+		if (cell_net.outdoor_f45) {
+			say("vayu-cell-net: F45-09 vayu_cell27_outdoor=1: evict stale en0/en2 default route on Wi-Fi drop (en2_isolate=%u)\n",
+			    cell_net.en2_isolate ? 1u : 0u);
+		}
 		(void)wds_default;
 		wds_default = 0;
 		PE_parse_boot_argn("vayu_wds_cc", &wds_default, sizeof(wds_default));
