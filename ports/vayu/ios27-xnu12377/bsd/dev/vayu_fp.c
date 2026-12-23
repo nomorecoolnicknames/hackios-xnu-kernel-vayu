@@ -119,6 +119,7 @@
 #include <sys/vayu_dma_compat.h>        /* ml_io_map(), kvtophys() */
 #include <sys/vayu_fp.h>
 #include <sys/vayu_fp_ta.h>             /* the trusted app's channel, bsd/dev/vayu_fp_ta.c */
+#include <sys/vayu_fp_f46_logic.h>      /* F46-03: 'P'-group 120B ABI + F45-01 safety logic */
 #include <sys/vayu_loader.h>
 #include <sys/vayu_pas.h>               /* vayu_scm_assign_shared() */
 #include <sys/vayu_scm.h>
@@ -324,6 +325,19 @@ static uint64_t fp_scm_arg[4];
 static uint32_t fp_scm_send_arg;
 static uint32_t fp_qsee;                        /* vayu_fp_qsee=1: the trusted app's channel is opened */
 static uint32_t fp_dummy;                       /* vayu_fp_dummy=: clocks inside the capture's read frame */
+/* F46-03: 'P'-group biometric TA + F45-01 safety state */
+static struct vayu_fp_f46_cfg       fp_f46_cfg;
+static struct vayu_fp_f46_fdt_guard fp_f46_fdt;
+static bool fp_f46_fdt_inited;
+static bool fp_bio_ta_tried;
+static uint32_t fp_bio_enrolled;
+static uint64_t fp_bio_faults;
+static int fp_bio_owner;
+static int fp_auth_owner;
+static volatile int fp_gf_cancel_req;
+static uint32_t fp_gf_enroll_fid;
+static uint32_t fp_gf_enroll_done;
+static uint64_t fp_gf_op_id;
 
 /* ---- state ------------------------------------------------------------------------------------------------ */
 
@@ -372,6 +386,8 @@ static LCK_MTX_DECLARE(fp_report_lock_storage, &fp_lock_group);
 static lck_mtx_t *const fp_report_lock = &fp_report_lock_storage;
 static LCK_MTX_DECLARE(fp_rst_lock_storage, &fp_lock_group);
 static lck_mtx_t *const fp_rst_lock = &fp_rst_lock_storage;
+static LCK_MTX_DECLARE(fp_bio_cmd_lock_storage, &fp_lock_group);
+static lck_mtx_t *const fp_bio_cmd_lock = &fp_bio_cmd_lock_storage;
 
 /* ---- output: the kernel's log, the loader's log and the report -------------------------------------------- */
 
@@ -1242,6 +1258,13 @@ fp_probe(void)
 {
 	uint32_t fw, proto, version, hw0, hw1;
 
+	/* F46-03: tz_only skips TZ-owned SE3 MMIO while preserving GPIO 37/120 + ldoa17 */
+	if (fp_f46_cfg.tz_only) {
+		note("probe: skipped AP MMIO on TZ-owned SE3 0x%08llx (tz_only=1); resolving GPIO 37/120 pins\n",
+		    (unsigned long long)fp_se_phys);
+		fp_se = 0;
+		goto fp_probe_pins;
+	}
 	note("probe: the SE at phys 0x%08llx (spi@88c000 = qupv3_se3_spi of QUP wrapper 0), read-only\n",
 	    (unsigned long long)fp_se_phys);
 	fp_se = ml_io_map((vm_offset_t)fp_se_phys, (vm_size_t)fp_se_size);
@@ -1292,6 +1315,7 @@ fp_probe(void)
 	}
 	fp_se_ready = true;
 
+fp_probe_pins:
 	if (fp_tile_scan != 0) {
 		/* A tile the operator did not name, read out of the pin (below); the scan hands its page back. */
 		if (fp_rst_tile == 0) {
@@ -1378,10 +1402,22 @@ fp_probe(void)
 static void
 fp_irq_thread(__unused void *parameter, __unused wait_result_t result)
 {
+	/* F46-03: 2-sample debounced rising-edge-only IRQ filter */
+	struct vayu_fp_f46_irq_sm irq_sm;
+	vayu_fp_f46_irq_init(&irq_sm, fp_f46_cfg.lift_low_samples,
+	    fp_f46_cfg.edge_high_samples, fp_f46_cfg.max_pre_drains, 5u);
 	while (!fp_irq_stop) {
 		bool level = (*(volatile uint32_t *)(fp_irq_pin + TLMM_IO_OFF) & TLMM_IO_IN) != 0;
 
-		if (level != fp_irq_level) {
+		if (fp_f46_cfg.f45_enabled) {
+			enum vayu_fp_f46_irq_action act = vayu_fp_f46_irq_sample(&irq_sm, level ? 1 : 0);
+			fp_irq_level = level;
+			if (act == VAYU_FP_F46_ACT_CAPTURE) {
+				note("interrupt line rising edge (2-sample debounced)\n");
+				fp_event_post(VAYU_FP_EVENT_IRQ, 1, NULL, 0);
+				vayu_fp_f46_irq_require_lift(&irq_sm);
+			}
+		} else if (level != fp_irq_level) {
 			fp_irq_level = level;
 			note("interrupt line is now %s\n", level ? "high" : "low");
 			fp_event_post(VAYU_FP_EVENT_IRQ, level ? 1 : 0, NULL, 0);
@@ -2066,10 +2102,16 @@ fp_read_sensor(uint32_t address, uint32_t dummy, uint8_t *rx, uint32_t capacity,
 	fp_reset_pulse();
 	error = fp_transfer(tx, frame, total, elapsed_us);
 	if (error == 0) {
-		memcpy(rx, frame + header, capacity);
-		lck_mtx_lock(fp_lock);
-		fp_xfers++;
-		lck_mtx_unlock(fp_lock);
+		/* F46-03: reject all-0x00 / all-0xFF dead-bus SPI capture */
+		if (fp_f46_cfg.f45_enabled && vayu_fp_f46_buf_is_bus_garbage(frame + header, capacity)) {
+			note("capture: rejecting dead-bus all-0x00/0xFF SPI frame (%u B)\n", capacity);
+			error = EIO;
+		} else {
+			memcpy(rx, frame + header, capacity);
+			lck_mtx_lock(fp_lock);
+			fp_xfers++;
+			lck_mtx_unlock(fp_lock);
+		}
 	}
 	kfree_data(tx, total);
 	kfree_data(frame, total);
@@ -2409,8 +2451,662 @@ fp_ioctl_common(u_long cmd, caddr_t data)
 	}
 }
 
+/* F46-03: full 'P'-group 120-byte struct vayu_fp_info biometric ioctl face */
+
+static bool
+fp_bio_opened(uint32_t magic, uint32_t version, const char *what)
+{
+	if (magic != VAYU_FP_MAGIC || version != VAYU_FP_VERSION) {
+		note("bio(%s): magic %#x version %u != (%#x, %u)\n", what, magic, version,
+		    VAYU_FP_MAGIC, VAYU_FP_VERSION);
+		return false;
+	}
+	return true;
+}
+
+static bool
+fp_bio_ta_ensure(void)
+{
+	struct vayu_fp_ta_state st;
+
+	if (vayu_fp_ta_ready()) {
+		return true;
+	}
+	if (!fp_f46_cfg.bio_ta_enabled || fp_level < 2u) {
+		return false;
+	}
+	if (fp_bio_ta_tried) {
+		return vayu_fp_ta_ready();
+	}
+	lck_mtx_lock(fp_bio_cmd_lock);
+	if (!vayu_fp_ta_ready() && !fp_bio_ta_tried) {
+		fp_bio_ta_tried = true;
+		memset(&st, 0, sizeof(st));
+		int err = vayu_fp_ta_stage(&st);
+		note("bio: vayu_fp_bio_ta=1 lazy stage -> err=%d ready=%u app=%#x note=%s\n",
+		    err, st.ts_ready, st.ts_app_id, st.ts_note);
+	}
+	lck_mtx_unlock(fp_bio_cmd_lock);
+	return vayu_fp_ta_ready();
+}
+
 static int
-fp_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unused struct proc *p)
+fp_bio_irq_level(void)
+{
+	return fp_irq_pin != 0 &&
+	    (*(volatile uint32_t *)(fp_irq_pin + TLMM_IO_OFF) & TLMM_IO_IN) != 0;
+}
+
+static bool
+fp_bio_wait_irq_low(uint32_t timeout_ms)
+{
+	uint64_t deadline;
+
+	if (fp_irq_pin == 0) {
+		return false;
+	}
+	deadline = fp_now_us() + (uint64_t)(timeout_ms != 0 ? timeout_ms : 400u) * 1000ULL;
+	for (;;) {
+		if (fp_gf_cancel_req != 0) {
+			return false;
+		}
+		if (fp_bio_irq_level() == 0) {
+			return true;
+		}
+		if (fp_now_us() >= deadline) {
+			return false;
+		}
+		delay_for_interval(2000u, NSEC_PER_USEC);
+	}
+}
+
+static bool
+fp_bio_wait_irq_rising(uint32_t timeout_ms, bool allow_high)
+{
+	uint64_t deadline;
+	int prev;
+
+	if (fp_irq_pin == 0) {
+		return false;
+	}
+	deadline = fp_now_us() + (uint64_t)(timeout_ms != 0 ? timeout_ms : 4000u) * 1000ULL;
+	prev = fp_bio_irq_level();
+	if (allow_high && prev != 0) {
+		return true;
+	}
+	for (;;) {
+		int lvl;
+
+		if (fp_gf_cancel_req != 0) {
+			return false;
+		}
+		lvl = fp_bio_irq_level();
+		if (lvl != 0 && prev == 0) {
+			return true;
+		}
+		prev = lvl;
+		if (fp_now_us() >= deadline) {
+			return false;
+		}
+		delay_for_interval(2000u, NSEC_PER_USEC);
+	}
+}
+
+static void
+fp_bio_auth_release(int pid)
+{
+	if (pid == 0) {
+		return;
+	}
+	lck_mtx_lock(fp_lock);
+	if (fp_auth_owner == pid) {
+		fp_auth_owner = 0;
+	}
+	lck_mtx_unlock(fp_lock);
+}
+
+static int
+fp_bio_p_info(struct vayu_fp_info *info)
+{
+	struct vayu_fp_ta_state ta;
+	struct vayu_fp_f46_info_inputs in;
+
+	if (!fp_bio_opened(info->magic, info->version, "info")) {
+		return EINVAL;
+	}
+	(void)fp_bio_ta_ensure();
+	memset(&ta, 0, sizeof(ta));
+	vayu_fp_ta_state_get(&ta);
+
+	memset(&in, 0, sizeof(in));
+	lck_mtx_lock(fp_lock);
+	in.level = fp_level;
+	in.se_ready = fp_se_ready;
+	in.tz_only = fp_f46_cfg.tz_only;
+	in.irq_pin_mapped = (fp_irq_pin != 0);
+	in.irq_poll_active = (fp_irq_poll != 0 && fp_irq_pin != 0);
+	in.ta_ready = (ta.ts_ready != 0);
+	in.gf_real_enabled = vayu_fp_ta_gf_real_enabled();
+	in.gf_sensor_ready = vayu_fp_ta_gf_sensor_ready();
+	in.enrolled = fp_bio_enrolled;
+	in.transfers = fp_xfers;
+	in.faults = fp_bio_faults;
+	in.chip_id = 0;
+	in.ta_version = ta.ts_version;
+	lck_mtx_unlock(fp_lock);
+
+	vayu_fp_f46_bio_info_fill(&in, info);
+	snprintf(info->detail, sizeof(info->detail), "i27 ta=%s app=%#x irq=%d f45=%d",
+	    ta.ts_ready != 0 ? "up" : "down", ta.ts_app_id,
+	    in.irq_pin_mapped ? 1 : 0, fp_f46_cfg.f45_enabled ? 1 : 0);
+	return 0;
+}
+
+static int
+fp_bio_p_ids(struct vayu_fp_ids *ids)
+{
+	uint32_t fids[VAYU_FP_MAX_FINGERS];
+	uint32_t cnt = 0;
+	int32_t ta_rc = -1;
+	int error;
+
+	if (!fp_bio_opened(ids->magic, ids->version, "ids")) {
+		return EINVAL;
+	}
+	if (!fp_bio_ta_ensure() || !vayu_fp_ta_gf_real_enabled()) {
+		return ENOTCONN;
+	}
+	memset(fids, 0, sizeof(fids));
+	error = vayu_fp_ta_gf_enumerate(fids, VAYU_FP_MAX_FINGERS, &cnt, &ta_rc);
+	if (error != 0) {
+		note("bio(ids): enumerate err=%d ta_rc=%d\n", error, ta_rc);
+		return error;
+	}
+	ids->magic = VAYU_FP_MAGIC;
+	ids->version = VAYU_FP_VERSION;
+	ids->count = cnt > VAYU_FP_MAX_FINGERS ? VAYU_FP_MAX_FINGERS : cnt;
+	lck_mtx_lock(fp_lock);
+	fp_bio_enrolled = ids->count;
+	lck_mtx_unlock(fp_lock);
+	for (uint32_t i = 0; i < ids->count; i++) {
+		ids->fingers[i].finger_id = fids[i];
+		ids->fingers[i].flags = VAYU_FP_ID_ENROLLED;
+		ids->fingers[i].created = 0;
+		ids->fingers[i].name[0] = 0;
+	}
+	return 0;
+}
+
+static int
+fp_bio_p_enroll(struct vayu_fp_enroll *enroll, int pid)
+{
+	int32_t ta_rc = -1;
+	uint32_t wanted;
+	int error;
+
+	if (!fp_bio_opened(enroll->magic, enroll->version, "enroll")) {
+		return EINVAL;
+	}
+	if (!fp_bio_ta_ensure() || !vayu_fp_ta_gf_real_enabled()) {
+		enroll->result = -ENOTCONN;
+		return ENOTCONN;
+	}
+	lck_mtx_lock(fp_lock);
+	if (fp_bio_owner != 0 && fp_bio_owner != pid) {
+		lck_mtx_unlock(fp_lock);
+		enroll->result = -EBUSY;
+		return EBUSY;
+	}
+	if (enroll->action == VAYU_FP_ENROLL_START) {
+		fp_bio_owner = pid;
+	}
+	lck_mtx_unlock(fp_lock);
+
+	enroll->magic = VAYU_FP_MAGIC;
+	enroll->version = VAYU_FP_VERSION;
+	wanted = enroll->samples_wanted;
+
+	if (enroll->action == VAYU_FP_ENROLL_START) {
+		fp_gf_cancel_req = 0;
+		fp_gf_enroll_fid = 0;
+		fp_gf_enroll_done = 0;
+		error = vayu_fp_ta_gf_enroll_start(0, &ta_rc);
+		if (error != 0) {
+			enroll->result = -error;
+			lck_mtx_lock(fp_lock);
+			fp_bio_owner = 0;
+			lck_mtx_unlock(fp_lock);
+			return error;
+		}
+		enroll->finger_id = 0;
+		enroll->samples_done = 0;
+		enroll->result = 0;
+		return 0;
+	}
+
+	if (enroll->action == VAYU_FP_ENROLL_STEP) {
+		uint64_t end_us = fp_now_us() + 4500000ULL;
+		struct vayu_fp_f46_irq_sm irq_sm;
+		bool allow_high = true;
+
+		if (fp_irq_pin == 0) {
+			enroll->result = -ENXIO;
+			return ENXIO;
+		}
+		vayu_fp_f46_irq_init(&irq_sm, fp_f46_cfg.lift_low_samples,
+		    fp_f46_cfg.edge_high_samples, fp_f46_cfg.max_pre_drains, 5u);
+		while (fp_now_us() < end_us) {
+			if (fp_gf_cancel_req != 0) {
+				enroll->result = -ECANCELED;
+				return ECANCELED;
+			}
+			if (fp_f46_cfg.f45_enabled) {
+				enum vayu_fp_f46_irq_action act = vayu_fp_f46_irq_sample(&irq_sm, fp_bio_irq_level());
+				if (act == VAYU_FP_F46_ACT_NONE) {
+					delay_for_interval(2000u, NSEC_PER_USEC);
+					continue;
+				}
+				if (act == VAYU_FP_F46_ACT_DRAIN) {
+					uint32_t d_irq = 0, d_op = 0, d_mode = 0, d_grp = 0, d_fid = 0, d_rem = 0;
+					int32_t d_rc = 0;
+					(void)vayu_fp_ta_gf_irq(&d_irq, &d_op, &d_mode, &d_grp, &d_fid, &d_rem, &d_rc);
+					delay_for_interval(10, NSEC_PER_MSEC);
+					continue;
+				}
+				if (act == VAYU_FP_F46_ACT_FAULT_BACKOFF) {
+					enroll->result = -EAGAIN;
+					return EAGAIN;
+				}
+			} else {
+				uint32_t rem_ms = (uint32_t)((end_us - fp_now_us()) / 1000ULL);
+				if (rem_ms == 0) {
+					break;
+				}
+				bool fired = fp_bio_wait_irq_rising(rem_ms > 1000u ? 1000u : rem_ms, allow_high);
+				allow_high = false;
+				if (!fired) {
+					continue;
+				}
+			}
+			uint32_t irq_type = 0, op = 0, mode = 0, grp = 0, fid = 0, rem = 0;
+			error = vayu_fp_ta_gf_irq(&irq_type, &op, &mode, &grp, &fid, &rem, &ta_rc);
+			if (error != 0 || ta_rc != 0 || (irq_type & VAYU_FP_F46_GF_IRQ_IMAGE) == 0u ||
+			    irq_type == 0xffffffffu || fid == 0xffffffffu) {
+				vayu_fp_f46_irq_require_lift(&irq_sm);
+				delay_for_interval(50, NSEC_PER_MSEC);
+				continue;
+			}
+			if (!vayu_fp_f46_finger_id_valid(fid) && fp_gf_enroll_fid == 0) {
+				vayu_fp_f46_irq_require_lift(&irq_sm);
+				delay_for_interval(80, NSEC_PER_MSEC);
+				continue;
+			}
+			if (vayu_fp_f46_finger_id_valid(fid)) {
+				fp_gf_enroll_fid = fid;
+			}
+			if (wanted != 0 && rem <= wanted) {
+				fp_gf_enroll_done = wanted - rem;
+				enroll->samples_wanted = wanted;
+			} else {
+				fp_gf_enroll_done++;
+				enroll->samples_wanted = fp_gf_enroll_done + rem;
+			}
+			enroll->finger_id = fp_gf_enroll_fid;
+			enroll->samples_done = fp_gf_enroll_done;
+			enroll->result = 0;
+			return 0;
+		}
+		enroll->result = -EAGAIN;
+		return EAGAIN;
+	}
+
+	if (enroll->action == VAYU_FP_ENROLL_FINISH) {
+		uint32_t fid = enroll->finger_id != 0 ? enroll->finger_id : fp_gf_enroll_fid;
+		memset(enroll->token, 0, sizeof(enroll->token));
+		error = vayu_fp_ta_gf_enroll_save(0, fid, enroll->token, &ta_rc);
+		enroll->finger_id = fid;
+		enroll->result = error != 0 ? -error : 0;
+		lck_mtx_lock(fp_lock);
+		fp_bio_owner = 0;
+		if (error == 0 && fp_bio_enrolled < VAYU_FP_MAX_FINGERS) {
+			fp_bio_enrolled++;
+		}
+		lck_mtx_unlock(fp_lock);
+		return error;
+	}
+
+	fp_gf_cancel_req = 1;
+	(void)vayu_fp_ta_gf_cancel(&ta_rc);
+	lck_mtx_lock(fp_lock);
+	fp_bio_owner = 0;
+	lck_mtx_unlock(fp_lock);
+	enroll->result = 0;
+	return 0;
+}
+
+static int
+fp_bio_p_auth(struct vayu_fp_auth *auth, int pid)
+{
+	int32_t ta_rc = -1;
+	uint32_t wait_ms;
+	uint64_t op_id;
+	int error;
+
+	if (!fp_bio_opened(auth->magic, auth->version, "auth")) {
+		return EINVAL;
+	}
+	auth->magic = VAYU_FP_MAGIC;
+	auth->version = VAYU_FP_VERSION;
+	auth->finger_id = 0;
+
+	if (!fp_bio_ta_ensure() || !vayu_fp_ta_gf_real_enabled()) {
+		auth->result = -ENOTCONN;
+		return ENOTCONN;
+	}
+	if (fp_irq_pin == 0) {
+		auth->result = -ENXIO;
+		return ENXIO;
+	}
+
+	lck_mtx_lock(fp_lock);
+	if (fp_bio_owner != 0 || (fp_auth_owner != 0 && fp_auth_owner != pid)) {
+		lck_mtx_unlock(fp_lock);
+		auth->result = -EBUSY;
+		return EBUSY;
+	}
+	fp_auth_owner = pid;
+	op_id = ++fp_gf_op_id;
+	lck_mtx_unlock(fp_lock);
+
+	wait_ms = auth->timeout_ms != 0 ? auth->timeout_ms : 5000u;
+	fp_gf_cancel_req = 0;
+	auth->result = -EAGAIN;
+
+	if (fp_f46_cfg.f45_enabled) {
+		struct vayu_fp_f46_irq_sm irq_sm;
+		uint64_t end_us = fp_now_us() + (uint64_t)wait_ms * 1000ULL;
+		bool clean_idle_seen = false;
+
+		if (!fp_f46_fdt_inited) {
+			vayu_fp_f46_fdt_init(&fp_f46_fdt);
+			fp_f46_fdt_inited = true;
+		}
+		vayu_fp_f46_irq_init(&irq_sm, fp_f46_cfg.lift_low_samples,
+		    fp_f46_cfg.edge_high_samples, fp_f46_cfg.max_pre_drains, 5u);
+
+		/* Mandatory lift / clean-air idle settle before arming AUTH_START */
+		{
+			uint64_t lift_deadline = fp_now_us() + 400000ULL;
+			while (fp_now_us() < lift_deadline && irq_sm.state != VAYU_FP_F46_IRQ_ARMED) {
+				if (fp_gf_cancel_req != 0) {
+					auth->result = -ECANCELED;
+					fp_bio_auth_release(pid);
+					return 0;
+				}
+				enum vayu_fp_f46_irq_action act = vayu_fp_f46_irq_sample(&irq_sm, fp_bio_irq_level());
+				if (act == VAYU_FP_F46_ACT_DRAIN) {
+					uint32_t d_irq = 0, d_op = 0, d_mode = 0, d_grp = 0, d_fid = 0, d_rem = 0;
+					int32_t d_rc = 0;
+					(void)vayu_fp_ta_gf_irq(&d_irq, &d_op, &d_mode, &d_grp, &d_fid, &d_rem, &d_rc);
+					(void)vayu_fp_ta_gf_cancel(NULL);
+				} else if (act == VAYU_FP_F46_ACT_FAULT_BACKOFF) {
+					note("auth(f46/f45): GPIO %u stuck HIGH on idle air -> FDT recal/backoff (0 phantom ENOENT)\n",
+					    fp_gpio_irq);
+					if (fp_f46_cfg.fdt_auto_recal) {
+						(void)vayu_fp_ta_gf_recal_fdt(NULL);
+						vayu_fp_f46_fdt_note_recalibrated(&fp_f46_fdt);
+					}
+					auth->result = -EAGAIN;
+					fp_bio_auth_release(pid);
+					return 0;
+				}
+				delay_for_interval(10, NSEC_PER_MSEC);
+			}
+			if (irq_sm.state == VAYU_FP_F46_IRQ_ARMED) {
+				clean_idle_seen = true;
+				vayu_fp_f46_fdt_note_clean_idle(&fp_f46_fdt);
+			}
+		}
+
+		error = vayu_fp_ta_gf_auth_start(0, op_id, &ta_rc);
+		if (error != 0) {
+			auth->result = -error;
+			fp_bio_auth_release(pid);
+			return error;
+		}
+
+		while (fp_now_us() < end_us) {
+			if (fp_gf_cancel_req != 0) {
+				auth->result = -ECANCELED;
+				break;
+			}
+			enum vayu_fp_f46_irq_action act = vayu_fp_f46_irq_sample(&irq_sm, fp_bio_irq_level());
+			if (act == VAYU_FP_F46_ACT_NONE) {
+				delay_for_interval(2000u, NSEC_PER_USEC);
+				continue;
+			}
+			if (act == VAYU_FP_F46_ACT_FAULT_BACKOFF) {
+				if (fp_f46_cfg.fdt_auto_recal) {
+					(void)vayu_fp_ta_gf_recal_fdt(NULL);
+					vayu_fp_f46_fdt_note_recalibrated(&fp_f46_fdt);
+				}
+				auth->result = -EAGAIN;
+				break;
+			}
+			if (act == VAYU_FP_F46_ACT_DRAIN) {
+				uint32_t d_irq = 0, d_op = 0, d_mode = 0, d_grp = 0, d_fid = 0, d_rem = 0;
+				int32_t d_rc = 0;
+				(void)vayu_fp_ta_gf_irq(&d_irq, &d_op, &d_mode, &d_grp, &d_fid, &d_rem, &d_rc);
+				delay_for_interval(10, NSEC_PER_MSEC);
+				continue;
+			}
+			/* Genuine 2-sample debounced rising edge */
+			uint32_t irq_type = 0, op = 0, mode = 0, grp = 0, fid = 0, rem = 0;
+			int gerr = vayu_fp_ta_gf_irq(&irq_type, &op, &mode, &grp, &fid, &rem, &ta_rc);
+			if (gerr != 0 || irq_type == 0xffffffffu || fid == 0xffffffffu) {
+				lck_mtx_lock(fp_lock);
+				fp_bio_faults++;
+				lck_mtx_unlock(fp_lock);
+				vayu_fp_f46_irq_require_lift(&irq_sm);
+				delay_for_interval(15, NSEC_PER_MSEC);
+				continue;
+			}
+			if ((irq_type & VAYU_FP_F46_GF_IRQ_IMAGE) == 0u) {
+				vayu_fp_f46_irq_require_lift(&irq_sm);
+				continue;
+			}
+			if (ta_rc == 0 && vayu_fp_f46_finger_id_valid(fid)) {
+				note("auth(f46/f45): REAL MATCH fid=%u grp=%u!\n", fid, grp);
+				vayu_fp_f46_fdt_note_clean_idle(&fp_f46_fdt);
+				auth->finger_id = fid;
+				auth->result = 0;
+				(void)vayu_fp_ta_gf_cancel(NULL);
+				(void)fp_bio_wait_irq_low(400);
+				fp_bio_auth_release(pid);
+				return 0;
+			}
+			if (ta_rc == VAYU_FP_F46_GF_ERR_NOT_MATCH) {
+				bool accept = vayu_fp_f46_fdt_accept_mismatch(&fp_f46_fdt,
+				    fp_now_us(), clean_idle_seen, 0u);
+				clean_idle_seen = false;
+				if (!accept && fp_f46_cfg.fdt_auto_recal) {
+					note("auth(f46/f45): air-drift FDT storm -> recalibrating (suppressing phantom ENOENT)\n");
+					(void)vayu_fp_ta_gf_recal_fdt(NULL);
+					vayu_fp_f46_fdt_note_recalibrated(&fp_f46_fdt);
+					auth->result = -EAGAIN;
+					break;
+				}
+				note("auth(f46/f45): genuine wrong finger (ta_rc=1064) -> -ENOENT + wait lift\n");
+				(void)vayu_fp_ta_gf_cancel(NULL);
+				(void)fp_bio_wait_irq_low(400);
+				auth->finger_id = 0;
+				auth->result = -ENOENT;
+				fp_bio_auth_release(pid);
+				return 0;
+			}
+			/* Quality / non-match code (1094..1099, 1062): silent re-arm, NEVER -ENOENT */
+			(void)vayu_fp_ta_gf_cancel(NULL);
+			vayu_fp_f46_irq_require_lift(&irq_sm);
+			lck_mtx_lock(fp_lock);
+			op_id = ++fp_gf_op_id;
+			lck_mtx_unlock(fp_lock);
+			if (vayu_fp_ta_gf_auth_start(0, op_id, &ta_rc) != 0) {
+				break;
+			}
+		}
+		(void)vayu_fp_ta_gf_cancel(NULL);
+		fp_bio_auth_release(pid);
+		return 0;
+	}
+
+	/* Non-F45 baseline bio_ta path */
+	error = vayu_fp_ta_gf_auth_start(0, op_id, &ta_rc);
+	if (error != 0) {
+		auth->result = -error;
+		fp_bio_auth_release(pid);
+		return error;
+	}
+	{
+		uint64_t end_us = fp_now_us() + (uint64_t)wait_ms * 1000ULL;
+		while (fp_now_us() < end_us) {
+			if (fp_gf_cancel_req != 0) {
+				auth->result = -ECANCELED;
+				break;
+			}
+			uint32_t rem_ms = (uint32_t)((end_us - fp_now_us()) / 1000ULL);
+			if (rem_ms == 0) {
+				break;
+			}
+			if (!fp_bio_wait_irq_rising(rem_ms > 1000u ? 1000u : rem_ms, false)) {
+				continue;
+			}
+			uint32_t irq_type = 0, op = 0, mode = 0, grp = 0, fid = 0, rem = 0;
+			if (vayu_fp_ta_gf_irq(&irq_type, &op, &mode, &grp, &fid, &rem, &ta_rc) == 0 &&
+			    (irq_type & VAYU_FP_F46_GF_IRQ_IMAGE) != 0u) {
+				if (ta_rc == 0 && vayu_fp_f46_finger_id_valid(fid)) {
+					auth->finger_id = fid;
+					auth->result = 0;
+					(void)vayu_fp_ta_gf_cancel(NULL);
+					fp_bio_auth_release(pid);
+					return 0;
+				}
+				auth->finger_id = 0;
+				auth->result = (ta_rc == VAYU_FP_F46_GF_ERR_NOT_MATCH) ? -ENOENT : -EIO;
+				(void)vayu_fp_ta_gf_cancel(NULL);
+				fp_bio_auth_release(pid);
+				return 0;
+			}
+		}
+	}
+	(void)vayu_fp_ta_gf_cancel(NULL);
+	fp_bio_auth_release(pid);
+	return 0;
+}
+
+static int
+fp_bio_p_cancel(struct vayu_fp_cancel *cancel)
+{
+	int32_t ta_rc = -1;
+	int error = 0;
+
+	if (!fp_bio_opened(cancel->magic, cancel->version, "cancel")) {
+		return EINVAL;
+	}
+	cancel->magic = VAYU_FP_MAGIC;
+	cancel->version = VAYU_FP_VERSION;
+	fp_gf_cancel_req = 1;
+	if (vayu_fp_ta_ready() && vayu_fp_ta_gf_real_enabled()) {
+		error = vayu_fp_ta_gf_cancel(&ta_rc);
+		if (fp_f46_cfg.f45_enabled && !fp_bio_wait_irq_low(5)) {
+			uint32_t d_irq = 0, d_op = 0, d_mode = 0, d_grp = 0, d_fid = 0, d_rem = 0;
+			int32_t d_rc = 0;
+			(void)vayu_fp_ta_gf_irq(&d_irq, &d_op, &d_mode, &d_grp, &d_fid, &d_rem, &d_rc);
+		}
+	}
+	cancel->result = error != 0 ? -error : 0;
+	return error;
+}
+
+static int
+fp_bio_p_remove(struct vayu_fp_remove *remove)
+{
+	int32_t ta_rc = -1;
+	int error;
+
+	if (!fp_bio_opened(remove->magic, remove->version, "remove")) {
+		return EINVAL;
+	}
+	remove->magic = VAYU_FP_MAGIC;
+	remove->version = VAYU_FP_VERSION;
+	if (!fp_bio_ta_ensure() || !vayu_fp_ta_gf_real_enabled()) {
+		remove->result = -ENOTCONN;
+		return ENOTCONN;
+	}
+	error = vayu_fp_ta_gf_remove(0, remove->finger_id, &ta_rc);
+	remove->result = error != 0 ? -error : 0;
+	return error;
+}
+
+static int
+fp_bio_p_detect(struct vayu_fp_detect *detect)
+{
+	uint64_t deadline;
+	struct vayu_fp_f46_irq_sm irq_sm;
+
+	if (!fp_bio_opened(detect->magic, detect->version, "detect")) {
+		return EINVAL;
+	}
+	detect->magic = VAYU_FP_MAGIC;
+	detect->version = VAYU_FP_VERSION;
+	if (fp_irq_pin == 0) {
+		detect->result = -ENXIO;
+		return ENXIO;
+	}
+	vayu_fp_f46_irq_init(&irq_sm, fp_f46_cfg.lift_low_samples,
+	    fp_f46_cfg.edge_high_samples, fp_f46_cfg.max_pre_drains, 5u);
+	deadline = fp_now_us() + (uint64_t)(detect->timeout_ms != 0 ? detect->timeout_ms : 1000u) * 1000ULL;
+	while (fp_now_us() < deadline) {
+		if (vayu_fp_f46_irq_sample(&irq_sm, fp_bio_irq_level()) == VAYU_FP_F46_ACT_CAPTURE) {
+			detect->result = 1;
+			return 0;
+		}
+		delay_for_interval(2000u, NSEC_PER_USEC);
+	}
+	detect->result = 0;
+	return 0;
+}
+
+static int
+fp_bio_p_dispatch(u_long cmd, caddr_t data, int pid)
+{
+	if (!fp_f46_cfg.bio_ta_enabled) {
+		/* F45-01 active without bio_ta=1: honest ENOTCONN (never phantom ENOENT or ENOTTY) */
+		return ENOTCONN;
+	}
+	switch (cmd) {
+	case VAYU_FP_IOC_BIO_INFO:
+		return fp_bio_p_info((struct vayu_fp_info *)(void *)data);
+	case VAYU_FP_IOC_BIO_IDS:
+		return fp_bio_p_ids((struct vayu_fp_ids *)(void *)data);
+	case VAYU_FP_IOC_BIO_ENROLL:
+		return fp_bio_p_enroll((struct vayu_fp_enroll *)(void *)data, pid);
+	case VAYU_FP_IOC_BIO_AUTH:
+		return fp_bio_p_auth((struct vayu_fp_auth *)(void *)data, pid);
+	case VAYU_FP_IOC_BIO_CANCEL:
+		return fp_bio_p_cancel((struct vayu_fp_cancel *)(void *)data);
+	case VAYU_FP_IOC_BIO_REMOVE:
+		return fp_bio_p_remove((struct vayu_fp_remove *)(void *)data);
+	case VAYU_FP_IOC_BIO_DETECT:
+		return fp_bio_p_detect((struct vayu_fp_detect *)(void *)data);
+	case VAYU_FP_IOC_BIO_CAPTURE:
+		return EOPNOTSUPP;
+	default:
+		return ENOTTY;
+	}
+}
+
+static int
+fp_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, struct proc *p)
 {
 	switch (cmd) {
 	case VAYU_FP_IOC_STATUS:
@@ -2437,7 +3133,13 @@ fp_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unus
 		 * it does not know.
 		 */
 		{
-			int error = fp_ioctl_common(cmd, data);
+			int error;
+			/* F46-03: dispatch 'P'-group biometric ioctls when opt-in active */
+			if ((fp_f46_cfg.bio_ta_enabled || fp_f46_cfg.f45_enabled) &&
+			    VAYU_FP_BIO_CMD_GROUP(cmd) == VAYU_FP_BIO_MAGIC) {
+				return fp_bio_p_dispatch(cmd, data, p != NULL ? proc_pid(p) : 0);
+			}
+			error = fp_ioctl_common(cmd, data);
 
 			if (error != ENOTTY) {
 				return error;
@@ -2513,12 +3215,24 @@ vayu_fp_init(void)
 {
 	thread_t thread;
 
-	/* F43-07: vayu_bio27_hw safe read-only alias (default 0; vayu_bio27=1 alone never touches QSEECOM) */
+	/* F46-03: parse vayu_fp_bio_ta + vayu_fp_f45 + vayu_fp_tz_only (default OFF) */
 	{
+		struct vayu_fp_f46_boot_inputs fin;
 		uint32_t bio27_hw = 0;
+		memset(&fin, 0, sizeof(fin));
+		fin.has_f46 = PE_parse_boot_argn("vayu_f46", &fin.f46, sizeof(fin.f46));
+		fin.has_f45 = PE_parse_boot_argn("vayu_f45", &fin.f45, sizeof(fin.f45));
+		fin.has_fp_f45 = PE_parse_boot_argn("vayu_fp_f45", &fin.fp_f45, sizeof(fin.fp_f45));
+		fin.has_fp_bio_ta = PE_parse_boot_argn("vayu_fp_bio_ta", &fin.fp_bio_ta, sizeof(fin.fp_bio_ta));
+		fin.has_fp_tz_only = PE_parse_boot_argn("vayu_fp_tz_only", &fin.fp_tz_only, sizeof(fin.fp_tz_only));
+		fin.has_fdt_recal = PE_parse_boot_argn("vayu_fp_fdt_recal", &fin.fdt_recal, sizeof(fin.fdt_recal));
+		vayu_fp_f46_resolve_cfg(&fin, &fp_f46_cfg);
 		fp_level = 0;
-		bool has_real = PE_parse_boot_argn("vayu_fp_real", &fp_level, sizeof(fp_level)) && fp_level != 0;
-		if (!has_real && PE_parse_boot_argn("vayu_bio27_hw", &bio27_hw, sizeof(bio27_hw)) && bio27_hw != 0) {
+		bool has_real_arg = PE_parse_boot_argn("vayu_fp_real", &fp_level, sizeof(fp_level));
+		if (!has_real_arg && fp_f46_cfg.bio_ta_enabled) {
+			fp_level = 2;
+		} else if ((!has_real_arg || fp_level == 0) && !has_real_arg &&
+		    PE_parse_boot_argn("vayu_bio27_hw", &bio27_hw, sizeof(bio27_hw)) && bio27_hw != 0) {
 			fp_level = 1;
 		}
 	}
@@ -2535,7 +3249,11 @@ vayu_fp_init(void)
 	(void)PE_parse_boot_argn("vayu_fp_rst", &fp_rst, sizeof(fp_rst));
 	(void)PE_parse_boot_argn("vayu_fp_pwr", &fp_pwr, sizeof(fp_pwr));
 	(void)PE_parse_boot_argn("vayu_fp_irq_poll", &fp_irq_poll, sizeof(fp_irq_poll));
-	(void)PE_parse_boot_argn("vayu_fp_tile_scan", &fp_tile_scan, sizeof(fp_tile_scan));
+	/* F46-03: read-only TLMM tile scan default under bio_ta */
+	if (!PE_parse_boot_argn("vayu_fp_tile_scan", &fp_tile_scan, sizeof(fp_tile_scan)) &&
+	    fp_f46_cfg.bio_ta_enabled && (fp_irq_tile == 0 || fp_rst_tile == 0)) {
+		fp_tile_scan = 1;
+	}
 	(void)PE_parse_boot_argn("vayu_fp_wait", &fp_wait_ms, sizeof(fp_wait_ms));
 	(void)PE_parse_boot_argn("vayu_fp_pause", &fp_pause, sizeof(fp_pause));
 	(void)PE_parse_boot_argn("vayu_fp_ta_name", fp_ta_name, sizeof(fp_ta_name));

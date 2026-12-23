@@ -599,8 +599,17 @@ vayu_fp_f45_fdt_accept_mismatch(struct vayu_fp_f45_fdt_guard *g,
 		g->recal_needed = true;
 		return false;
 	}
-	if (had_clean_idle_gap) {
-		/* User genuinely lifted finger and waited calmly: reset storm window */
+	/* F46_15_I16_FIXES */
+	/*
+	 * Bug B fix (F46-15): a brief 20 ms lift LOW between spurious air-drift IRQs
+	 * MUST NOT clear rapid_mismatches; only caller-verified sustained >= 1500 ms
+	 * clean idle (vayu_f46_15_fp_fdt_accept_mismatch) resets the storm window.
+	 * Legacy callers passing had_clean_idle_gap=true still reset ONLY if the
+	 * prior mismatch was > storm_window_us ago (or window_start_us == 0).
+	 */
+	if (had_clean_idle_gap &&
+	    (g->window_start_us == 0u || now_us < g->window_start_us ||
+	     (now_us - g->window_start_us) >= 1500000ULL)) {
 		g->window_start_us = now_us;
 		g->rapid_mismatches = 1u;
 		return true;

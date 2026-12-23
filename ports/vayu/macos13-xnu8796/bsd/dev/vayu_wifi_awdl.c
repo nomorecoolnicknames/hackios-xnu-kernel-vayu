@@ -43,6 +43,7 @@
 #include <net/if_types.h>
 #include <net/kpi_interface.h>
 #include <sys/vayu_wifi_awdl.h>
+#include <sys/vayu_mac13_wifi_persist_f46_logic.h> /* F46_04_MAC13_WIFI_PERSIST */
 #include <sys/vayu_wifi_scan.h>
 #include <sys/vayu_wifi_smmu.h>
 #include <sys/hakios.net.h>
@@ -162,6 +163,17 @@ static struct {
 
 static void awdl_hb_start(void);
 static void awdl_hb_stop(void);
+
+static bool
+awdl_wifi_persist_enabled(void) /* F46_04_MAC13_WIFI_PERSIST */
+{
+	static int cached = -1;
+	if (cached < 0) {
+		uint32_t v = 0;
+		cached = (PE_parse_boot_argn("vayu_wifi_persist", &v, sizeof(v)) && v != 0) ? 1 : 0;
+	}
+	return cached != 0;
+}
 
 static uint64_t
 awdl_now_ms(void)
@@ -1006,7 +1018,19 @@ vayu_awdl_iface_create(void)
 	}
 	lck_mtx_lock(&awdl_lock);
 	if (awdl.attached && awdl.ifp != NULL) {
+		bool rearm = vayu_f46_awdl_reattach_needs_rearm(awdl_wifi_persist_enabled(), true, awdl.up); /* F46_04_MAC13_WIFI_PERSIST */
+		ifnet_t existing = awdl.ifp;
+		if (rearm) {
+			awdl.up = true;
+		}
 		lck_mtx_unlock(&awdl_lock);
+		if (rearm) {
+			ifnet_set_flags(existing, IFF_UP | IFF_RUNNING, IFF_UP | IFF_RUNNING);
+			awdl_hb_start();
+			if (awdl.log != NULL) {
+				awdl.log("vayu-wifi: awdl0: re-armed after recovery (vayu_wifi_persist=1)\n");
+			}
+		}
 		return 0;
 	}
 	awdl_derive_mac(awdl.ops != NULL ? awdl.ops->mac : NULL);
@@ -1060,6 +1084,12 @@ vayu_awdl_iface_delete(void)
 	ifnet_t ifp;
 
 	if (!awdl.attached) {
+		return;
+	}
+	if (!vayu_f46_awdl_should_allow_delete(awdl_wifi_persist_enabled(), false)) { /* F46_04_MAC13_WIFI_PERSIST */
+		if (awdl.log != NULL) {
+			awdl.log("vayu-wifi: awdl0: ignoring VIRTUAL_IF_DELETE (vayu_wifi_persist=1)\n");
+		}
 		return;
 	}
 	awdl_hb_stop();

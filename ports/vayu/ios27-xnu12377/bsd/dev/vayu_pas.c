@@ -54,6 +54,7 @@
 #include <sys/vnode_internal.h>
 #include <sys/vayu_pas.h>
 #include <sys/vayu_fw_part.h>
+#include <sys/vayu_i27_f46_13_logic.h> /* F46_13_IPA_PAS_INC */
 #include <sys/vayu_loader.h>            /* loader_log_putc(), loader_checkpoint() */
 #include <sys/vayu_scm.h>
 #include <vm/memory_types.h>
@@ -2151,19 +2152,26 @@ vayu_pas_supported(struct vayu_rproc *rp)
 static const uint8_t *
 root_file(const struct vayu_rproc *rp, const char *name, uint64_t *size)
 {
-	static const char *const dirs[] = { "/fw", "/private/bootstrap/fw", "/redwood/fw" };
+	/* F46_13_IPA_PAS_DIRS: opt-in vayu_ipa_fw_f46=1 extends lookup to /private/var/hakios/fw & /private/bootstrap/share/fw */
 	char path[128];
 	vfs_context_t context = vfs_context_kernel();
 	vnode_t vnode = NULLVP;
 	struct vnode_attr attributes;
 	uint8_t *data;
+	uint32_t f46_fw = 0, ndirs;
 	int left = 0, error;
 
 	if (rootvnode == NULLVP) {
 		return NULL;
 	}
-	for (unsigned i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
-		snprintf(path, sizeof(path), "%s/%s", dirs[i], name);
+	(void)PE_parse_boot_argn("vayu_ipa_fw_f46", &f46_fw, sizeof(f46_fw));
+	ndirs = vayu_f46_13_ipa_fw_dir_count(f46_fw != 0);
+	for (uint32_t i = 0; i < ndirs; i++) {
+		const char *dir = vayu_f46_13_ipa_fw_dir_at(i, f46_fw != 0);
+		if (dir == NULL) {
+			break;
+		}
+		snprintf(path, sizeof(path), "%s/%s", dir, name);
 		if (vnode_lookup(path, 0, &vnode, context) == 0) {
 			break;
 		}

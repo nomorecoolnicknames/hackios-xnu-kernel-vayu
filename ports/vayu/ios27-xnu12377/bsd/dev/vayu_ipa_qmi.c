@@ -185,6 +185,7 @@
 #include <sys/vayu_ipa_qmi.h>
 #include <sys/vayu_ipa_flt.h>
 #include <sys/vayu_pas.h>
+#include <sys/vayu_i27_f46_13_logic.h> /* F46_13_IPA_QMI_INC */
 
 extern void loader_log_putc(char c);
 extern bool vayu_ipa_firmware_ready(void);
@@ -1588,11 +1589,15 @@ stage_smp2p(void)
 {
 	bool ours_found = false, theirs_found = false, mainline = vayu_ipa_smp2p_is_mainline();
 	uint32_t ours = 0, theirs = 0;
-	uint64_t waited = 0;
+	/* F46_13_IPA_QMI_SMP2P_WAIT: opt-in vayu_ipa_fw_f46=1 raises S1 SMP2P wait 5000 -> 15000 ms (default 0 -> 5000 ms) */
+	uint32_t f46_fw = 0;
+	uint64_t waited = 0, limit_ms;
 
+	(void)PE_parse_boot_argn("vayu_ipa_fw_f46", &f46_fw, sizeof(f46_fw));
+	limit_ms = vayu_f46_13_ipa_qmi_smp2p_wait_ms(f46_fw != 0);
 	for (;;) {
 		vayu_ipa_smp2p_read(&ours_found, &ours, &theirs_found, &theirs);
-		if ((ours_found && (mainline || (ours & 3) == 3)) || ipa_stop || waited >= 5000) break;
+		if ((ours_found && (mainline || (ours & 3) == 3)) || ipa_stop || waited >= limit_ms) break;
 		delay_for_interval(100, NSEC_PER_MSEC);
 		waited += 100;
 	}

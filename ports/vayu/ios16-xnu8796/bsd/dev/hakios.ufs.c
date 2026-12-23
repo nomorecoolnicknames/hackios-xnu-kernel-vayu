@@ -445,6 +445,74 @@ ufs_sysctl_var_save(__unused struct sysctl_oid *oidp, __unused void *arg1, __unu
 SYSCTL_PROC(_kern_hakios, OID_AUTO, var_save, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
     ufs_sysctl_var_save, "I", "the data volume's saver: 1 registers, 2 is the kernel asking, 3 is done");
 
+/* F46_17_UFS_VAR_UNMOUNT_HANDSHAKE */
+#include <sys/vayu_ufs_var_f46_logic.h>
+static volatile int ufs_var_unmount_state = VAYU_VAR_UNMOUNT_NONE;
+static volatile int ufs_var_unmount_err = 0;
+
+static int
+ufs_sysctl_var_unmount(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int value = ufs_var_unmount_state, error;
+
+	error = sysctl_io_number(req, value, sizeof(value), &value, NULL);
+	if (error != 0 || req->newptr == 0) {
+		return error;
+	}
+	if (!vayu_f46_unmount_transition_valid(ufs_var_unmount_state, value)) {
+		return EINVAL;
+	}
+	ufs_var_unmount_state = value;
+	return 0;
+}
+
+static int
+ufs_sysctl_var_unmount_error(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int value = ufs_var_unmount_err, error;
+
+	error = sysctl_io_number(req, value, sizeof(value), &value, NULL);
+	if (error != 0 || req->newptr == 0) {
+		return error;
+	}
+	ufs_var_unmount_err = value;
+	return 0;
+}
+
+SYSCTL_PROC(_kern_hakios, OID_AUTO, var_unmount, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+    ufs_sysctl_var_unmount, "I", "clean /private/var unmount handshake: 1 reg, 2 ask, 3 done, 4 failed");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, var_unmount_error, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+    ufs_sysctl_var_unmount_error, "I", "errno from var_hfs_clean_keep() when var_unmount == 4");
+
+void hakios_var_unmount_on_return(void);
+
+void
+hakios_var_unmount_on_return(void)
+{
+	uint32_t clean_on = 0;
+	uint32_t waited = 0;
+
+	if (!PE_parse_boot_argn("vayu_hfs_clean_unmount", &clean_on, sizeof(clean_on)) || clean_on != 1) {
+		return;
+	}
+	if (!ufs_var_on || ufs_var_unmount_state != VAYU_VAR_UNMOUNT_REGISTERED) {
+		return;
+	}
+	printf("ufs: /dev/ufs_var: vayu_hfs_clean_unmount=1: asking userland cleaner to unmount /private/var\n");
+	ufs_var_unmount_state = VAYU_VAR_UNMOUNT_ASKED;
+	while (ufs_var_unmount_state == VAYU_VAR_UNMOUNT_ASKED && waited < VAYU_VAR_UNMOUNT_WAIT_MS) {
+		IOSleep(50);
+		waited += 50;
+	}
+	if (ufs_var_unmount_state == VAYU_VAR_UNMOUNT_DONE) {
+		printf("ufs: /dev/ufs_var: unmounted cleanly in %u ms\n", waited);
+	} else if (ufs_var_unmount_state == VAYU_VAR_UNMOUNT_FAILED) {
+		printf("ufs: /dev/ufs_var: cleaner unmount failed (errno %d) after %u ms\n", ufs_var_unmount_err, waited);
+	} else {
+		printf("ufs: /dev/ufs_var: cleaner timed out after %u ms; falling back to sync_internal()\n", waited);
+	}
+}
+
 /* The claim on the store: 1 takes it, 0 gives it back; reading says which process holds it. */
 static int
 ufs_sysctl_var_busy(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
@@ -2088,6 +2156,7 @@ hakios_var_save_on_return(void)
 	 * all (sync_internal: 5 s at most). A reboot(2) unmounts it after this as well.
 	 */
 	if (ufs_var_on && ufs_var_writes != 0) {
+		hakios_var_unmount_on_return();
 		printf("ufs: /dev/ufs_var: the run is ending: what its filesystem has in memory is written out\n");
 		sync_internal();
 		hakios_ufs_report("after the last sync of /dev/ufs_var");

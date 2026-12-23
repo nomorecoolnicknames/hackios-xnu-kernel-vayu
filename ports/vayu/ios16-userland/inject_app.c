@@ -18,6 +18,8 @@
 #include "cam_05x_ui_logic.h" /* f41_02_inject_app_hdr */
 #include "cam_05x_f42_logic.h" /* f42_02_inject_app_hdr */
 #include "cam_flash_f43_logic.h" /* f43_01_inject_app_hdr */
+#include <errno.h>
+#include "vayu_cam_05x_f46_logic.h" /* f46_09_inject_app_hdr */
 #include <mach/mach.h>
 #include <libkern/OSCacheControl.h>
 #include <sys/mman.h>
@@ -109,6 +111,9 @@ static bool vayu_f43_f42_enabled;
 static bool vayu_f43_zoomctl_gate;
 static bool vayu_f43_avgq_05x_enabled;
 static bool vayu_f43_cam_flash_enabled;
+static bool vayu_f46_enabled; /* f46_09_avgq_state */
+static CFStringRef vayu_f46_avgq_photo_z_sym;
+static CFStringRef vayu_f46_avgq_video_z_sym;
 static unsigned vayu_f42_avgq_logged_mask;
 static Boolean (*vayu_f42_orig_avgq_bool)(CFStringRef);
 static Boolean (*vayu_f42_orig_avgq_bool_def)(CFStringRef, Boolean);
@@ -168,12 +173,27 @@ vayu_f42_match_avgq_float_cf(CFStringRef key, float *out_val)
 	if (!vayu_f43_avgq_05x_enabled || key == NULL) return false; /* f43_01_avgq_flt_gate */
 	if (vayu_f42_avgq_syms[3] != NULL &&
 	    (key == vayu_f42_avgq_syms[3] || CFEqual(key, vayu_f42_avgq_syms[3]))) {
-		*out_val = (float)VAYU_F42_SWITCHOVER_ZOOM;
+		*out_val = (float)VAYU_F46_SWITCHOVER_ZOOM;
 		return true;
+	}
+	if (vayu_f46_enabled) { /* f46_09_avgq_float_match */
+		if (vayu_f46_avgq_photo_z_sym != NULL &&
+		    (key == vayu_f46_avgq_photo_z_sym || CFEqual(key, vayu_f46_avgq_photo_z_sym))) {
+			*out_val = (float)VAYU_F46_MAX_ZOOM_PHOTO;
+			return true;
+		}
+		if (vayu_f46_avgq_video_z_sym != NULL &&
+		    (key == vayu_f46_avgq_video_z_sym || CFEqual(key, vayu_f46_avgq_video_z_sym))) {
+			*out_val = (float)VAYU_F46_MAX_ZOOM_VIDEO;
+			return true;
+		}
 	}
 	char cbuf[160];
 	if (CFGetTypeID(key) == CFStringGetTypeID() &&
 	    CFStringGetCString(key, cbuf, sizeof(cbuf), kCFStringEncodingUTF8)) {
+		if (vayu_f46_enabled && vayu_f46_avgq_match_float(cbuf, out_val)) {
+			return true;
+		}
 		return vayu_f42_avgq_match_float_cstr(cbuf, out_val, NULL);
 	}
 	return false;
@@ -384,6 +404,18 @@ vayu_f42_install_avgestalt_hooks(void)
 		if (fsp != NULL && *fsp != NULL) {
 			vayu_f43_avgq_has_flash_sym = *fsp;
 			vayu_f42_logf("vayu_cam_05x_f43: AVGQ sym AVGQHasFlashlight -> %p\n", (const void *)*fsp);
+		}
+	}
+	{ /* f46_09_avgq_dlsym */
+		CFStringRef *pzp = (CFStringRef *)dlsym(RTLD_DEFAULT, "AVGQAggregateDevicePhotoZoomFactor");
+		CFStringRef *vzp = (CFStringRef *)dlsym(RTLD_DEFAULT, "AVGQAggregateDeviceVideoZoomFactor");
+		if (pzp != NULL && *pzp != NULL) {
+			vayu_f46_avgq_photo_z_sym = *pzp;
+			vayu_f42_logf("vayu_cam_05x_f46: AVGQ sym AVGQAggregateDevicePhotoZoomFactor -> %p\n", (const void *)*pzp);
+		}
+		if (vzp != NULL && *vzp != NULL) {
+			vayu_f46_avgq_video_z_sym = *vzp;
+			vayu_f42_logf("vayu_cam_05x_f46: AVGQ sym AVGQAggregateDeviceVideoZoomFactor -> %p\n", (const void *)*vzp);
 		}
 	}
 	void *fn_bool = dlsym(RTLD_DEFAULT, "AVGestaltGetBoolAnswer");
@@ -656,6 +688,119 @@ vayu_f41_hook_sel(Class cc, const char *sel_name, char expect0, char expect1, IM
 	return vayu_f41_hook_sel_save(cc, sel_name, expect0, expect1, imp, NULL);
 }
 
+/* f46_09_cap_helpers: real iOS 16.5 (20F66) CAMCaptureCapabilities selectors & class-method hook */
+static IMP vayu_f46_orig_cap_shared;
+static IMP vayu_f46_orig_cap_vcfg_supported;
+
+static unsigned
+vayu_f46_hook_cls_sel_save(Class cc, const char *sel_name, char expect0, char expect1, IMP imp, IMP *orig_out)
+{
+	Method m = class_getClassMethod(cc, sel_registerName(sel_name));
+	const char *enc;
+	if (m == NULL) {
+		vayu_f42_cap_missed++;
+		vayu_f42_logf("vayu_cam_05x_f46: cap MISS +%s (not found)\n", sel_name);
+		return 0;
+	}
+	enc = method_getTypeEncoding(m);
+	if (enc == NULL || (enc[0] != expect0 && enc[0] != expect1)) {
+		vayu_f42_cap_skipped++;
+		vayu_f42_logf("vayu_cam_05x_f46: cap SKIP +%s (enc=%s want=%c/%c)\n",
+		    sel_name, enc ? enc : "null", expect0, expect1);
+		return 0;
+	}
+	IMP prev = method_setImplementation(m, imp);
+	if (orig_out != NULL && *orig_out == NULL) {
+		*orig_out = prev;
+	}
+	vayu_f42_logf("vayu_cam_05x_f46: cap HIT  +%s (%s)\n", sel_name, enc);
+	return 1;
+}
+
+static id
+vayu_f46_hook_cap_shared(id self, SEL _cmd)
+{
+	id cap = vayu_f46_orig_cap_shared != NULL ?
+	    ((id (*)(id, SEL))vayu_f46_orig_cap_shared)(self, _cmd) : NULL;
+	if (cap != NULL && vayu_f46_enabled) {
+		vayu_f41_patch_cap_ivars(cap);
+	}
+	return cap;
+}
+
+static BOOL
+vayu_f46_imp_cam_supported_dev(id _s, SEL _c, long dev)
+{
+	(void)_s; (void)_c;
+	return vayu_f46_is_camera_supported_for_device(dev) ? YES : NO;
+}
+
+static BOOL
+vayu_f46_imp_zoom_allowed_4(id _s, SEL _c, long mode, long dev, long vcfg, long stab)
+{
+	(void)_s; (void)_c; (void)vcfg; (void)stab;
+	return vayu_f46_is_zoom_allowed(mode, dev) ? YES : NO;
+}
+
+static double
+vayu_f46_imp_max_zoom_3(id _s, SEL _c, long mode, long dev, long vcfg)
+{
+	(void)_s; (void)_c; (void)vcfg;
+	return vayu_f46_max_zoom_for_mode_device(mode, dev);
+}
+
+static double
+vayu_f46_imp_max_zoom_4(id _s, SEL _c, long mode, long dev, long vcfg, long stab)
+{
+	(void)_s; (void)_c; (void)vcfg; (void)stab;
+	return vayu_f46_max_zoom_for_mode_device(mode, dev);
+}
+
+static double
+vayu_f46_imp_max_zoom_5(id _s, SEL _c, long mode, long dev, long vcfg, long stab, BOOL resolve)
+{
+	(void)_s; (void)_c; (void)vcfg; (void)stab; (void)resolve;
+	return vayu_f46_max_zoom_for_mode_device(mode, dev);
+}
+
+static double
+vayu_f46_imp_def_zoom_graph(id _s, SEL _c, id gcfg, long orient, BOOL *forced)
+{
+	(void)_s; (void)_c; (void)orient;
+	long mode = VAYU_F46_UI_MODE_PHOTO, dev = VAYU_F46_UI_DEV_BACK_WIDEDUAL;
+	if (gcfg != NULL) {
+		SEL ms = sel_registerName("mode");
+		SEL ds = sel_registerName("device");
+		if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(gcfg, sel_registerName("respondsToSelector:"), ms)) {
+			mode = ((long (*)(id, SEL))objc_msgSend)(gcfg, ms);
+		}
+		if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(gcfg, sel_registerName("respondsToSelector:"), ds)) {
+			dev = ((long (*)(id, SEL))objc_msgSend)(gcfg, ds);
+		}
+	}
+	if (forced != NULL) *forced = NO;
+	return vayu_f46_default_zoom_for_mode_device(mode, dev);
+}
+
+static double
+vayu_f46_imp_def_zoom_priv(id _s, SEL _c, long mode, long dev, long vcfg, long orient, long stab, long enc, BOOL *forced)
+{
+	(void)_s; (void)_c; (void)vcfg; (void)orient; (void)stab; (void)enc;
+	if (forced != NULL) *forced = NO;
+	return vayu_f46_default_zoom_for_mode_device(mode, dev);
+}
+
+static BOOL
+vayu_f46_imp_video_cfg_supported(id self, SEL _cmd, long vcfg, long mode, long dev)
+{
+	long qdev = (dev == VAYU_F46_UI_DEV_BACK_WIDEDUAL || dev == VAYU_F46_UI_DEV_BACK_SUPERWIDE) ?
+	    VAYU_F46_UI_DEV_BACK_WIDE : dev;
+	if (vayu_f46_orig_cap_vcfg_supported != NULL) {
+		return ((BOOL (*)(id, SEL, long, long, long))vayu_f46_orig_cap_vcfg_supported)(self, _cmd, vcfg, mode, qdev);
+	}
+	return YES;
+}
+
 static unsigned
 vayu_f41_install_cam_05x_hooks(Class cc)
 {
@@ -813,6 +958,19 @@ vayu_f41_install_cam_05x_hooks(Class cc)
 				vayu_f42_logf("vayu_cam_05x_f42: cap SKIP -_backWideDualCameraSwitchOverZoomFactor (enc=%s)\n", enc ? enc : "null");
 			}
 		}
+	}
+	if (vayu_f46_enabled) { /* f46_09_cap_install */
+		hooked += vayu_f46_hook_cls_sel_save(cc, "capabilities", '@', '@',
+		    (IMP)vayu_f46_hook_cap_shared, &vayu_f46_orig_cap_shared);
+		hooked += vayu_f41_hook_sel(cc, "isCameraSupportedForDevice:", 'B', 'c', (IMP)vayu_f46_imp_cam_supported_dev);
+		hooked += vayu_f41_hook_sel(cc, "isZoomAllowedForMode:device:videoConfiguration:videoStabilizationStrength:", 'B', 'c', (IMP)vayu_f46_imp_zoom_allowed_4);
+		hooked += vayu_f41_hook_sel(cc, "maximumZoomFactorForMode:device:videoConfiguration:", 'd', 'd', (IMP)vayu_f46_imp_max_zoom_3);
+		hooked += vayu_f41_hook_sel(cc, "maximumZoomFactorForMode:device:videoConfiguration:videoStabilizationStrength:", 'd', 'd', (IMP)vayu_f46_imp_max_zoom_4);
+		hooked += vayu_f41_hook_sel(cc, "maximumZoomFactorForMode:device:videoConfiguration:videoStabilizationStrength:shouldResolveDevice:", 'd', 'd', (IMP)vayu_f46_imp_max_zoom_5);
+		hooked += vayu_f41_hook_sel(cc, "defaultZoomFactorForGraphConfiguration:captureOrientation:overrodeWithForcedZoomValue:", 'd', 'd', (IMP)vayu_f46_imp_def_zoom_graph);
+		hooked += vayu_f41_hook_sel(cc, "_defaultZoomFactorForMode:device:videoConfiguration:captureOrientation:videoStabilizationStrength:videoEncodingBehavior:overrodeWithForcedZoomValue:", 'd', 'd', (IMP)vayu_f46_imp_def_zoom_priv);
+		hooked += vayu_f41_hook_sel_save(cc, "isSupportedVideoConfiguration:forMode:device:", 'B', 'c',
+		    (IMP)vayu_f46_imp_video_cfg_supported, &vayu_f46_orig_cap_vcfg_supported);
 	}
 	vayu_f42_logf("vayu_cam_05x_f42: CAMCaptureCapabilities summary hooked=%u missed=%u skipped=%u\n",
 	    hooked, vayu_f42_cap_missed, vayu_f42_cap_skipped);
@@ -1093,14 +1251,217 @@ vayu_f42_hook_zc_set_factors(id self, SEL _cmd, id zf, id dzf, double cur_z, BOO
 	}
 }
 
+/* f46_09_zoom_ctrl_hooks: real iOS 16.5 (20F66) 3-point DualWide CAMZoomControlUtilities & CAMZoomControl hooks */
+static IMP vayu_f46_orig_zcu_should_cont;
+static IMP vayu_f46_orig_zc_cfg_cont;
+static IMP vayu_f46_orig_zc_cfg_internal;
+static IMP vayu_f46_orig_zc_cfg_toggle2;
+
+static id
+vayu_f46_make_nsnum_array(const double *vals, unsigned count)
+{
+	Class nsnum = objc_getClass("NSNumber");
+	Class nsarr = objc_getClass("NSArray");
+	if (nsnum == Nil || nsarr == Nil || vals == NULL || count == 0u || count > 4u) return NULL;
+	id objs[4];
+	SEL nsel = sel_registerName("numberWithDouble:");
+	for (unsigned i = 0; i < count; i++) {
+		objs[i] = ((id (*)(id, SEL, double))objc_msgSend)((id)nsnum, nsel, vals[i]);
+		if (objs[i] == NULL) return NULL;
+	}
+	return ((id (*)(id, SEL, const id *, unsigned long))objc_msgSend)(
+	    (id)nsarr, sel_registerName("arrayWithObjects:count:"), objs, (unsigned long)count);
+}
+
+static id
+vayu_f46_make_zoom_points(const struct vayu_f46_platter_plan *plan, id *zf_out, id *dzf_out)
+{
+	if (plan == NULL || plan->point_count != 3u) return NULL;
+	id zf = vayu_f46_make_nsnum_array(plan->zoom_factors, 3u);
+	id dzf = vayu_f46_make_nsnum_array(plan->display_factors, 3u);
+	if (zf_out != NULL) *zf_out = zf;
+	if (dzf_out != NULL) *dzf_out = dzf;
+	Class zpc = objc_getClass("CAMZoomPoint");
+	if (zpc == Nil || zf == NULL || dzf == NULL) return NULL;
+	SEL psel = sel_registerName("zoomPointsWithFactors:displayZoomFactors:");
+	if (!((BOOL (*)(id, SEL, SEL))objc_msgSend)((id)zpc, sel_registerName("respondsToSelector:"), psel)) {
+		return NULL;
+	}
+	return ((id (*)(id, SEL, id, id))objc_msgSend)((id)zpc, psel, zf, dzf);
+}
+
+static BOOL
+vayu_f46_hook_zcu_should_cont(id self, SEL _cmd, long mode, long device, long vcfg, long stab,
+    id *zoom_factors_out, id *display_zoom_factors_out)
+{
+	static unsigned logged;
+	struct vayu_f46_platter_plan plan;
+	if (vayu_f46_enabled && vayu_f46_build_platter_plan(mode, device, &plan)) {
+		id zf = vayu_f46_make_nsnum_array(plan.zoom_factors, plan.point_count);
+		id dzf = vayu_f46_make_nsnum_array(plan.display_factors, plan.point_count);
+		if (zf != NULL && dzf != NULL) {
+			if (zoom_factors_out != NULL) *zoom_factors_out = zf;
+			if (display_zoom_factors_out != NULL) *display_zoom_factors_out = dzf;
+			if (logged < 8u) {
+				logged++;
+				vayu_f42_logf("vayu_cam_05x_f46: shouldApplyContinuousZoom(mode=%ld dev=%ld) -> YES 3pt [%.1f,%.1f,%.1f]/[%.1f,%.1f,%.1f]\n",
+				    mode, device, plan.zoom_factors[0], plan.zoom_factors[1], plan.zoom_factors[2],
+				    plan.display_factors[0], plan.display_factors[1], plan.display_factors[2]);
+			}
+			return YES;
+		}
+	}
+	if (vayu_f46_orig_zcu_should_cont != NULL) {
+		return ((BOOL (*)(id, SEL, long, long, long, long, id *, id *))vayu_f46_orig_zcu_should_cont)(
+		    self, _cmd, mode, device, vcfg, stab, zoom_factors_out, display_zoom_factors_out);
+	}
+	return NO;
+}
+
+static void
+vayu_f46_inspect_zoom_points(id zpts, unsigned *cnt_out, double *d0_out, double *d1_out, double *zmax_out)
+{
+	unsigned cnt = 0u;
+	double d0 = 1.0, d1 = 1.0, zmax = 10.0;
+	if (zpts != NULL) {
+		unsigned long n = ((unsigned long (*)(id, SEL))objc_msgSend)(zpts, sel_registerName("count"));
+		cnt = (n > 16UL) ? 16u : (unsigned)n;
+		SEL dsel = sel_registerName("displayZoomFactor");
+		SEL zsel = sel_registerName("zoomFactor");
+		SEL rsel = sel_registerName("respondsToSelector:");
+		if (cnt > 0u) {
+			id p0 = ((id (*)(id, SEL, unsigned long))objc_msgSend)(zpts, sel_registerName("objectAtIndex:"), 0UL);
+			if (p0 != NULL && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(p0, rsel, dsel)) {
+				d0 = ((double (*)(id, SEL))objc_msgSend)(p0, dsel);
+			}
+		}
+		if (cnt > 1u) {
+			id p1 = ((id (*)(id, SEL, unsigned long))objc_msgSend)(zpts, sel_registerName("objectAtIndex:"), 1UL);
+			if (p1 != NULL && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(p1, rsel, dsel)) {
+				d1 = ((double (*)(id, SEL))objc_msgSend)(p1, dsel);
+			}
+			id pl = ((id (*)(id, SEL, unsigned long))objc_msgSend)(zpts, sel_registerName("objectAtIndex:"), (unsigned long)(cnt - 1u));
+			if (pl != NULL && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(pl, rsel, zsel)) {
+				zmax = ((double (*)(id, SEL))objc_msgSend)(pl, zsel);
+			}
+		}
+	}
+	*cnt_out = cnt; *d0_out = d0; *d1_out = d1; *zmax_out = zmax;
+}
+
+static BOOL
+vayu_f46_hook_zc_cfg_cont(id self, SEL _cmd, double zoom_f, id zoom_pts, BOOL anim)
+{
+	static unsigned logged;
+	bool is_front = vayu_f42_zoom_ctrl_is_front(self);
+	unsigned cnt = 0u;
+	double d0 = 1.0, d1 = 1.0, zmax = 10.0;
+	vayu_f46_inspect_zoom_points(zoom_pts, &cnt, &d0, &d1, &zmax);
+	struct vayu_f46_platter_plan plan;
+	double fixed_z = zoom_f;
+	if (vayu_f46_enabled && vayu_f46_should_promote_zoom_points(is_front, cnt, d0, d1, zmax, zoom_f, &plan, &fixed_z)) {
+		id new_pts = vayu_f46_make_zoom_points(&plan, NULL, NULL);
+		if (new_pts != NULL) {
+			if (logged < 8u) {
+				logged++;
+				vayu_f42_logf("vayu_cam_05x_f46: configureForContinuousZoom promoted cnt=%u d0=%.2f d1=%.2f z=%.2f -> 3pt [0.5|1x] z=%.2f\n",
+				    cnt, d0, d1, zoom_f, fixed_z);
+			}
+			zoom_pts = new_pts;
+			zoom_f = fixed_z;
+		}
+	}
+	if (vayu_f46_orig_zc_cfg_cont != NULL) {
+		return ((BOOL (*)(id, SEL, double, id, BOOL))vayu_f46_orig_zc_cfg_cont)(self, _cmd, zoom_f, zoom_pts, anim);
+	}
+	return NO;
+}
+
+static void
+vayu_f46_hook_zc_cfg_internal(id self, SEL _cmd, long mode, double zoom_f, id zoom_pts,
+    id zoom_factors, id display_zoom_factors, long content_type, BOOL compact_platter, BOOL anim)
+{
+	static unsigned logged;
+	bool is_front = vayu_f42_zoom_ctrl_is_front(self);
+	unsigned cnt = 0u;
+	double d0 = 1.0, d1 = 1.0, zmax = 10.0;
+	if (display_zoom_factors != NULL) {
+		unsigned long n = ((unsigned long (*)(id, SEL))objc_msgSend)(display_zoom_factors, sel_registerName("count"));
+		cnt = (n > 16UL) ? 16u : (unsigned)n;
+		if (cnt > 0u) {
+			id o0 = ((id (*)(id, SEL, unsigned long))objc_msgSend)(display_zoom_factors, sel_registerName("objectAtIndex:"), 0UL);
+			if (o0 != NULL) d0 = ((double (*)(id, SEL))objc_msgSend)(o0, sel_registerName("doubleValue"));
+		}
+		if (cnt > 1u) {
+			id o1 = ((id (*)(id, SEL, unsigned long))objc_msgSend)(display_zoom_factors, sel_registerName("objectAtIndex:"), 1UL);
+			if (o1 != NULL) d1 = ((double (*)(id, SEL))objc_msgSend)(o1, sel_registerName("doubleValue"));
+		}
+	}
+	if (zoom_factors != NULL) {
+		unsigned long zn = ((unsigned long (*)(id, SEL))objc_msgSend)(zoom_factors, sel_registerName("count"));
+		if (zn > 0UL) {
+			id ol = ((id (*)(id, SEL, unsigned long))objc_msgSend)(zoom_factors, sel_registerName("objectAtIndex:"), zn - 1UL);
+			if (ol != NULL) zmax = ((double (*)(id, SEL))objc_msgSend)(ol, sel_registerName("doubleValue"));
+		}
+	}
+	struct vayu_f46_platter_plan plan;
+	double fixed_z = zoom_f;
+	if (vayu_f46_enabled && (mode != VAYU_F46_ZC_MODE_CONTINUOUS ||
+	    vayu_f46_should_promote_zoom_points(is_front, cnt, d0, d1, zmax, zoom_f, &plan, &fixed_z))) {
+		if (!is_front && vayu_f46_should_promote_zoom_points(false, cnt, d0, d1, zmax, zoom_f, &plan, &fixed_z)) {
+			id new_zf = NULL, new_dzf = NULL;
+			id new_pts = vayu_f46_make_zoom_points(&plan, &new_zf, &new_dzf);
+			if (new_pts != NULL && new_zf != NULL && new_dzf != NULL) {
+				if (logged < 8u) {
+					logged++;
+					vayu_f42_logf("vayu_cam_05x_f46: _configureForControlMode(%ld->0) cnt=%u d0=%.2f d1=%.2f z=%.2f->%.2f [0.5|1x]\n",
+					    mode, cnt, d0, d1, zoom_f, fixed_z);
+				}
+				mode = VAYU_F46_ZC_MODE_CONTINUOUS;
+				zoom_f = fixed_z;
+				zoom_pts = new_pts;
+				zoom_factors = new_zf;
+				display_zoom_factors = new_dzf;
+			}
+		} else if (!is_front && mode != VAYU_F46_ZC_MODE_CONTINUOUS && cnt == 3u) {
+			mode = VAYU_F46_ZC_MODE_CONTINUOUS;
+		}
+	}
+	if (vayu_f46_orig_zc_cfg_internal != NULL) {
+		((void (*)(id, SEL, long, double, id, id, id, long, BOOL, BOOL))vayu_f46_orig_zc_cfg_internal)(
+		    self, _cmd, mode, zoom_f, zoom_pts, zoom_factors, display_zoom_factors, content_type, compact_platter, anim);
+	}
+}
+
+static void
+vayu_f46_hook_zc_cfg_toggle2(id self, SEL _cmd, double zoom_f, double disp_f)
+{
+	bool is_front = vayu_f42_zoom_ctrl_is_front(self);
+	if (vayu_f46_enabled && !is_front && vayu_f46_orig_zc_cfg_cont != NULL) {
+		struct vayu_f46_platter_plan plan;
+		if (vayu_f46_build_platter_plan(VAYU_F46_UI_MODE_PHOTO, VAYU_F46_UI_DEV_BACK_WIDEDUAL, &plan)) {
+			id new_pts = vayu_f46_make_zoom_points(&plan, NULL, NULL);
+			if (new_pts != NULL) {
+				vayu_f42_logf("vayu_cam_05x_f46: configureForToggleOnly(%.2f/%.2f) promoted -> 3pt DualWide [0.5|1x]\n", zoom_f, disp_f);
+				(void)((BOOL (*)(id, SEL, double, id, BOOL))vayu_f46_orig_zc_cfg_cont)(
+				    self, sel_registerName("configureForContinuousZoomWithZoomFactor:zoomPoints:animated:"),
+				    plan.initial_zoom, new_pts, NO);
+				return;
+			}
+		}
+	}
+	if (vayu_f46_orig_zc_cfg_toggle2 != NULL) {
+		((void (*)(id, SEL, double, double))vayu_f46_orig_zc_cfg_toggle2)(self, _cmd, zoom_f, disp_f);
+	}
+}
+
 static void
 vayu_f42_hook_vf_sel_btn(id self, SEL _cmd, id zc, unsigned long idx, double disp_z)
 {
-	float dig = 1.0f;
-	uint32_t sensor = vayu_f42_sensor_for_display_zoom(disp_z, &dig);
-	vayu_f42_logf("vayu_cam_05x_f42: zoomControl didChangeSelectedButtonIndex=%lu disp=%.2f -> sensor %u (dig=%.2f)\n",
-	    idx, disp_z, sensor, (double)dig);
-	vayu_f42_write_lens_ipc(sensor, dig);
+	struct vayu_f46_sensor_switch sw = vayu_f46_map_display_zoom(disp_z, VAYU_F46_MAX_ZOOM_PHOTO);
+	vayu_f42_logf("vayu_cam_05x_f46: zoomControl didChangeSelectedButtonIndex=%lu disp=%.2f -> sensor %u (role=%u dig=%.2f)\n",
+	    idx, disp_z, sw.hw_sensor_id, sw.role_index, (double)sw.digital_zoom);
+	vayu_f42_write_lens_ipc(sw.hw_sensor_id, sw.digital_zoom);
 	if (vayu_f42_orig_vf_sel_btn != NULL) {
 		((void (*)(id, SEL, id, unsigned long, double))vayu_f42_orig_vf_sel_btn)(self, _cmd, zc, idx, disp_z);
 	}
@@ -1110,20 +1471,21 @@ static void
 vayu_f42_hook_vf_chg_zoom(id self, SEL _cmd, id zc, double zoom_f, long itype)
 {
 	static uint32_t last_sensor = 0;
-	double disp_z = zoom_f * VAYU_F42_DISPLAY_MULTIPLIER;
+	struct vayu_f46_sensor_switch sw;
 	if (zc != NULL && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(zc, sel_registerName("respondsToSelector:"),
 	    sel_registerName("displayZoomFactor"))) {
 		double dz = ((double (*)(id, SEL))objc_msgSend)(zc, sel_registerName("displayZoomFactor"));
-		if (isfinite(dz) && dz > 0.1) disp_z = dz;
+		sw = (isfinite(dz) && dz > 0.1) ? vayu_f46_map_display_zoom(dz, VAYU_F46_MAX_ZOOM_PHOTO) :
+		    vayu_f46_map_logical_zoom(zoom_f, VAYU_F46_MAX_ZOOM_PHOTO);
+	} else {
+		sw = vayu_f46_map_logical_zoom(zoom_f, VAYU_F46_MAX_ZOOM_PHOTO);
 	}
-	float dig = 1.0f;
-	uint32_t sensor = vayu_f42_sensor_for_display_zoom(disp_z, &dig);
-	if (sensor != last_sensor) {
-		last_sensor = sensor;
-		vayu_f42_logf("vayu_cam_05x_f42: zoomControl didChangeZoomFactor=%.2f (disp=%.2f itype=%ld) -> sensor %u (dig=%.2f)\n",
-		    zoom_f, disp_z, itype, sensor, (double)dig);
+	if (sw.hw_sensor_id != last_sensor) {
+		last_sensor = sw.hw_sensor_id;
+		vayu_f42_logf("vayu_cam_05x_f46: zoomControl didChangeZoomFactor=%.2f (disp=%.2f itype=%ld) -> sensor %u (role=%u dig=%.2f)\n",
+		    zoom_f, sw.display_zoom, itype, sw.hw_sensor_id, sw.role_index, (double)sw.digital_zoom);
 	}
-	vayu_f42_write_lens_ipc(sensor, dig);
+	vayu_f42_write_lens_ipc(sw.hw_sensor_id, sw.digital_zoom);
 	if (vayu_f42_orig_vf_chg_zoom != NULL) {
 		((void (*)(id, SEL, id, double, long))vayu_f42_orig_vf_chg_zoom)(self, _cmd, zc, zoom_f, itype);
 	}
@@ -1155,7 +1517,24 @@ vayu_f42_install_zoom_ctrl_hooks(void)
 	/* Always open at 1x Wide (IMX582) on Camera launch */
 	vayu_f42_write_lens_ipc(VAYU_F42_SENSOR_IMX582, 1.0f);
 
+	Class zcu = objc_getClass("CAMZoomControlUtilities"); /* f46_09_zoom_ctrl_install */
+	if (zcu != Nil && vayu_f46_enabled) {
+		hooked += vayu_f46_hook_cls_sel_save(zcu,
+		    "shouldApplyContinuousZoomForMode:device:videoConfiguration:videoStabilizationStrength:zoomFactors:displayZoomFactors:",
+		    'B', 'c', (IMP)vayu_f46_hook_zcu_should_cont, &vayu_f46_orig_zcu_should_cont);
+	}
 	if (zc != Nil) {
+		if (vayu_f46_enabled) {
+			hooked += vayu_f41_hook_sel_save(zc,
+			    "configureForContinuousZoomWithZoomFactor:zoomPoints:animated:",
+			    'B', 'c', (IMP)vayu_f46_hook_zc_cfg_cont, &vayu_f46_orig_zc_cfg_cont);
+			hooked += vayu_f41_hook_sel_save(zc,
+			    "_configureForControlMode:zoomFactor:zoomPoints:zoomFactors:displayZoomFactors:zoomButtonContentType:compactPlatterLayout:animated:",
+			    'v', 'v', (IMP)vayu_f46_hook_zc_cfg_internal, &vayu_f46_orig_zc_cfg_internal);
+			hooked += vayu_f41_hook_sel_save(zc,
+			    "configureForToggleOnlyWithZoomFactor:displayZoomFactor:",
+			    'v', 'v', (IMP)vayu_f46_hook_zc_cfg_toggle2, &vayu_f46_orig_zc_cfg_toggle2);
+		}
 		hooked += vayu_f41_hook_sel_save(zc,
 		    "configureForDualDeviceWithZoomFactor:minimumZoomFactor:displayMinimumZoomFactor:"
 		    "maximumZoomFactor:displayMaximumZoomFactor:dualCameraSwitchOverZoomFactor:displayDualCameraSwitchOverZoomFactor:",
@@ -2846,23 +3225,61 @@ hakios_app_init(void)
 	if (strcmp(name, "Brawl Stars") == 0 || strcmp(name, "BrawlStars") == 0) {
 		dispatch_async(dispatch_get_main_queue(), ^{ brawl_gles_guard(); });
 	}
-	if (strcmp(name, "Camera") == 0) {
-		char ba[4096];
+	if (strcmp(name, "Camera") == 0) { /* f46_09_camera_init_eperm */
+		char ba[8192];
 		size_t bsz = sizeof(ba) - 1;
 		struct vayu_cam_05x_f41_cfg f41c;
+		struct vayu_cam_05x_f42_cfg f42c;
+		struct vayu_cam_f43_cfg f43c;
+		struct vayu_cam_05x_f46_cfg f46c;
 		memset(ba, 0, sizeof(ba));
 		memset(&f41c, 0, sizeof(f41c));
-		if (sysctlbyname("kern.bootargs", ba, &bsz, NULL, 0) == 0) {
+		memset(&f42c, 0, sizeof(f42c));
+		memset(&f43c, 0, sizeof(f43c));
+		memset(&f46c, 0, sizeof(f46c));
+		errno = 0;
+		int sysctl_rc = sysctlbyname("kern.bootargs", ba, &bsz, NULL, 0);
+		int sysctl_err = errno;
+		uint8_t *pbuf = NULL;
+		size_t plen = 0u;
+		bool sysctl_eperm = (sysctl_rc != 0 || ba[0] == '\0');
+		if (!sysctl_eperm) {
+			ba[bsz < sizeof(ba) ? bsz : sizeof(ba) - 1] = '\0';
 			vayu_cam_05x_f41_cfg_parse(ba, &f41c);
+			vayu_cam_05x_f42_cfg_parse(ba, &f42c);
+			vayu_cam_f43_cfg_parse(ba, &f43c);
+		} else {
+			int pfd = open(VAYU_F46_CMCAPTURE_D22_PLIST, O_RDONLY);
+			if (pfd >= 0) {
+				pbuf = (uint8_t *)malloc(131072u);
+				if (pbuf != NULL) {
+					ssize_t nr;
+					while (plen < 131072u && (nr = read(pfd, pbuf + plen, 131072u - plen)) > 0) {
+						plen += (size_t)nr;
+					}
+				}
+				close(pfd);
+			}
 		}
-		struct vayu_cam_05x_f42_cfg f42c; /* f42_02_cam_init_hook */
-		vayu_cam_05x_f42_cfg_parse(ba, &f42c);
-		struct vayu_cam_f43_cfg f43c; /* f43_01_cam_init_gate */
-		vayu_cam_f43_cfg_parse(ba, &f43c);
-		vayu_f43_f42_enabled = f42c.umbrella_f42;
-		vayu_f43_zoomctl_gate = (f43c.zoom_ctrl_hook || f42c.umbrella_f42);
-		vayu_f43_avgq_05x_enabled = f42c.avgq_hook && vayu_f43_should_install_05x_hooks(f41c.ui_platter_hook, f42c.umbrella_f42, f41c.cam_05x);
+		vayu_cam_05x_f46_cfg_resolve(sysctl_eperm ? NULL : ba, sysctl_eperm, pbuf, plen, &f46c);
+		if (pbuf != NULL) free(pbuf);
+		if (f46c.from_eperm_plist) {
+			f41c.cam_05x = true;
+			f41c.ui_platter_hook = true;
+			f42c.umbrella_f42 = true;
+			f42c.avgq_hook = true;
+			f42c.avdev_hook = true;
+			f42c.zoom_ctrl_hook = true;
+			f43c.zoom_ctrl_hook = true;
+			f43c.cam_flash = (access("/dev/hakios-torch", F_OK) == 0);
+		}
+		vayu_f46_enabled = f46c.enabled;
+		vayu_f43_f42_enabled = f42c.umbrella_f42 || f46c.enabled;
+		vayu_f43_zoomctl_gate = (f43c.zoom_ctrl_hook || f42c.umbrella_f42 || f46c.enabled);
+		vayu_f43_avgq_05x_enabled = (f42c.avgq_hook || f46c.enabled) && vayu_f43_should_install_05x_hooks(f41c.ui_platter_hook, f42c.umbrella_f42 || f46c.enabled, f41c.cam_05x);
 		vayu_f43_cam_flash_enabled = f43c.cam_flash;
+		vayu_f42_logf("vayu_cam_05x_f46: Camera init enabled=%d eperm_plist=%d sysctl_rc=%d errno=%d plist_len=%zu\n",
+		    f46c.enabled ? 1 : 0, f46c.from_eperm_plist ? 1 : 0, sysctl_rc, sysctl_err, plen);
 		if (vayu_f43_should_install_05x_hooks(f41c.ui_platter_hook, f42c.umbrella_f42, f41c.cam_05x)) { /* f41_02_cam_platter_hook */
 			if (f42c.avgq_hook || f43c.cam_flash) {
 				vayu_f42_install_avgestalt_hooks();

@@ -1724,7 +1724,8 @@ vayu_thermal_init(void)
 	thermal.started = true;
 	PE_parse_boot_argn("vayu_thermal", &on, sizeof(on));
 	PE_parse_boot_argn("vayu_thermal_hot", &hot, sizeof(hot));
-	governor_power_init();          /* (the o6 switches: cpufreq_gov_prop, cpufreq_screen_off, ...) */
+	/* F46_14_CPUFREQ_PARSE_ORDER: parse cpufreq_touch_boost_ms BEFORE governor_power_init() so
+	 * cpufreq_touch_boost_fix=1 logs the real hold duration instead of misleading 0 ms. */
 	PE_parse_boot_argn("cpufreq_gov", &gov, sizeof(gov));
 	PE_parse_boot_argn("cpufreq_gov_ms", &every, sizeof(every));
 	PE_parse_boot_argn("cpufreq_gov_log", &log, sizeof(log));
@@ -1735,6 +1736,7 @@ vayu_thermal_init(void)
 	governor.on = gov != 0 && thermal.rows;     /* (macos_thermal alone: no row of ours to move) */
 	governor.touch_boost = boost != 0;
 	governor.touch_boost_ms = boost_ms > 5000 ? 5000 : boost_ms;
+	governor_power_init();          /* (the o6 switches: cpufreq_gov_prop, cpufreq_screen_off, ...) */
 	governor.every_ms = every < 20 ? 20 : every > 1000 ? 1000 : every;
 	governor.log = log != 0;
 	governor.log_ms = log_ms < 1000 ? 1000 : log_ms > 600000 ? 600000 : log_ms;

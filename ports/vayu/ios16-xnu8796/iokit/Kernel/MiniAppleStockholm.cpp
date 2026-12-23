@@ -133,6 +133,7 @@
  * nothing from the kernel: <stdint.h> and <stddef.h>, no libc, every function static inline.
  */
 #include "../../bsd/sys/vayu_nfc_ndef.h"
+#include "../../bsd/sys/vayu_i16_f46_15_logic.h" /* F46_15_I16_FIXES */
 /*
  * bsd/dev/vayu_nfc.c's bridge API (declared in bsd/sys/vayu_nfc.h, which IOKit's build cannot include: that
  * header is not exported). Keep these three in step with it.
@@ -249,6 +250,8 @@ static uint32_t gStockholmCalls[kStockholmSelectorCount];
 static uint64_t gStockholmLast[kStockholmSelectorCount];
 static bool     gStockholmHaveLast[kStockholmSelectorCount];
 static uint64_t gStockholmUnknown[8];   /* selectors 8..511, one bit each */
+static uint32_t gNfcNoDlLoop;           /* vayu_nfc_nodl_loop=1 (default 0): rate-limit DL refusal & fix fwver len F46_15_I16_FIXES */
+static struct vayu_f46_15_nfcd_gate gNfcdDlGate;
 
 class AppleStockholmControl : public IOService
 {
@@ -337,8 +340,18 @@ setScalar(uint32_t selector, IOExternalMethodArguments * args)
 	value = args->scalarInput[0];
 	proc_selfname(procname, sizeof(procname));
 	if (selector == kStockholmSetDownloadRequest && value != 0) {
-		stockholmLog("MiniAppleStockholm: %s[%d] SetDownloadRequest(%llu) REFUSED: the PN553 is never put in download mode\n",
-		    procname, proc_selfpid(), value);
+		uint64_t now_ns = 0;
+		clock_get_uptime(&now_ns);
+		enum vayu_f46_15_nfcd_dl_action dl_act = vayu_f46_15_nfcd_on_dl_request(
+		    &gNfcdDlGate, now_ns / 1000ULL, gNfcNoDlLoop);
+		if (dl_act == VAYU_F46_15_NFCD_DL_REFUSE_LOG) {
+			stockholmLog("MiniAppleStockholm: %s[%d] SetDownloadRequest(%llu) REFUSED: the PN553 is never put in download mode\n",
+			    procname, proc_selfpid(), value);
+		} else if (dl_act == VAYU_F46_15_NFCD_DL_REFUSE_QUIESCE_LOG) {
+			stockholmLog("MiniAppleStockholm: %s[%d] SetDownloadRequest(%llu) REFUSED (%u in window, vayu_nfc_nodl_loop=1): "
+			    "quiescing refusal logs; PN553 stays out of download mode\n",
+			    procname, proc_selfpid(), value, gNfcdDlGate.dl_refusals_window);
+		}
 		gStockholmCalls[selector]++;
 		args->scalarOutputCount = 0;
 		return kIOReturnNotPermitted;
@@ -1337,7 +1350,7 @@ filterGetConfig(const uint8_t * packet, unsigned length)
 	    packet[8] == 0xa0 && packet[9] == 0x1c) {
 		/* f30 (vayu_nfc_fwver=2): payload is 2 + 3*4 = 14 (0x0e) bytes, not 0x0b (which truncated A01C!). */
 		uint8_t fwver_rsp[17] = {
-			0x40, 0x03, (uint8_t)(gNfcFwVer >= 2 ? 0x0e : 0x0b), 0x00, 0x03,
+			0x40, 0x03, vayu_f46_15_nfcd_fwver_payload_len(gNfcFwVer, gNfcNoDlLoop), 0x00, 0x03,
 			0xa0, 0x1a, 0x01, 0x00,
 			0xa0, 0x1b, 0x01, 0x00,
 			0xa0, 0x1c, 0x01, 0x00,
@@ -3116,6 +3129,12 @@ MiniAppleStockholmStart(void)
 	(void)PE_parse_boot_argn("vayu_nfc_corenfc", &gNfcCoreNfc, sizeof(gNfcCoreNfc));
 	(void)PE_parse_boot_argn("vayu_nfc_fwver", &gNfcFwVer, sizeof(gNfcFwVer));
 	(void)PE_parse_boot_argn("vayu_nfc_rf_guard", &gNfcRfGuard, sizeof(gNfcRfGuard));
+	vayu_f46_15_nfcd_gate_init(&gNfcdDlGate);
+	(void)PE_parse_boot_argn("vayu_nfc_nodl_loop", &gNfcNoDlLoop, sizeof(gNfcNoDlLoop));
+	if (gNfcNoDlLoop != 0) {
+		stockholmLog("MiniAppleStockholm: f46-15: vayu_nfc_nodl_loop=%u (rate-limited DL refusal + 0x0e fwver len; PN553 DL permanently blocked)\n",
+		    gNfcNoDlLoop);
+	}
 	if (gNfcCoreNfc != 0 || gNfcFwVer != 0) {
 		stockholmLog("MiniAppleStockholm: f21: corenfc=%u fwver=%u\n", gNfcCoreNfc, gNfcFwVer);
 	}

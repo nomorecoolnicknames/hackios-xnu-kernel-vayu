@@ -63,6 +63,7 @@ static void flashlight_classes(void);
 #include <sys/ucontext.h>
 #include "cam_05x_f42_logic.h" /* f42_02_inject_media_hdr */
 #include "cam_flash_f43_logic.h" /* f43_01_inject_media_hdr */
+#include "vayu_cam_05x_f46_logic.h" /* f46_09_inject_media_hdr */
 #include <unistd.h>
 #include "camera_iris_fix.h" /* f38_n02_isp_livephoto */
 
@@ -1578,6 +1579,14 @@ vayu_f42_patch_fcs_attrs(CFMutableDictionaryRef attrs)
 	}
 	if (nuw != NULL) CFRelease(nuw);
 	if (nw != NULL) CFRelease(nw);
+	{ /* f46_09_fcs_disp_mult */
+		double dm = VAYU_F46_DISPLAY_MULTIPLIER;
+		CFNumberRef ndm = CFNumberCreate(NULL, kCFNumberDoubleType, &dm);
+		if (ndm != NULL) {
+			CFDictionarySetValue(attrs, CFSTR("DisplayVideoZoomFactorMultiplier"), ndm);
+			CFRelease(ndm);
+		}
+	}
 }
 
 static id

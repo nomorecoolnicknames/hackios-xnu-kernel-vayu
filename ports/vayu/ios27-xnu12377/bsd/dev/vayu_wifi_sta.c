@@ -81,6 +81,7 @@
 #include <sys/vayu_wifi27.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
+#include <sys/sysctl.h>
 #include <sys/hakios.sta.h>
 #include <sys/vayu_wifi_ap.h>
 #include <sys/vayu_wifi_awdl.h>
@@ -2110,3 +2111,19 @@ vayu_sta_run(const struct vayu_scan_ops *o)
 	o->log("vayu-wifi: W25r station: the run is over\n");
 	return 0;
 }
+
+/* f46-02: read-only kern.vayu_wifi_sta status sysctl (matches i16 state=4 contract, zero secrets). */
+static int
+sta_status_sysctl_i27 SYSCTL_HANDLER_ARGS
+{
+	char text[256];
+	snprintf(text, sizeof(text),
+	    "state=%u active=%u mode=%u have=%u chan=%u band=%s rssi=%d width=%u center1=%u bcn=%u "
+	    "ssid_len=%u bssid_tail=%02x:%02x rsn=%u\n",
+	    st.state, sta_active ? 1U : 0U, vayu_sta_mode, st.have ? 1U : 0U, st.chan,
+	    st.chan < 15 ? "2.4" : "5", st.rssi, st.width, st.center1, st.bintval, st.ssid_len,
+	    st.bssid[4], st.bssid[5], st.rsn ? 1U : 0U);
+	return sysctl_handle_string(oidp, text, sizeof(text), req);
+}
+SYSCTL_PROC(_kern, OID_AUTO, vayu_wifi_sta, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
+    sta_status_sysctl_i27, "A", "vayu i27 Wi-Fi station status (state=4 when linked)");

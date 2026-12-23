@@ -152,6 +152,8 @@
 #include <sys/vayu_ipa.h>
 #include <sys/vayu_ipa_data.h>
 #include <sys/vayu_pas.h>
+#include <sys/vayu_fw_part.h>
+#include <sys/vayu_i27_f46_13_logic.h> /* F46_13_IPA_FW_INC */
 
 #define IPA_SM_HOST_MODEM       1
 #define IPA_SMP2P_OURS          428
@@ -2699,20 +2701,37 @@ ipa_data_prepare_phase(void)
 static bool
 ipa_fw_probe(const char *name, char *found, size_t found_size)
 {
-	static const char *const dirs[] = { "/fw", "/private/bootstrap/fw", "/redwood/fw" };
+	/* F46_13_IPA_FW_PROBE: opt-in vayu_ipa_fw_f46=1 adds extended dirs + fw_part probe (default 0 -> legacy) */
 	char path[96];
 	vfs_context_t context = vfs_context_kernel();
 	vnode_t vnode = NULLVP;
+	uint32_t f46_fw = 0, ndirs;
 
-	if (rootvnode == NULLVP) {
-		return false;
+	(void)PE_parse_boot_argn("vayu_ipa_fw_f46", &f46_fw, sizeof(f46_fw));
+	ndirs = vayu_f46_13_ipa_fw_dir_count(f46_fw != 0);
+	if (rootvnode != NULLVP) {
+		for (uint32_t i = 0; i < ndirs; i++) {
+			const char *dir = vayu_f46_13_ipa_fw_dir_at(i, f46_fw != 0);
+			if (dir == NULL) {
+				break;
+			}
+			snprintf(path, sizeof(path), "%s/%s", dir, name);
+			if (vnode_lookup(path, 0, &vnode, context) == 0) {
+				vnode_put(vnode);
+				if (found != NULL && found_size != 0) {
+					strlcpy(found, path, found_size);
+				}
+				return true;
+			}
+		}
 	}
-	for (unsigned i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
-		snprintf(path, sizeof(path), "%s/%s", dirs[i], name);
-		if (vnode_lookup(path, 0, &vnode, context) == 0) {
-			vnode_put(vnode);
+	if (f46_fw != 0 && vayu_fw_part_on()) {
+		uint64_t fw_sz = 0;
+		uint8_t *fw_buf = vayu_fw_part_file(name, &fw_sz);
+		if (fw_buf != NULL) {
+			kfree_data(fw_buf, (vm_size_t)fw_sz);
 			if (found != NULL && found_size != 0) {
-				strlcpy(found, path, found_size);
+				snprintf(found, found_size, "fw_part:%s", name);
 			}
 			return true;
 		}
@@ -2893,15 +2912,30 @@ ipa_prepare_once(void)
 		return;
 	}
 	{
+		/* F46_13_IPA_FW_WAIT: opt-in vayu_ipa_fw_f46=1 waits up to vayu_ipa_fw_wait_ms (default 5000 ms) for staging */
 		char fw_path[96] = { 0 };
+		uint32_t f46_fw = 0, wait_arg = 0, wait_budget = 0, waited_ms = 0;
+		bool has_wait_arg = false, fw_found = false;
 
-		if (ipa_fw_probe("ipa_fws.mdt", fw_path, sizeof(fw_path))) {
-			if (strncmp(fw_path, "/fw/", 4) == 0) {
-				say("vayu-ipa: firmware probe: ipa_fws.mdt found at %s\n", fw_path);
+		(void)PE_parse_boot_argn("vayu_ipa_fw_f46", &f46_fw, sizeof(f46_fw));
+		has_wait_arg = PE_parse_boot_argn("vayu_ipa_fw_wait_ms", &wait_arg, sizeof(wait_arg));
+		wait_budget = vayu_f46_13_ipa_fw_wait_ms(f46_fw != 0, has_wait_arg, wait_arg);
+		fw_found = ipa_fw_probe("ipa_fws.mdt", fw_path, sizeof(fw_path));
+		while (!fw_found && waited_ms < wait_budget) {
+			delay_for_interval(VAYU_F46_13_IPA_FW_POLL_MS, NSEC_PER_MSEC);
+			waited_ms += VAYU_F46_13_IPA_FW_POLL_MS;
+			fw_found = ipa_fw_probe("ipa_fws.mdt", fw_path, sizeof(fw_path));
+		}
+		if (fw_found) {
+			if (strncmp(fw_path, "/fw/", 4) == 0 || f46_fw != 0) {
+				say("vayu-ipa: firmware probe: ipa_fws.mdt found at %s (waited %u ms)\n", fw_path, waited_ms);
 			} else {
 				say("vayu-ipa: firmware probe: ipa_fws.mdt found at %s (fallback dir; vayu_pas_load "
 				    "checks /fw unless multi-dir lookup is enabled)\n", fw_path);
 			}
+		} else if (f46_fw != 0) {
+			say("vayu-ipa: firmware probe: ipa_fws.mdt not found after %u ms (dirs: /fw, /private/bootstrap/fw, "
+			    "/redwood/fw, /private/var/hakios/fw, /private/bootstrap/share/fw, fw_part)\n", waited_ms);
 		} else {
 			say("vayu-ipa: firmware probe: ipa_fws.mdt not found in /fw, /private/bootstrap/fw, or /redwood/fw\n");
 		}

@@ -210,6 +210,7 @@
 #include <sys/vayu_dma_compat.h>        /* vayu_dma_alloc(), vayu_dma_sync_*(), ml_io_map(), kmem_alloc() */
 #include <sys/vayu_locks.h>             /* hakios_smmu_lock()/unlock(), one owner on this base */
 #include <sys/vayu_loader.h>            /* loader_log_putc(), loader_log_line(), loader_quiesce_register() */
+#include <sys/vayu_i27_f46_13_logic.h>  /* F46_13_VENUS_SAY_INC */
 #include <sys/vayu_pas.h>               /* the PAS/RPMh base: struct vayu_rproc, vayu_pas_load(), vayu_rpmh_*() */
 #include <sys/vayu_scm.h>
 /* N03_VENUS_VT_BEGIN */
@@ -218,6 +219,9 @@
 #include <sys/vayu_venus.h>
 #include <sys/vayu_venus_hfi.h>
 #include <sys/vayu_venus_hfi_ext.h>
+/* F46_08_VENUS_M2_INCLUDE */
+#include <sys/vayu_venus_m2_f46_logic.h>
+static uint32_t g_vpu5_m2;
 #include <sys/vayu_venus_ioctl.h>
 #include <sys/vayu_venus_pwr.h>
 
@@ -228,20 +232,39 @@ extern void delay(int us);
 static bool g_leaving;                  /* on the loader-return path: the loader's log only, no printf */
 static int say(const char *format, ...) __printflike(1, 2);
 
+/* F46_13_VENUS_SAY_DEDUP: opt-in vayu_venus_log_dedup=1 avoids doubling every line in loader_log via printf->sweet_log_append */
+static int g_venus_log_dedup = -1;
+
+static bool
+vayu_venus_log_dedup_on(void)
+{
+	if (g_venus_log_dedup < 0) {
+		uint32_t v = 0;
+		g_venus_log_dedup = (PE_parse_boot_argn("vayu_venus_log_dedup", &v, sizeof(v)) && v != 0) ? 1 : 0;
+	}
+	return g_venus_log_dedup != 0;
+}
+
 static int
 say(const char *format, ...)
 {
 	char line[400];
 	va_list list;
 	int length;
+	enum vayu_f46_13_venus_log_sink sink;
 
 	va_start(list, format);
 	length = vsnprintf(line, sizeof(line), format, list);
 	va_end(list);
-	for (const char *c = line; *c != 0; c++) {
-		loader_log_putc(*c);
-	}
-	if (!g_leaving) {
+	sink = vayu_f46_13_venus_log_sink_pick(g_leaving, vayu_venus_log_dedup_on());
+	if (sink == VAYU_VENUS_LOG_LOADER_ONLY) {
+		loader_log_line(line);
+	} else if (sink == VAYU_VENUS_LOG_PRINTF_ONLY) {
+		printf("%s", line);
+	} else {
+		for (const char *c = line; *c != 0; c++) {
+			loader_log_putc(*c);
+		}
 		printf("%s", line);
 	}
 	return length;
@@ -2464,13 +2487,15 @@ hfi_exchange(void)
 	bool init_done = false, init_ok = false, version_seen = false, ping_seen = false, fatal = false;
 	unsigned packets = 0;
 
-	say("vayu-venus: 1: HFI: SYS_INIT, debug %#x, power plane on, image version, ping %#x; %u ms\n",
-	    g_debug, HFI_PING_COOKIE, g_wait_ms);
+	/* F46_08_VENUS_M2_NO_SYS_PING: IR.1.2 firmware rejects 0x00210002 with EVENT_NOTIFY 0x2/0x1004 */
+	say("vayu-venus: 1: HFI: SYS_INIT, debug %#x, power plane on, image version%s; %u ms\n",
+	    g_debug, g_vpu5_m2 ? " (vpu5: no SYS_PING)" : ", ping 0xbeef", g_wait_ms);
 	if ((size = vayu_hfi_sys_init(packet, words)) == 0 || !hfi_write(packet, size, true) ||
 	    (size = vayu_hfi_sys_debug_config(packet, words, g_debug)) == 0 || !hfi_write(packet, size, false) ||
 	    (size = vayu_hfi_sys_codec_power_plane(packet, words, 1)) == 0 || !hfi_write(packet, size, false) ||
 	    (size = vayu_hfi_sys_get_image_version(packet, words)) == 0 || !hfi_write(packet, size, true) ||
-	    (size = vayu_hfi_sys_ping(packet, words, HFI_PING_COOKIE)) == 0 || !hfi_write(packet, size, true)) {
+	    (g_vpu5_m2 == 0u &&
+	    ((size = vayu_hfi_sys_ping(packet, words, HFI_PING_COOKIE)) == 0 || !hfi_write(packet, size, true)))) {
 		say("vayu-venus: 1: FAILED: a command did not fit the queue\n");
 		return false;
 	}
@@ -2589,11 +2614,12 @@ hfi_exchange(void)
  * The session id is ours: mainline hashes the instance pointer (hash32_ptr), the firmware only
  * echoes it back. A fixed non-zero value is enough here and makes the log readable.
  */
+/* F46_08_VENUS_M2_STATE */
 #define HFI_SESSION_ID          0x5e551001u
-#define VENUS_INPUT_MAX         4u
-#define VENUS_OUTPUT_MAX        4u
+#define VENUS_INPUT_MAX         8u
+#define VENUS_OUTPUT_MAX        8u
 #define VENUS_INTERNAL_MAX      5u
-#define VENUS_INTERNAL_COUNT_MAX 4u
+#define VENUS_INTERNAL_COUNT_MAX 8u
 
 struct venus_buffer {
 	uint32_t iova;
@@ -2608,10 +2634,14 @@ struct venus_internal_set {
 	struct venus_buffer buffer[VENUS_INTERNAL_COUNT_MAX];
 };
 
+static uint32_t g_vpu5_m2 = 1u;         /* vayu_venus_vpu5_m2=1: official vayu-r-oss VPU5 M2 HFI (=0 legacy A/B) */
+static struct vayu_hfi_vpu5_diag g_hfi_diag;
+static struct vayu_venus_vpu5_nv12_geom g_nv12_geom;
 static uint32_t g_session = HFI_SESSION_ID;
 static uint32_t g_session_frames;
 static bool g_session_open, g_session_started, g_hfi_fatal;
 static struct venus_buffer g_input[VENUS_INPUT_MAX], g_output[VENUS_OUTPUT_MAX];
+static struct venus_buffer g_vt_stage;
 static uint32_t g_input_n, g_output_n;
 static struct venus_internal_set g_internal[VENUS_INTERNAL_MAX];
 static uint32_t g_internal_n;
@@ -2652,11 +2682,14 @@ hfi_wait(uint32_t want, uint32_t timeout_ms, uint32_t *got_size)
 						}
 					}
 				}
+				/* F46_08_VENUS_M2_WAIT_DIAG */
 				if (vayu_hfi_event(p, size, &session, &event, &data0, &data1)) {
-					say("vayu-venus: 2: HFI: EVENT_NOTIFY: session %#x, event %#x, data %#x/%#x\n",
-					    session, event, data0, data1);
-					if (event == VAYU_HFI_EVENT_SYS_ERROR ||
-					    event == VAYU_HFI_EVENT_SESSION_ERROR) {
+					say("vayu-venus: 2: HFI: EVENT_NOTIFY(%s=%#x) msg_hdr=%#x size=%u session=%#x "
+					    "err=%#x(%s) data2=%#x stage=%s\n",
+					    vayu_hfi_vpu5_event_name(event), event, type, size, session,
+					    data0, vayu_hfi_vpu5_err_name(data0), data1,
+					    vayu_hfi_vpu5_stage_name(g_hfi_diag.stage));
+					if (vayu_hfi_vpu5_record_event(&g_hfi_diag, size, session, event, data0, data1)) {
 						g_hfi_fatal = true;
 						show_sfr();
 					}
@@ -2720,28 +2753,37 @@ hfi_property(const char *name, uint32_t property, uint32_t size)
 	return true;
 }
 
+/* F46_08_VENUS_M2_SESSION_OPEN_AND_PROPS */
 static bool
 venus_session_open(void)
 {
 	uint32_t size, session = 0, error = ~0u, properties = 0;
 
-	say("vayu-venus: 2: M2: SESSION_INIT: domain ENC, codec %s, session %#x\n",
-	    g_codec == VAYU_HFI_CODEC_HEVC ? "HEVC" : "H.264", g_session);
-	size = vayu_hfi_session_init((uint32_t *)g_packet, sizeof(g_packet) / 4, g_session,
-	    VAYU_HFI_SESSION_TYPE_ENC, g_codec);
+	vayu_hfi_vpu5_diag_reset(&g_hfi_diag, VAYU_HFI_STAGE_SESSION_INIT);
+	g_hfi_fatal = false;
+	say("vayu-venus: 2: M2: SESSION_INIT: domain ENC, codec %s (%#x), session %#x (vpu5_m2=%u)\n",
+	    g_codec == VAYU_HFI_CODEC_HEVC ? "HEVC" : "H.264", g_codec, g_session, g_vpu5_m2);
+	size = vayu_hfi_vpu5_session_init((uint32_t *)g_packet, sizeof(g_packet) / 4u, g_session,
+	    VAYU_HFI_VPU5_DOMAIN_ENC, g_codec);
 	if (!hfi_command("SESSION_INIT", size, true) ||
 	    !hfi_wait(HFI_MSG_SYS_SESSION_INIT, g_wait_ms, &size)) {
-		say("vayu-venus: 2: FAILED: no SESSION_INIT done in %u ms\n", g_wait_ms);
+		say("vayu-venus: 2: FAILED: SESSION_INIT in %u ms (stage=%s msg_hdr=%#x err=%#x(%s))\n",
+		    g_wait_ms, vayu_hfi_vpu5_stage_name(g_hfi_diag.stage), g_hfi_diag.msg_hdr,
+		    g_hfi_diag.error_type, vayu_hfi_vpu5_err_name(g_hfi_diag.error_type));
 		return false;
 	}
 	if (!vayu_hfi_session_init_done((uint32_t *)g_packet, size, &session, &error, &properties)) {
-		say("vayu-venus: 2: FAILED: SESSION_INIT done, %u bytes, malformed\n", size);
+		say("vayu-venus: 2: FAILED: SESSION_INIT done, %u bytes, malformed (msg_hdr=%#x)\n",
+		    size, ((const uint32_t *)g_packet)[1]);
 		return false;
 	}
-	say("vayu-venus: 2: HFI: SESSION_INIT done: session %#x, error %u, %u properties, %u bytes\n",
-	    session, error, properties, size);
-	if (error != 0) {
-		say("vayu-venus: 2: FAILED: the firmware refused the session (error %u)\n", error);
+	say("vayu-venus: 2: HFI: SESSION_INIT done: session %#x, error %#x(%s), %u properties, %u bytes\n",
+	    session, error, vayu_hfi_vpu5_err_name(error), properties, size);
+	if (error != 0u) {
+		vayu_hfi_vpu5_record_msg_error(&g_hfi_diag, VAYU_HFI_STAGE_SESSION_INIT,
+		    HFI_MSG_SYS_SESSION_INIT, size, session, error);
+		say("vayu-venus: 2: FAILED: the firmware refused SESSION_INIT (err=%#x %s)\n",
+		    error, vayu_hfi_vpu5_err_name(error));
 		return false;
 	}
 	if (session != g_session) {
@@ -2755,92 +2797,152 @@ venus_session_open(void)
 static bool
 venus_session_properties(void)
 {
-	uint32_t packet_words = sizeof(g_packet) / 4;
-	const uint32_t stride[6] = { VAYU_HFI_BUFFER_INPUT, 2, g_width, g_height, g_width, g_height / 2 };
-	uint32_t max_bitrate = g_bitrate > 0x7fffffffu / 2 ? g_bitrate : g_bitrate * 2;
+	uint32_t packet_words = sizeof(g_packet) / 4u;
+	uint32_t pframes = g_fps > 1u ? g_fps - 1u : 29u;
 
-	if (!hfi_property("plane actual info (stride)", VAYU_HFI_PROPERTY_PARAM_UNCOMPRESSED_PLANE_ACTUAL_INFO,
-	    vayu_hfi_session_property((uint32_t *)g_packet, packet_words, g_session,
-	    VAYU_HFI_PROPERTY_PARAM_UNCOMPRESSED_PLANE_ACTUAL_INFO, stride, 6)) ||
-	    !hfi_property("FRAME_SIZE input", VAYU_HFI_PROPERTY_PARAM_FRAME_SIZE,
-	    vayu_hfi_session_frame_size((uint32_t *)g_packet, packet_words, g_session,
-	    VAYU_HFI_BUFFER_INPUT, g_width, g_height)) ||
-	    !hfi_property("FRAME_SIZE output", VAYU_HFI_PROPERTY_PARAM_FRAME_SIZE,
-	    vayu_hfi_session_frame_size((uint32_t *)g_packet, packet_words, g_session,
-	    VAYU_HFI_BUFFER_OUTPUT, g_width, g_height)) ||
-	    !hfi_property("color format NV12", VAYU_HFI_PROPERTY_PARAM_UNCOMPRESSED_FORMAT_SELECT,
-	    vayu_hfi_session_color_format((uint32_t *)g_packet, packet_words, g_session,
-	    VAYU_HFI_BUFFER_INPUT, VAYU_HFI_COLOR_FORMAT_NV12)) ||
-	    !hfi_property("work mode 2", VAYU_HFI_PROPERTY_PARAM_WORK_MODE,
-	    vayu_hfi_session_scalar((uint32_t *)g_packet, packet_words, g_session,
-	    VAYU_HFI_PROPERTY_PARAM_WORK_MODE, VAYU_HFI_WORK_MODE_2)) ||
-	    !hfi_property("frame rate", VAYU_HFI_PROPERTY_CONFIG_FRAME_RATE,
-	    vayu_hfi_session_frame_rate((uint32_t *)g_packet, packet_words, g_session,
-	    VAYU_HFI_BUFFER_OUTPUT, g_fps))) {
-		return false;
+	g_hfi_diag.stage = VAYU_HFI_STAGE_SET_PROPERTIES;
+	if (g_vpu5_m2 == 0u) {
+		const uint32_t stride[6] = { VAYU_HFI_BUFFER_INPUT, 2, g_width, g_height, g_width, g_height / 2 };
+		uint32_t max_bitrate = g_bitrate > 0x7fffffffu / 2 ? g_bitrate : g_bitrate * 2;
+		if (!hfi_property("plane actual info (stride)", VAYU_HFI_PROPERTY_PARAM_UNCOMPRESSED_PLANE_ACTUAL_INFO,
+		    vayu_hfi_session_property((uint32_t *)g_packet, packet_words, g_session,
+		    VAYU_HFI_PROPERTY_PARAM_UNCOMPRESSED_PLANE_ACTUAL_INFO, stride, 6)) ||
+		    !hfi_property("FRAME_SIZE input", VAYU_HFI_PROPERTY_PARAM_FRAME_SIZE,
+		    vayu_hfi_session_frame_size((uint32_t *)g_packet, packet_words, g_session,
+		    VAYU_HFI_BUFFER_INPUT, g_width, g_height)) ||
+		    !hfi_property("FRAME_SIZE output", VAYU_HFI_PROPERTY_PARAM_FRAME_SIZE,
+		    vayu_hfi_session_frame_size((uint32_t *)g_packet, packet_words, g_session,
+		    VAYU_HFI_BUFFER_OUTPUT, g_width, g_height)) ||
+		    !hfi_property("color format NV12", VAYU_HFI_PROPERTY_PARAM_UNCOMPRESSED_FORMAT_SELECT,
+		    vayu_hfi_session_color_format((uint32_t *)g_packet, packet_words, g_session,
+		    VAYU_HFI_BUFFER_INPUT, VAYU_HFI_COLOR_FORMAT_NV12)) ||
+		    !hfi_property("work mode 2", VAYU_HFI_PROPERTY_PARAM_WORK_MODE,
+		    vayu_hfi_session_scalar((uint32_t *)g_packet, packet_words, g_session,
+		    VAYU_HFI_PROPERTY_PARAM_WORK_MODE, VAYU_HFI_WORK_MODE_2)) ||
+		    !hfi_property("frame rate", VAYU_HFI_PROPERTY_CONFIG_FRAME_RATE,
+		    vayu_hfi_session_frame_rate((uint32_t *)g_packet, packet_words, g_session,
+		    VAYU_HFI_BUFFER_OUTPUT, g_fps))) {
+			return false;
+		}
+		if (g_codec == VAYU_HFI_CODEC_HEVC &&
+		    !hfi_property("profile/level", VAYU_HFI_PROPERTY_PARAM_PROFILE_LEVEL_CURRENT,
+		    vayu_hfi_session_profile_level((uint32_t *)g_packet, packet_words, g_session,
+		    VAYU_HFI_HEVC_PROFILE_MAIN, VAYU_HFI_HEVC_LEVEL_51))) {
+			return false;
+		}
+		return hfi_property("rate control VBR_CFR", VAYU_HFI_PROPERTY_PARAM_VENC_RATE_CONTROL,
+		           vayu_hfi_session_scalar((uint32_t *)g_packet, packet_words, g_session,
+		           VAYU_HFI_PROPERTY_PARAM_VENC_RATE_CONTROL, VAYU_HFI_RATE_CONTROL_VBR_CFR)) &&
+		       hfi_property("target bitrate", VAYU_HFI_PROPERTY_CONFIG_VENC_TARGET_BITRATE,
+		           vayu_hfi_session_bitrate((uint32_t *)g_packet, packet_words, g_session,
+		           VAYU_HFI_PROPERTY_CONFIG_VENC_TARGET_BITRATE, g_bitrate, 0)) &&
+		       hfi_property("maximum bitrate", VAYU_HFI_PROPERTY_CONFIG_VENC_MAX_BITRATE,
+		           vayu_hfi_session_bitrate((uint32_t *)g_packet, packet_words, g_session,
+		           VAYU_HFI_PROPERTY_CONFIG_VENC_MAX_BITRATE, max_bitrate, 0)) &&
+		       hfi_property("sequence header with frame", VAYU_HFI_PROPERTY_CONFIG_VENC_SYNC_FRAME_SEQUENCE_HEADER,
+		           vayu_hfi_session_scalar((uint32_t *)g_packet, packet_words, g_session,
+		           VAYU_HFI_PROPERTY_CONFIG_VENC_SYNC_FRAME_SEQUENCE_HEADER, 1));
 	}
-	if (g_codec == VAYU_HFI_CODEC_HEVC &&
-	    !hfi_property("profile/level", VAYU_HFI_PROPERTY_PARAM_PROFILE_LEVEL_CURRENT,
-	    vayu_hfi_session_profile_level((uint32_t *)g_packet, packet_words, g_session,
-	    VAYU_HFI_HEVC_PROFILE_MAIN, VAYU_HFI_HEVC_LEVEL_51))) {
-		return false;
-	}
-	return hfi_property("rate control VBR_CFR", VAYU_HFI_PROPERTY_PARAM_VENC_RATE_CONTROL,
-	           vayu_hfi_session_scalar((uint32_t *)g_packet, packet_words, g_session,
-	           VAYU_HFI_PROPERTY_PARAM_VENC_RATE_CONTROL, VAYU_HFI_RATE_CONTROL_VBR_CFR)) &&
-	       hfi_property("target bitrate", VAYU_HFI_PROPERTY_CONFIG_VENC_TARGET_BITRATE,
-	           vayu_hfi_session_bitrate((uint32_t *)g_packet, packet_words, g_session,
-	           VAYU_HFI_PROPERTY_CONFIG_VENC_TARGET_BITRATE, g_bitrate, 0)) &&
-	       hfi_property("maximum bitrate", VAYU_HFI_PROPERTY_CONFIG_VENC_MAX_BITRATE,
-	           vayu_hfi_session_bitrate((uint32_t *)g_packet, packet_words, g_session,
-	           VAYU_HFI_PROPERTY_CONFIG_VENC_MAX_BITRATE, max_bitrate, 0)) &&
-	       hfi_property("sequence header with frame", VAYU_HFI_PROPERTY_CONFIG_VENC_SYNC_FRAME_SEQUENCE_HEADER,
-	           vayu_hfi_session_scalar((uint32_t *)g_packet, packet_words, g_session,
-	           VAYU_HFI_PROPERTY_CONFIG_VENC_SYNC_FRAME_SEQUENCE_HEADER, 1));
+
+	/*
+	 * Official SM8150 VPU5 (vayu-r-oss) encoder property sequence:
+	 *   - NO 0x00001002 (UNCOMPRESSED_PLANE_ACTUAL_INFO is a no-op in vayu-r-oss)
+	 *   - NO 0x02006007 (CONFIG_VENC_MAX_BITRATE does not exist in SM8150 VPU5 firmware!)
+	 *   - TARGET_BITRATE uses MSM_VIDC_ALL_LAYER_ID = 0xFF
+	 *   - WORK_ROUTE = 2 + WORK_MODE = 2 per msm_vidc_clocks.c core_ops_vpu5
+	 */
+	return hfi_property("FRAME_SIZE output", VAYU_HFI_VPU5_PROP_PARAM_FRAME_SIZE,
+	           vayu_hfi_vpu5_session_frame_size((uint32_t *)g_packet, packet_words, g_session,
+	           VAYU_HFI_VPU5_BUF_OUTPUT, g_width, g_height)) &&
+	       hfi_property("FRAME_SIZE input", VAYU_HFI_VPU5_PROP_PARAM_FRAME_SIZE,
+	           vayu_hfi_vpu5_session_frame_size((uint32_t *)g_packet, packet_words, g_session,
+	           VAYU_HFI_VPU5_BUF_INPUT, g_width, g_height)) &&
+	       hfi_property("color format NV12", VAYU_HFI_VPU5_PROP_PARAM_UNCOMP_FMT_SELECT,
+	           vayu_hfi_vpu5_session_color_format((uint32_t *)g_packet, packet_words, g_session,
+	           VAYU_HFI_VPU5_BUF_INPUT, VAYU_HFI_VPU5_COLOR_NV12)) &&
+	       hfi_property("frame rate", VAYU_HFI_VPU5_PROP_CONFIG_FRAME_RATE,
+	           vayu_hfi_vpu5_session_frame_rate((uint32_t *)g_packet, packet_words, g_session,
+	           VAYU_HFI_VPU5_BUF_OUTPUT, g_fps)) &&
+	       hfi_property("profile/level", VAYU_HFI_VPU5_PROP_PARAM_PROFILE_LEVEL_CURRENT,
+	           vayu_hfi_vpu5_session_profile_level((uint32_t *)g_packet, packet_words, g_session,
+	           g_codec)) &&
+	       hfi_property("rate control VBR_CFR", VAYU_HFI_VPU5_PROP_PARAM_VENC_RATE_CONTROL,
+	           vayu_hfi_vpu5_session_rate_control((uint32_t *)g_packet, packet_words, g_session,
+	           VAYU_HFI_VPU5_RC_VBR_CFR)) &&
+	       hfi_property("target bitrate (all layers)", VAYU_HFI_VPU5_PROP_CONFIG_VENC_TARGET_BITRATE,
+	           vayu_hfi_vpu5_session_target_bitrate((uint32_t *)g_packet, packet_words, g_session,
+	           g_bitrate)) &&
+	       hfi_property("idr period", VAYU_HFI_VPU5_PROP_CONFIG_VENC_IDR_PERIOD,
+	           vayu_hfi_vpu5_session_idr_period((uint32_t *)g_packet, packet_words, g_session, 1u)) &&
+	       hfi_property("intra period", VAYU_HFI_VPU5_PROP_CONFIG_VENC_INTRA_PERIOD,
+	           vayu_hfi_vpu5_session_intra_period((uint32_t *)g_packet, packet_words, g_session,
+	           pframes, 0u)) &&
+	       hfi_property("sequence header with frame", VAYU_HFI_VPU5_PROP_CONFIG_VENC_SYNC_SEQ_HDR,
+	           vayu_hfi_vpu5_session_sync_hdr((uint32_t *)g_packet, packet_words, g_session, 1u)) &&
+	       hfi_property("work route 2", VAYU_HFI_VPU5_PROP_PARAM_WORK_ROUTE,
+	           vayu_hfi_vpu5_session_work_route((uint32_t *)g_packet, packet_words, g_session,
+	           VAYU_HFI_VPU5_WORK_ROUTE_2)) &&
+	       hfi_property("work mode 2", VAYU_HFI_VPU5_PROP_PARAM_WORK_MODE,
+	           vayu_hfi_vpu5_session_work_mode((uint32_t *)g_packet, packet_words, g_session,
+	           VAYU_HFI_VPU5_WORK_MODE_2));
 }
 
 /*
  * BUFFER_REQUIREMENTS: GET_PROPERTY 0x202001, answered by SESSION_PROPERTY_INFO 0x221009 with
  * one eight-word record per buffer type (hfi_helper.h:1173-1181; hfi_msgs.c:430-460).
  */
+/* F46_08_VENUS_M2_DYNAMIC_BUFFERS_AND_START */
 static bool
 venus_buffer_requirements(struct vayu_hfi_buffer_requirement *req)
 {
 	uint32_t size, session = 0, property = 0, words = 0, records;
 	const uint32_t *data = NULL;
 
+	g_hfi_diag.stage = VAYU_HFI_STAGE_GET_BUF_REQS;
 	if (!hfi_command("GET BUFFER_REQUIREMENTS",
-	    vayu_hfi_session_get_property((uint32_t *)g_packet, sizeof(g_packet) / 4, g_session,
+	    vayu_hfi_session_get_property((uint32_t *)g_packet, sizeof(g_packet) / 4u, g_session,
 	    VAYU_HFI_PROPERTY_CONFIG_BUFFER_REQUIREMENTS), true) ||
 	    !hfi_wait(HFI_MSG_SESSION_PROPERTY_INFO, g_wait_ms, &size)) {
-		say("vayu-venus: 2: FAILED: no BUFFER_REQUIREMENTS answer in %u ms\n", g_wait_ms);
+		say("vayu-venus: 2: FAILED: no BUFFER_REQUIREMENTS answer in %u ms (msg_hdr=%#x err=%#x %s)\n",
+		    g_wait_ms, g_hfi_diag.msg_hdr, g_hfi_diag.error_type,
+		    vayu_hfi_vpu5_err_name(g_hfi_diag.error_type));
 		return false;
 	}
 	if (!vayu_hfi_session_property_info((uint32_t *)g_packet, size, &session, &property,
 	    &data, &words)) {
-		say("vayu-venus: 2: FAILED: BUFFER_REQUIREMENTS answer, %u bytes, malformed\n", size);
+		say("vayu-venus: 2: FAILED: BUFFER_REQUIREMENTS answer, %u bytes, malformed (msg_hdr=%#x)\n",
+		    size, ((const uint32_t *)g_packet)[1]);
 		return false;
 	}
 	if (session != g_session || property != VAYU_HFI_PROPERTY_CONFIG_BUFFER_REQUIREMENTS) {
-		say("vayu-venus: 2: FAILED: property info for session %#x property %#x, not the buffer requirements\n",
+		say("vayu-venus: 2: FAILED: property info for session %#x property %#x, not buffer requirements\n",
 		    session, property);
 		return false;
 	}
 	records = words / VAYU_HFI_BUFFER_REQUIREMENT_WORDS;
 	say("vayu-venus: 2: HFI: BUFFER_REQUIREMENTS: %u records, %u bytes\n", records, size);
 	for (uint32_t i = 0; i < records; i++) {
-		struct vayu_hfi_buffer_requirement one;
+		struct vayu_hfi_vpu5_buf_req v5;
 
-		if (!vayu_hfi_buffer_requirement(data, words, i, &one)) {
+		if (!vayu_hfi_vpu5_parse_buf_req(data, words, i, &v5)) {
 			break;
 		}
-		if (one.type >= VAYU_HFI_BUFFER_TYPE_MAX) {
+		if (v5.type >= VAYU_HFI_BUFFER_TYPE_MAX) {
 			continue;
 		}
-		req[one.type] = one;
-		say("vayu-venus: 2: HFI: buffer type %u: size %u, region %u, min %u, actual %u, "
-		    "contiguous %u, alignment %u\n", one.type, one.size, one.region_size,
-		    one.count_min, one.count_actual, one.contiguous, one.alignment);
+		/* Preserve struct vayu_hfi_buffer_requirement ABI while storing exact vidc_hfi.h words:
+		 * hold_count <- count_min (w[3]), count_min <- count_min_host (w[4]), count_actual <- w[5]. */
+		req[v5.type].type = v5.type;
+		req[v5.type].size = v5.size;
+		req[v5.type].region_size = v5.region_size;
+		req[v5.type].hold_count = v5.count_min;
+		req[v5.type].count_min = v5.count_min_host;
+		req[v5.type].count_actual = v5.count_actual;
+		req[v5.type].contiguous = v5.contiguous;
+		req[v5.type].alignment = v5.alignment;
+		say("vayu-venus: 2: HFI: buf type %u: size %u, region %u, min %u, min_host %u, actual %u, "
+		    "contig %u, align %u\n", v5.type, v5.size, v5.region_size,
+		    v5.count_min, v5.count_min_host, v5.count_actual, v5.contiguous, v5.alignment);
 	}
 	return records != 0;
 }
@@ -2857,29 +2959,43 @@ venus_align_up(uint32_t value, uint32_t alignment)
 static bool
 venus_input_and_output(const struct vayu_hfi_buffer_requirement *req)
 {
-	uint32_t addresses[VENUS_OUTPUT_MAX], frame = g_width * g_height * 3 / 2;
-	uint32_t in_size = req[VAYU_HFI_BUFFER_INPUT].size, out_size = req[VAYU_HFI_BUFFER_OUTPUT].size;
-	uint32_t in_count = req[VAYU_HFI_BUFFER_INPUT].count_actual;
-	uint32_t out_count = req[VAYU_HFI_BUFFER_OUTPUT].count_actual;
+	uint32_t addresses[VENUS_OUTPUT_MAX];
+	uint32_t packet_words = sizeof(g_packet) / 4u;
+	uint32_t frame, in_size, out_size, in_count, out_count, in_min_host = 2u, out_min_host = 2u;
+	struct vayu_hfi_vpu5_buf_req in_req, out_req;
 
-	if (in_size < frame) {
-		in_size = frame;
+	if (!vayu_venus_vpu5_nv12_geometry(g_width, g_height, &g_nv12_geom)) {
+		say("vayu-venus: 2: FAILED: invalid NV12 geometry %ux%u\n", g_width, g_height);
+		return false;
 	}
-	in_size = venus_align_up(in_size, req[VAYU_HFI_BUFFER_INPUT].alignment);
-	if (out_size < 0x100000) {
-		out_size = 0x100000;
-	}
-	out_size = venus_align_up(out_size, req[VAYU_HFI_BUFFER_OUTPUT].alignment);
-	in_count = in_count == 0 ? 2 : in_count;
-	out_count = out_count == 0 ? 2 : out_count;
-	if (in_count > VENUS_INPUT_MAX) {
-		in_count = VENUS_INPUT_MAX;
-	}
-	if (out_count > VENUS_OUTPUT_MAX) {
-		out_count = VENUS_OUTPUT_MAX;
-	}
+	frame = g_vpu5_m2 ? g_nv12_geom.total_bytes : (g_width * g_height * 3u / 2u);
+	in_req.type = req[VAYU_HFI_BUFFER_INPUT].type;
+	in_req.size = req[VAYU_HFI_BUFFER_INPUT].size;
+	in_req.region_size = req[VAYU_HFI_BUFFER_INPUT].region_size;
+	in_req.count_min = req[VAYU_HFI_BUFFER_INPUT].hold_count;
+	in_req.count_min_host = req[VAYU_HFI_BUFFER_INPUT].count_min;
+	in_req.count_actual = req[VAYU_HFI_BUFFER_INPUT].count_actual;
+	in_req.contiguous = req[VAYU_HFI_BUFFER_INPUT].contiguous;
+	in_req.alignment = req[VAYU_HFI_BUFFER_INPUT].alignment;
+
+	out_req.type = req[VAYU_HFI_BUFFER_OUTPUT].type;
+	out_req.size = req[VAYU_HFI_BUFFER_OUTPUT].size;
+	out_req.region_size = req[VAYU_HFI_BUFFER_OUTPUT].region_size;
+	out_req.count_min = req[VAYU_HFI_BUFFER_OUTPUT].hold_count;
+	out_req.count_min_host = req[VAYU_HFI_BUFFER_OUTPUT].count_min;
+	out_req.count_actual = req[VAYU_HFI_BUFFER_OUTPUT].count_actual;
+	out_req.contiguous = req[VAYU_HFI_BUFFER_OUTPUT].contiguous;
+	out_req.alignment = req[VAYU_HFI_BUFFER_OUTPUT].alignment;
+
+	in_size = in_req.size < frame ? frame : in_req.size;
+	in_size = venus_align_up(in_size, in_req.alignment);
+	out_size = out_req.size < 0x100000u ? 0x100000u : out_req.size;
+	out_size = venus_align_up(out_size, out_req.alignment);
+	in_count = vayu_hfi_vpu5_port_buf_count(&in_req, 2u, VENUS_INPUT_MAX, &in_min_host);
+	out_count = vayu_hfi_vpu5_port_buf_count(&out_req, 2u, VENUS_OUTPUT_MAX, &out_min_host);
+
 	for (g_input_n = 0; g_input_n < in_count; g_input_n++) {
-		if (!pool_take(in_size, req[VAYU_HFI_BUFFER_INPUT].alignment,
+		if (!pool_take(in_size, in_req.alignment,
 		    &g_input[g_input_n].iova, &g_input[g_input_n].kva)) {
 			return false;
 		}
@@ -2887,15 +3003,27 @@ venus_input_and_output(const struct vayu_hfi_buffer_requirement *req)
 		g_input[g_input_n].type = VAYU_HFI_BUFFER_INPUT;
 		addresses[g_input_n] = g_input[g_input_n].iova;
 	}
-	if (!hfi_command("SET_BUFFERS input",
-	    vayu_hfi_session_set_buffers((uint32_t *)g_packet, sizeof(g_packet) / 4, g_session,
-	    VAYU_HFI_BUFFER_INPUT, in_size, addresses, g_input_n), true)) {
-		return false;
+	if (g_vpu5_m2 == 0u) {
+		if (!hfi_command("SET_BUFFERS input",
+		    vayu_hfi_session_set_buffers((uint32_t *)g_packet, packet_words, g_session,
+		    VAYU_HFI_BUFFER_INPUT, in_size, addresses, g_input_n), true)) {
+			return false;
+		}
+	} else {
+		/* SM8150 VPU5 HFI_BUFFER_MODE_DYNAMIC: declare BUFFER_COUNT_ACTUAL, NEVER SET_BUFFERS(INPUT)! */
+		g_hfi_diag.stage = VAYU_HFI_STAGE_SET_BUF_COUNTS;
+		if (!hfi_property("BUFFER_COUNT_ACTUAL input", VAYU_HFI_VPU5_PROP_PARAM_BUFFER_COUNT_ACTUAL,
+		    vayu_hfi_vpu5_session_buffer_count_actual((uint32_t *)g_packet, packet_words, g_session,
+		    VAYU_HFI_VPU5_BUF_INPUT, g_input_n, in_min_host))) {
+			return false;
+		}
 	}
-	say("vayu-venus: 2: HFI: %u input buffers of %u bytes at %#x (%ux%u NV12)\n",
-	    g_input_n, in_size, g_input[0].iova, g_width, g_height);
+	say("vayu-venus: 2: HFI: %u input buffers of %u bytes at %#x (%ux%u NV12 %ux%u aligned, dynamic=%u)\n",
+	    g_input_n, in_size, g_input[0].iova, g_width, g_height,
+	    g_nv12_geom.y_stride, g_nv12_geom.y_scanlines, g_vpu5_m2);
+
 	for (g_output_n = 0; g_output_n < out_count; g_output_n++) {
-		if (!pool_take(out_size, req[VAYU_HFI_BUFFER_OUTPUT].alignment,
+		if (!pool_take(out_size, out_req.alignment,
 		    &g_output[g_output_n].iova, &g_output[g_output_n].kva)) {
 			return false;
 		}
@@ -2903,17 +3031,33 @@ venus_input_and_output(const struct vayu_hfi_buffer_requirement *req)
 		g_output[g_output_n].type = VAYU_HFI_BUFFER_OUTPUT;
 		addresses[g_output_n] = g_output[g_output_n].iova;
 	}
-	if (!hfi_command("SET_BUFFERS output",
-	    vayu_hfi_session_set_buffers((uint32_t *)g_packet, sizeof(g_packet) / 4, g_session,
-	    VAYU_HFI_BUFFER_OUTPUT, out_size, addresses, g_output_n), true)) {
-		return false;
+	if (g_vpu5_m2 == 0u) {
+		if (!hfi_command("SET_BUFFERS output",
+		    vayu_hfi_session_set_buffers((uint32_t *)g_packet, packet_words, g_session,
+		    VAYU_HFI_BUFFER_OUTPUT, out_size, addresses, g_output_n), true)) {
+			return false;
+		}
+	} else {
+		/* SM8150 VPU5 dynamic output: BUFFER_COUNT_ACTUAL + BUFFER_SIZE_MINIMUM (msm_vidc.c:1181) */
+		g_hfi_diag.stage = VAYU_HFI_STAGE_SET_BUF_COUNTS;
+		if (!hfi_property("BUFFER_COUNT_ACTUAL output", VAYU_HFI_VPU5_PROP_PARAM_BUFFER_COUNT_ACTUAL,
+		    vayu_hfi_vpu5_session_buffer_count_actual((uint32_t *)g_packet, packet_words, g_session,
+		    VAYU_HFI_VPU5_BUF_OUTPUT, g_output_n, out_min_host))) {
+			return false;
+		}
+		g_hfi_diag.stage = VAYU_HFI_STAGE_SET_BUF_SIZE_MIN;
+		if (!hfi_property("BUFFER_SIZE_MINIMUM output", VAYU_HFI_VPU5_PROP_PARAM_BUFFER_SIZE_MINIMUM,
+		    vayu_hfi_vpu5_session_buffer_size_minimum((uint32_t *)g_packet, packet_words, g_session,
+		    VAYU_HFI_VPU5_BUF_OUTPUT, out_size))) {
+			return false;
+		}
 	}
-	say("vayu-venus: 2: HFI: %u output buffers of %u bytes at %#x\n", g_output_n, out_size,
-	    g_output[0].iova);
+	say("vayu-venus: 2: HFI: %u output buffers of %u bytes at %#x (dynamic=%u)\n", g_output_n, out_size,
+	    g_output[0].iova, g_vpu5_m2);
 	return true;
 }
 
-/* The firmware's own scratch/persistent buffers: one SET_BUFFERS per buffer, as mainline does. */
+/* The firmware's own scratch/persistent buffers: one SET_BUFFERS per buffer, as vayu-r-oss does. */
 static bool
 venus_internal_buffers(const struct vayu_hfi_buffer_requirement *req)
 {
@@ -2923,38 +3067,48 @@ venus_internal_buffers(const struct vayu_hfi_buffer_requirement *req)
 		VAYU_HFI_BUFFER_INTERNAL_PERSIST_1,
 	};
 
+	g_hfi_diag.stage = VAYU_HFI_STAGE_SET_INTERNAL_BUFS;
 	g_internal_n = 0;
 	for (uint32_t t = 0; t < VENUS_INTERNAL_MAX; t++) {
 		struct venus_internal_set *set = &g_internal[g_internal_n];
-		uint32_t type = types[t], count = req[type].count_actual;
+		uint32_t type = types[t];
+		struct vayu_hfi_vpu5_buf_req v5;
+		uint32_t count, alloc_sz;
 
-		if (req[type].size == 0 || count == 0) {
+		v5.type = type;
+		v5.size = req[type].size;
+		v5.region_size = req[type].region_size;
+		v5.count_min = req[type].hold_count;
+		v5.count_min_host = req[type].count_min;
+		v5.count_actual = req[type].count_actual;
+		v5.contiguous = req[type].contiguous;
+		v5.alignment = req[type].alignment;
+		count = vayu_hfi_vpu5_internal_buf_count(&v5, VENUS_INTERNAL_COUNT_MAX);
+		if (v5.size == 0u || count == 0u) {
 			continue;
 		}
-		if (count > VENUS_INTERNAL_COUNT_MAX) {
-			count = VENUS_INTERNAL_COUNT_MAX;
-		}
+		alloc_sz = venus_align_up(v5.size, v5.alignment);
 		set->type = type;
 		set->count = 0;
 		for (uint32_t i = 0; i < count; i++) {
 			uint32_t address;
 
-			if (!pool_take(req[type].size, req[type].alignment, &address,
+			if (!pool_take(alloc_sz, v5.alignment, &address,
 			    &set->buffer[i].kva)) {
 				return false;
 			}
 			set->buffer[i].iova = address;
-			set->buffer[i].bytes = req[type].size;
+			set->buffer[i].bytes = alloc_sz;
 			set->buffer[i].type = type;
 			if (!hfi_command("SET_BUFFERS internal",
-			    vayu_hfi_session_set_buffers((uint32_t *)g_packet, sizeof(g_packet) / 4,
-			    g_session, type, req[type].size, &address, 1), true)) {
+			    vayu_hfi_vpu5_session_set_internal_buffer((uint32_t *)g_packet,
+			    sizeof(g_packet) / 4u, g_session, type, v5.size, address), true)) {
 				return false;
 			}
 			set->count++;
 		}
-		say("vayu-venus: 2: HFI: %u internal buffers of type %u, %u bytes each\n", set->count,
-		    type, req[type].size);
+		say("vayu-venus: 2: HFI: %u internal buffers of type %u, %u bytes each (alloc %u)\n",
+		    set->count, type, v5.size, alloc_sz);
 		g_internal_n++;
 	}
 	return true;
@@ -2965,40 +3119,62 @@ venus_session_start(void)
 {
 	uint32_t size, session = 0, error = ~0u;
 
+	g_hfi_diag.stage = VAYU_HFI_STAGE_LOAD_RESOURCES;
 	if (!hfi_command("LOAD_RESOURCES",
-	    vayu_hfi_session_command((uint32_t *)g_packet, sizeof(g_packet) / 4, g_session,
+	    vayu_hfi_session_command((uint32_t *)g_packet, sizeof(g_packet) / 4u, g_session,
 	    VAYU_HFI_CMD_SESSION_LOAD_RESOURCES), true) ||
 	    !hfi_wait(HFI_MSG_SESSION_LOAD_RESOURCES, g_wait_ms, &size)) {
-		say("vayu-venus: 2: FAILED: no LOAD_RESOURCES done in %u ms\n", g_wait_ms);
+		say("vayu-venus: 2: FAILED: no LOAD_RESOURCES done in %u ms (msg_hdr=%#x err=%#x %s)\n",
+		    g_wait_ms, g_hfi_diag.msg_hdr, g_hfi_diag.error_type,
+		    vayu_hfi_vpu5_err_name(g_hfi_diag.error_type));
 		return false;
 	}
 	if (!vayu_hfi_session_done((uint32_t *)g_packet, size, HFI_MSG_SESSION_LOAD_RESOURCES,
 	    &session, &error)) {
-		say("vayu-venus: 2: FAILED: LOAD_RESOURCES done, %u bytes, malformed\n", size);
+		say("vayu-venus: 2: FAILED: LOAD_RESOURCES done, %u bytes, malformed (msg_hdr=%#x)\n",
+		    size, ((const uint32_t *)g_packet)[1]);
 		return false;
 	}
-	say("vayu-venus: 2: HFI: LOAD_RESOURCES done: error %u\n", error);
-	if (error != 0 || !hfi_command("START",
-	    vayu_hfi_session_command((uint32_t *)g_packet, sizeof(g_packet) / 4, g_session,
+	say("vayu-venus: 2: HFI: LOAD_RESOURCES done: error %#x(%s)\n",
+	    error, vayu_hfi_vpu5_err_name(error));
+	if (error != 0u) {
+		vayu_hfi_vpu5_record_msg_error(&g_hfi_diag, VAYU_HFI_STAGE_LOAD_RESOURCES,
+		    HFI_MSG_SESSION_LOAD_RESOURCES, size, session, error);
+		return false;
+	}
+	g_hfi_diag.stage = VAYU_HFI_STAGE_START;
+	if (!hfi_command("START",
+	    vayu_hfi_session_command((uint32_t *)g_packet, sizeof(g_packet) / 4u, g_session,
 	    VAYU_HFI_CMD_SESSION_START), true) ||
 	    !hfi_wait(HFI_MSG_SESSION_START, g_wait_ms, &size)) {
-		say("vayu-venus: 2: FAILED: the session did not start (error %u)\n", error);
+		say("vayu-venus: 2: FAILED: no START done in %u ms (msg_hdr=%#x err=%#x %s)\n",
+		    g_wait_ms, g_hfi_diag.msg_hdr, g_hfi_diag.error_type,
+		    vayu_hfi_vpu5_err_name(g_hfi_diag.error_type));
 		return false;
 	}
 	if (!vayu_hfi_session_done((uint32_t *)g_packet, size, HFI_MSG_SESSION_START, &session,
-	    &error) || error != 0) {
-		say("vayu-venus: 2: FAILED: START done, %u bytes, error %u\n", size, error);
+	    &error) || error != 0u) {
+		vayu_hfi_vpu5_record_msg_error(&g_hfi_diag, VAYU_HFI_STAGE_START,
+		    HFI_MSG_SESSION_START, size, session, error);
+		say("vayu-venus: 2: FAILED: START done, %u bytes, error %#x(%s)\n",
+		    size, error, vayu_hfi_vpu5_err_name(error));
 		return false;
 	}
-	say("vayu-venus: 2: HFI: START done: error %u\n", error);
+	say("vayu-venus: 2: HFI: START done: error %#x(%s)\n", error, vayu_hfi_vpu5_err_name(error));
 	g_session_started = true;
 	return true;
 }
 
 /* A horizontal luma ramp with a slight vertical tilt; chroma neutral at 128 (the NV12 layout). */
+/* F46_08_VENUS_M2_ALIGNED_GRADIENT */
 static void
 venus_fill_gradient(const struct venus_buffer *buffer, uint32_t frame)
 {
+	if (g_vpu5_m2 != 0u && g_nv12_geom.total_bytes != 0u &&
+	    vayu_venus_vpu5_fill_gradient_nv12((uint8_t *)buffer->kva, buffer->bytes, 0u, &g_nv12_geom)) {
+		cache_clean(buffer->kva, g_nv12_geom.total_bytes);
+		return;
+	}
 	uint8_t *y = (uint8_t *)buffer->kva;
 	uint8_t *uv = y + g_width * g_height;
 	uint32_t chroma_height = g_height / 2;
@@ -3126,7 +3302,9 @@ static bool
 venus_encode_frame(void)
 {
 	uint32_t size;
-	uint32_t frame = g_width * g_height * 3 / 2;
+	/* F46_08_VENUS_M2_ENCODE_LEN */
+	uint32_t frame = (g_vpu5_m2 != 0u && g_nv12_geom.total_bytes != 0u) ?
+	    g_nv12_geom.total_bytes : (g_width * g_height * 3u / 2u);
 	struct vayu_hfi_fill_done fbd;
 	struct venus_buffer *output = NULL;
 	uint8_t *bits;
@@ -3218,10 +3396,11 @@ venus_session_close(void)
 		(void)hfi_wait(HFI_MSG_SESSION_END, 1000, &size);
 		g_session_open = false;
 	}
-	/* N03_VENUS_VT_POOL_RESET: reclaim pool on close so repeated sessions never exhaust it */
+	/* N03_VENUS_VT_POOL_RESET + F46_08_VENUS_M2_CLOSE_STAGE */
 	g_input_n = 0;
 	g_output_n = 0;
 	g_internal_n = 0;
+	memset(&g_vt_stage, 0, sizeof(g_vt_stage));
 	pool_reset();
 }
 
@@ -3669,6 +3848,7 @@ vt_hfi_domain(uint32_t ioctl_dir)
 	return ioctl_dir == VAYU_VENUS_DIR_DEC ? VAYU_HFI_SESSION_TYPE_DEC : VAYU_HFI_SESSION_TYPE_ENC;
 }
 
+/* F46_08_VENUS_M2_VT_OPEN_AND_PROCESS */
 /* Open an ENC or DEC session from validated struct vayu_venus_session_cfg; caller holds g_vt_lock. */
 static int
 vt_session_open_locked(struct vayu_venus_session_cfg *cfg)
@@ -3676,8 +3856,7 @@ vt_session_open_locked(struct vayu_venus_session_cfg *cfg)
 	struct vayu_hfi_buffer_requirement req[VAYU_HFI_BUFFER_TYPE_MAX];
 	uint32_t packet_words = sizeof(g_packet) / 4u;
 	uint32_t size = 0, session = 0, error = ~0u, properties = 0;
-	uint32_t domain, codec, sid;
-	uint32_t stride_y, stride_uv, scanlines;
+	uint32_t domain, codec, sid, pframes;
 
 	if (vt_is_quiescing() ||
 	    __atomic_load_n(&g_vt_state, __ATOMIC_ACQUIRE) != VAYU_VENUS_STATE_READY) {
@@ -3695,8 +3874,10 @@ vt_session_open_locked(struct vayu_venus_session_cfg *cfg)
 	g_vt_out_primed = false;
 	g_vt_need_requeue = false;
 	g_vt_requeue_idx = 0u;
+	memset(&g_vt_stage, 0, sizeof(g_vt_stage));
 	pool_reset();
 	g_hfi_fatal = false;
+	vayu_hfi_vpu5_diag_reset(&g_hfi_diag, VAYU_HFI_STAGE_SESSION_INIT);
 	memset(req, 0, sizeof(req));
 
 	sid = g_vt_next_sid++;
@@ -3712,85 +3893,104 @@ vt_session_open_locked(struct vayu_venus_session_cfg *cfg)
 	g_fps = cfg->fps;
 	g_bitrate = cfg->bitrate != 0u ? cfg->bitrate : 8000000u;
 
-	size = vayu_hfi_session_init((uint32_t *)g_packet, packet_words, g_session, domain, codec);
+	size = vayu_hfi_vpu5_session_init((uint32_t *)g_packet, packet_words, g_session, domain, codec);
 	if (!hfi_command("VT SESSION_INIT", size, true) ||
 	    !hfi_wait(HFI_MSG_SYS_SESSION_INIT, 2000u, &size)) {
-		if (g_hfi_fatal) {
+		bool fault_core = vayu_hfi_vpu5_should_fault_core(&g_hfi_diag, smmu_faults());
+		say("vayu-venus: vt: FAILED SESSION_INIT sid=%#x dom=%u codec=%#x stage=%s "
+		    "msg_hdr=%#x err=%#x(%s) data2=%#x core_fault=%u\n",
+		    g_session, domain, codec, vayu_hfi_vpu5_stage_name(g_hfi_diag.stage),
+		    g_hfi_diag.msg_hdr, g_hfi_diag.error_type,
+		    vayu_hfi_vpu5_err_name(g_hfi_diag.error_type), g_hfi_diag.event_data2,
+		    fault_core ? 1u : 0u);
+		if (fault_core) {
 			__atomic_store_n(&g_vt_state, VAYU_VENUS_STATE_FAULT, __ATOMIC_RELEASE);
 			return EIO;
 		}
-		return ETIMEDOUT;
+		return g_hfi_fatal ? EIO : ETIMEDOUT;
 	}
 	if (!vayu_hfi_session_init_done((uint32_t *)g_packet, size, &session, &error, &properties) ||
 	    error != 0u || session != g_session) {
+		vayu_hfi_vpu5_record_msg_error(&g_hfi_diag, VAYU_HFI_STAGE_SESSION_INIT,
+		    ((const uint32_t *)g_packet)[1], size, session, error);
+		say("vayu-venus: vt: FAILED SESSION_INIT_DONE sid=%#x got=%#x msg_hdr=%#x size=%u "
+		    "err=%#x(%s)\n", g_session, session, ((const uint32_t *)g_packet)[1], size,
+		    error, vayu_hfi_vpu5_err_name(error));
+		if (vayu_hfi_vpu5_should_fault_core(&g_hfi_diag, smmu_faults())) {
+			__atomic_store_n(&g_vt_state, VAYU_VENUS_STATE_FAULT, __ATOMIC_RELEASE);
+		}
 		return EIO;
 	}
 	g_session_open = true;
 
-	stride_y = cfg->stride_y != 0u ? cfg->stride_y : cfg->width;
-	stride_uv = cfg->stride_uv != 0u ? cfg->stride_uv : stride_y;
-	scanlines = cfg->scanlines != 0u ? cfg->scanlines : cfg->height;
+	g_hfi_diag.stage = VAYU_HFI_STAGE_SET_PROPERTIES;
+	pframes = cfg->keyframe_interval > 1u ? cfg->keyframe_interval - 1u :
+	    (cfg->fps > 1u ? cfg->fps - 1u : 29u);
 
 	if (cfg->dir == VAYU_VENUS_DIR_ENC) {
-		const uint32_t plane_info[6] = {
-			VAYU_HFI_BUFFER_INPUT, 2u, stride_y, scanlines, stride_uv, cfg->height / 2u
-		};
-		uint32_t max_br = g_bitrate > 0x7fffffffu / 2u ? g_bitrate : g_bitrate * 2u;
-
-		if (!hfi_property("vt plane_info", VAYU_HFI_PROPERTY_PARAM_UNCOMPRESSED_PLANE_ACTUAL_INFO,
-		    vayu_hfi_session_property((uint32_t *)g_packet, packet_words, g_session,
-		    VAYU_HFI_PROPERTY_PARAM_UNCOMPRESSED_PLANE_ACTUAL_INFO, plane_info, 6u)) ||
-		    !hfi_property("vt frame_size_in", VAYU_HFI_PROPERTY_PARAM_FRAME_SIZE,
-		    vayu_hfi_session_frame_size((uint32_t *)g_packet, packet_words, g_session,
-		    VAYU_HFI_BUFFER_INPUT, cfg->width, cfg->height)) ||
-		    !hfi_property("vt frame_size_out", VAYU_HFI_PROPERTY_PARAM_FRAME_SIZE,
-		    vayu_hfi_session_frame_size((uint32_t *)g_packet, packet_words, g_session,
-		    VAYU_HFI_BUFFER_OUTPUT, cfg->width, cfg->height)) ||
-		    !hfi_property("vt nv12", VAYU_HFI_PROPERTY_PARAM_UNCOMPRESSED_FORMAT_SELECT,
-		    vayu_hfi_session_color_format((uint32_t *)g_packet, packet_words, g_session,
-		    VAYU_HFI_BUFFER_INPUT, VAYU_HFI_COLOR_FORMAT_NV12)) ||
-		    !hfi_property("vt work_mode", VAYU_HFI_PROPERTY_PARAM_WORK_MODE,
-		    vayu_hfi_session_scalar((uint32_t *)g_packet, packet_words, g_session,
-		    VAYU_HFI_PROPERTY_PARAM_WORK_MODE, VAYU_HFI_WORK_MODE_2)) ||
-		    !hfi_property("vt fps", VAYU_HFI_PROPERTY_CONFIG_FRAME_RATE,
-		    vayu_hfi_session_frame_rate((uint32_t *)g_packet, packet_words, g_session,
-		    VAYU_HFI_BUFFER_OUTPUT, cfg->fps)) ||
-		    !hfi_property("vt rc", VAYU_HFI_PROPERTY_PARAM_VENC_RATE_CONTROL,
-		    vayu_hfi_session_scalar((uint32_t *)g_packet, packet_words, g_session,
-		    VAYU_HFI_PROPERTY_PARAM_VENC_RATE_CONTROL, VAYU_HFI_RATE_CONTROL_VBR_CFR)) ||
-		    !hfi_property("vt bitrate", VAYU_HFI_PROPERTY_CONFIG_VENC_TARGET_BITRATE,
-		    vayu_hfi_session_bitrate((uint32_t *)g_packet, packet_words, g_session,
-		    VAYU_HFI_PROPERTY_CONFIG_VENC_TARGET_BITRATE, g_bitrate, 0u)) ||
-		    !hfi_property("vt max_bitrate", VAYU_HFI_PROPERTY_CONFIG_VENC_MAX_BITRATE,
-		    vayu_hfi_session_bitrate((uint32_t *)g_packet, packet_words, g_session,
-		    VAYU_HFI_PROPERTY_CONFIG_VENC_MAX_BITRATE, max_br, 0u)) ||
-		    !hfi_property("vt sync_hdr", VAYU_HFI_PROPERTY_CONFIG_VENC_SYNC_FRAME_SEQUENCE_HEADER,
-		    vayu_hfi_session_scalar((uint32_t *)g_packet, packet_words, g_session,
-		    VAYU_HFI_PROPERTY_CONFIG_VENC_SYNC_FRAME_SEQUENCE_HEADER, 1u))) {
-			venus_session_close();
-			return EIO;
-		}
-		if (codec == VAYU_HFI_CODEC_HEVC &&
-		    !hfi_property("vt hevc_pl", VAYU_HFI_PROPERTY_PARAM_PROFILE_LEVEL_CURRENT,
-		    vayu_hfi_session_profile_level((uint32_t *)g_packet, packet_words, g_session,
-		    VAYU_HFI_HEVC_PROFILE_MAIN, VAYU_HFI_HEVC_LEVEL_51))) {
+		/*
+		 * Official SM8150 VPU5 (vayu-r-oss) encoder properties:
+		 *   - NO 0x00001002 (UNCOMPRESSED_PLANE_ACTUAL_INFO)
+		 *   - NO 0x02006007 (CONFIG_VENC_MAX_BITRATE)
+		 *   - TARGET_BITRATE layer_id = 0xFF (MSM_VIDC_ALL_LAYER_ID)
+		 *   - WORK_ROUTE = 2 + WORK_MODE = 2 + H.264/HEVC profile/level
+		 */
+		if (!hfi_property("vt frame_size_out", VAYU_HFI_VPU5_PROP_PARAM_FRAME_SIZE,
+		    vayu_hfi_vpu5_session_frame_size((uint32_t *)g_packet, packet_words, g_session,
+		    VAYU_HFI_VPU5_BUF_OUTPUT, cfg->width, cfg->height)) ||
+		    !hfi_property("vt frame_size_in", VAYU_HFI_VPU5_PROP_PARAM_FRAME_SIZE,
+		    vayu_hfi_vpu5_session_frame_size((uint32_t *)g_packet, packet_words, g_session,
+		    VAYU_HFI_VPU5_BUF_INPUT, cfg->width, cfg->height)) ||
+		    !hfi_property("vt nv12", VAYU_HFI_VPU5_PROP_PARAM_UNCOMP_FMT_SELECT,
+		    vayu_hfi_vpu5_session_color_format((uint32_t *)g_packet, packet_words, g_session,
+		    VAYU_HFI_VPU5_BUF_INPUT, VAYU_HFI_VPU5_COLOR_NV12)) ||
+		    !hfi_property("vt fps", VAYU_HFI_VPU5_PROP_CONFIG_FRAME_RATE,
+		    vayu_hfi_vpu5_session_frame_rate((uint32_t *)g_packet, packet_words, g_session,
+		    VAYU_HFI_VPU5_BUF_OUTPUT, cfg->fps)) ||
+		    !hfi_property("vt profile_level", VAYU_HFI_VPU5_PROP_PARAM_PROFILE_LEVEL_CURRENT,
+		    vayu_hfi_vpu5_session_profile_level((uint32_t *)g_packet, packet_words, g_session,
+		    codec)) ||
+		    !hfi_property("vt rc", VAYU_HFI_VPU5_PROP_PARAM_VENC_RATE_CONTROL,
+		    vayu_hfi_vpu5_session_rate_control((uint32_t *)g_packet, packet_words, g_session,
+		    VAYU_HFI_VPU5_RC_VBR_CFR)) ||
+		    !hfi_property("vt bitrate", VAYU_HFI_VPU5_PROP_CONFIG_VENC_TARGET_BITRATE,
+		    vayu_hfi_vpu5_session_target_bitrate((uint32_t *)g_packet, packet_words, g_session,
+		    g_bitrate)) ||
+		    !hfi_property("vt idr_period", VAYU_HFI_VPU5_PROP_CONFIG_VENC_IDR_PERIOD,
+		    vayu_hfi_vpu5_session_idr_period((uint32_t *)g_packet, packet_words, g_session, 1u)) ||
+		    !hfi_property("vt intra_period", VAYU_HFI_VPU5_PROP_CONFIG_VENC_INTRA_PERIOD,
+		    vayu_hfi_vpu5_session_intra_period((uint32_t *)g_packet, packet_words, g_session,
+		    pframes, 0u)) ||
+		    !hfi_property("vt sync_hdr", VAYU_HFI_VPU5_PROP_CONFIG_VENC_SYNC_SEQ_HDR,
+		    vayu_hfi_vpu5_session_sync_hdr((uint32_t *)g_packet, packet_words, g_session, 1u)) ||
+		    !hfi_property("vt work_route", VAYU_HFI_VPU5_PROP_PARAM_WORK_ROUTE,
+		    vayu_hfi_vpu5_session_work_route((uint32_t *)g_packet, packet_words, g_session,
+		    VAYU_HFI_VPU5_WORK_ROUTE_2)) ||
+		    !hfi_property("vt work_mode", VAYU_HFI_VPU5_PROP_PARAM_WORK_MODE,
+		    vayu_hfi_vpu5_session_work_mode((uint32_t *)g_packet, packet_words, g_session,
+		    VAYU_HFI_VPU5_WORK_MODE_2))) {
 			venus_session_close();
 			return EIO;
 		}
 	} else {
 		/* Decoder Phase 1: force linear NV12 output (no UBWC). */
-		if (!hfi_property("vt dec_size_in", VAYU_HFI_PROPERTY_PARAM_FRAME_SIZE,
-		    vayu_hfi_session_frame_size((uint32_t *)g_packet, packet_words, g_session,
-		    VAYU_HFI_BUFFER_INPUT, cfg->width, cfg->height)) ||
-		    !hfi_property("vt dec_size_out", VAYU_HFI_PROPERTY_PARAM_FRAME_SIZE,
-		    vayu_hfi_session_frame_size((uint32_t *)g_packet, packet_words, g_session,
-		    VAYU_HFI_BUFFER_OUTPUT, cfg->width, cfg->height)) ||
-		    !hfi_property("vt dec_nv12", VAYU_HFI_PROPERTY_PARAM_UNCOMPRESSED_FORMAT_SELECT,
-		    vayu_hfi_session_color_format((uint32_t *)g_packet, packet_words, g_session,
-		    VAYU_HFI_BUFFER_OUTPUT, VAYU_HFI_COLOR_FORMAT_NV12)) ||
-		    !hfi_property("vt dec_work_mode", VAYU_HFI_PROPERTY_PARAM_WORK_MODE,
-		    vayu_hfi_session_scalar((uint32_t *)g_packet, packet_words, g_session,
-		    VAYU_HFI_PROPERTY_PARAM_WORK_MODE, VAYU_HFI_WORK_MODE_2))) {
+		uint32_t dec_wm = ((uint64_t)cfg->width * (uint64_t)cfg->height <= (1280ull * 720ull)) ?
+		    VAYU_HFI_VPU5_WORK_MODE_1 : VAYU_HFI_VPU5_WORK_MODE_2;
+		if (!hfi_property("vt dec_size_in", VAYU_HFI_VPU5_PROP_PARAM_FRAME_SIZE,
+		    vayu_hfi_vpu5_session_frame_size((uint32_t *)g_packet, packet_words, g_session,
+		    VAYU_HFI_VPU5_BUF_INPUT, cfg->width, cfg->height)) ||
+		    !hfi_property("vt dec_size_out", VAYU_HFI_VPU5_PROP_PARAM_FRAME_SIZE,
+		    vayu_hfi_vpu5_session_frame_size((uint32_t *)g_packet, packet_words, g_session,
+		    VAYU_HFI_VPU5_BUF_OUTPUT, cfg->width, cfg->height)) ||
+		    !hfi_property("vt dec_nv12", VAYU_HFI_VPU5_PROP_PARAM_UNCOMP_FMT_SELECT,
+		    vayu_hfi_vpu5_session_color_format((uint32_t *)g_packet, packet_words, g_session,
+		    VAYU_HFI_VPU5_BUF_OUTPUT, VAYU_HFI_VPU5_COLOR_NV12)) ||
+		    !hfi_property("vt dec_work_route", VAYU_HFI_VPU5_PROP_PARAM_WORK_ROUTE,
+		    vayu_hfi_vpu5_session_work_route((uint32_t *)g_packet, packet_words, g_session,
+		    VAYU_HFI_VPU5_WORK_ROUTE_2)) ||
+		    !hfi_property("vt dec_work_mode", VAYU_HFI_VPU5_PROP_PARAM_WORK_MODE,
+		    vayu_hfi_vpu5_session_work_mode((uint32_t *)g_packet, packet_words, g_session,
+		    dec_wm))) {
 			venus_session_close();
 			return EIO;
 		}
@@ -3800,13 +4000,30 @@ vt_session_open_locked(struct vayu_venus_session_cfg *cfg)
 	    !venus_input_and_output(req) ||
 	    !venus_internal_buffers(req) ||
 	    !venus_session_start()) {
-		bool fatal = g_hfi_fatal;
+		bool fault_core = vayu_hfi_vpu5_should_fault_core(&g_hfi_diag, smmu_faults());
+		bool sess_err = g_hfi_diag.sess_error || g_hfi_fatal;
+		say("vayu-venus: vt: FAILED SESSION_OPEN sid=%#x %ux%u codec=%#x stage=%s "
+		    "msg_hdr=%#x err=%#x(%s) data2=%#x core_fault=%u\n",
+		    g_session, cfg->width, cfg->height, codec,
+		    vayu_hfi_vpu5_stage_name(g_hfi_diag.stage), g_hfi_diag.msg_hdr,
+		    g_hfi_diag.error_type, vayu_hfi_vpu5_err_name(g_hfi_diag.error_type),
+		    g_hfi_diag.event_data2, fault_core ? 1u : 0u);
 		venus_session_close();
-		if (fatal) {
+		if (fault_core) {
 			__atomic_store_n(&g_vt_state, VAYU_VENUS_STATE_FAULT, __ATOMIC_RELEASE);
 			return EIO;
 		}
-		return ETIMEDOUT;
+		/* Session-scoped error: Venus core remains READY for subsequent sessions! */
+		return sess_err ? EIO : ETIMEDOUT;
+	}
+
+	/* Reserve one reusable NV12 staging slice from pool for packed -> 128x32 repack. */
+	if (cfg->dir == VAYU_VENUS_DIR_ENC && g_vpu5_m2 != 0u && g_input_n > 0u) {
+		if (!pool_take(g_input[0].bytes, 4096u, &g_vt_stage.iova, &g_vt_stage.kva)) {
+			venus_session_close();
+			return ENOMEM;
+		}
+		g_vt_stage.bytes = g_input[0].bytes;
 	}
 
 	cfg->session_id = g_session;
@@ -3822,7 +4039,7 @@ vt_process_frame_locked(struct vayu_venus_frame *f)
 	uint32_t packet_words = sizeof(g_packet) / 4u;
 	uint32_t timeout_ms, size = 0;
 	struct venus_buffer *in_buf, *out_buf = NULL;
-	uint32_t hfi_flags = 0u;
+	uint32_t hfi_flags = 0u, etb_filled_len;
 	int err;
 
 	if (vt_is_quiescing() ||
@@ -3848,13 +4065,47 @@ vt_process_frame_locked(struct vayu_venus_frame *f)
 	g_vt_port_recfg = false;
 	g_vt_recfg_w = 0u;
 	g_vt_recfg_h = 0u;
+	g_hfi_fatal = false;
+	vayu_hfi_vpu5_diag_reset(&g_hfi_diag, VAYU_HFI_STAGE_ETB);
+	etb_filled_len = f->in_bytes;
 
 	if (f->in_bytes > 0u) {
-		err = copyin((user_addr_t)f->in_ptr, (void *)in_buf->kva, (size_t)f->in_bytes);
-		if (err != 0) {
-			return err;
+		if (g_vt_cfg.dir == VAYU_VENUS_DIR_ENC && g_vpu5_m2 != 0u && g_nv12_geom.total_bytes != 0u) {
+			uint32_t src_sy = f->in_stride_y != 0u ? f->in_stride_y :
+			    (g_vt_cfg.stride_y != 0u ? g_vt_cfg.stride_y : g_vt_cfg.width);
+			uint32_t src_suv = g_vt_cfg.stride_uv != 0u ? g_vt_cfg.stride_uv : src_sy;
+			uint32_t src_sc = g_vt_cfg.scanlines != 0u ? g_vt_cfg.scanlines : g_vt_cfg.height;
+
+			if (vayu_venus_vpu5_nv12_is_direct(src_sy, src_suv, src_sc, &g_nv12_geom) &&
+			    f->in_bytes >= g_nv12_geom.total_bytes) {
+				err = copyin((user_addr_t)f->in_ptr, (void *)in_buf->kva, (size_t)f->in_bytes);
+				if (err != 0) {
+					return err;
+				}
+				etb_filled_len = g_nv12_geom.total_bytes;
+			} else {
+				if (g_vt_stage.kva == 0 || f->in_bytes > g_vt_stage.bytes) {
+					return EINVAL;
+				}
+				err = copyin((user_addr_t)f->in_ptr, (void *)g_vt_stage.kva, (size_t)f->in_bytes);
+				if (err != 0) {
+					return err;
+				}
+				if (!vayu_venus_vpu5_repack_nv12((uint8_t *)in_buf->kva, in_buf->bytes,
+				    (const uint8_t *)g_vt_stage.kva, f->in_bytes,
+				    src_sy, src_suv, src_sc, &g_nv12_geom)) {
+					return EINVAL;
+				}
+				etb_filled_len = g_nv12_geom.total_bytes;
+			}
+			cache_clean(in_buf->kva, in_buf->bytes);
+		} else {
+			err = copyin((user_addr_t)f->in_ptr, (void *)in_buf->kva, (size_t)f->in_bytes);
+			if (err != 0) {
+				return err;
+			}
+			cache_clean(in_buf->kva, in_buf->bytes);
 		}
-		cache_clean(in_buf->kva, in_buf->bytes);
 	}
 	uint32_t in_flags = f->flags;
 	f->flags = 0u; /* F45-07: clear input request flags before writing output flags */
@@ -3863,10 +4114,11 @@ vt_process_frame_locked(struct vayu_venus_frame *f)
 	}
 
 	/* F45-07: prime all g_output[] buffers once (or post-FLUSH), then re-queue only returned slot */
+	g_hfi_diag.stage = VAYU_HFI_STAGE_FTB;
 	if (!g_vt_out_primed) {
 		for (uint32_t oi = 0u; oi < g_output_n; oi++) {
 			if (!hfi_command("VT FILL_BUFFER_PRIME",
-			    vayu_hfi_session_fill_buffer((uint32_t *)g_packet, packet_words, g_session,
+			    vayu_hfi_vpu5_session_ftb((uint32_t *)g_packet, packet_words, g_session,
 			    0u, g_output[oi].iova, g_output[oi].bytes, oi), true)) {
 				return EIO;
 			}
@@ -3876,40 +4128,46 @@ vt_process_frame_locked(struct vayu_venus_frame *f)
 	} else if (g_vt_need_requeue && g_vt_requeue_idx < g_output_n) {
 		uint32_t ri = g_vt_requeue_idx;
 		if (!hfi_command("VT FILL_BUFFER",
-		    vayu_hfi_session_fill_buffer((uint32_t *)g_packet, packet_words, g_session,
+		    vayu_hfi_vpu5_session_ftb((uint32_t *)g_packet, packet_words, g_session,
 		    0u, g_output[ri].iova, g_output[ri].bytes, ri), true)) {
 			return EIO;
 		}
 		g_vt_need_requeue = false;
 	}
 
+	g_hfi_diag.stage = VAYU_HFI_STAGE_ETB;
 	if (g_vt_cfg.dir == VAYU_VENUS_DIR_ENC) {
 		if ((in_flags & VAYU_VENUS_FRAME_KEYFRAME) != 0u) {
-			/* HFI_PROPERTY_CONFIG_VENC_REQUEST_SYNC_FRAME (0x02006004u, zero payload words) */
-			(void)hfi_property("vt req_sync", 0x02006004u,
-			    vayu_hfi_session_property((uint32_t *)g_packet, packet_words, g_session,
-			    0x02006004u, NULL, 0u));
+			(void)hfi_property("vt req_sync", VAYU_HFI_VPU5_PROP_CONFIG_VENC_REQ_SYNC_FRAME,
+			    vayu_hfi_vpu5_session_request_sync_frame((uint32_t *)g_packet, packet_words, g_session));
 		}
 		if (!hfi_command("VT EMPTY_BUFFER",
-		    vayu_hfi_session_empty_buffer((uint32_t *)g_packet, packet_words, g_session,
-		    in_buf->iova, in_buf->bytes, f->in_bytes, 0u), true)) {
+		    vayu_hfi_vpu5_session_etb_uncompressed((uint32_t *)g_packet, packet_words, g_session,
+		    f->pts_us, hfi_flags, in_buf->bytes, etb_filled_len, 0u, g_session_frames, in_buf->iova),
+		    true)) {
 			return EIO;
 		}
 	} else {
 		if (!hfi_command("VT EMPTY_BUFFER_COMP",
-		    vayu_hfi_session_empty_buffer_compressed((uint32_t *)g_packet, packet_words,
-		    g_session, f->pts_us, hfi_flags, 0u, in_buf->bytes, f->in_bytes, 0u,
+		    vayu_hfi_vpu5_session_etb_compressed((uint32_t *)g_packet, packet_words,
+		    g_session, f->pts_us, hfi_flags, 0u, in_buf->bytes, f->in_bytes, g_session_frames,
 		    in_buf->iova), true)) {
 			return EIO;
 		}
 	}
 
+	g_hfi_diag.stage = VAYU_HFI_STAGE_FBD;
 	if (!hfi_wait(HFI_MSG_SESSION_FILL_BUFFER, timeout_ms, &size)) {
-		if (g_hfi_fatal || smmu_faults()) {
+		bool fault_core = vayu_hfi_vpu5_should_fault_core(&g_hfi_diag, smmu_faults());
+		f->status = g_hfi_diag.error_type;
+		say("vayu-venus: vt: FAILED FBD wait sid=%#x msg_hdr=%#x err=%#x(%s) core_fault=%u\n",
+		    g_session, g_hfi_diag.msg_hdr, g_hfi_diag.error_type,
+		    vayu_hfi_vpu5_err_name(g_hfi_diag.error_type), fault_core ? 1u : 0u);
+		if (fault_core) {
 			__atomic_store_n(&g_vt_state, VAYU_VENUS_STATE_FAULT, __ATOMIC_RELEASE);
 			return EIO;
 		}
-		return ETIMEDOUT;
+		return g_hfi_fatal ? EIO : ETIMEDOUT;
 	}
 	if (smmu_faults()) {
 		__atomic_store_n(&g_vt_state, VAYU_VENUS_STATE_FAULT, __ATOMIC_RELEASE);
@@ -4146,9 +4404,11 @@ venus_cdev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag
 			err = ENODEV;
 			break;
 		}
-		if (!hfi_command("VT PING",
-		    vayu_hfi_sys_ping((uint32_t *)g_packet, sizeof(g_packet) / 4u, HFI_PING_COOKIE),
-		    true) || !hfi_wait(HFI_MSG_SYS_PING_ACK, 500u, &sz)) {
+		/* F46_08_VENUS_M2_RESET_IMGVER: IR.1.2 firmware rejects SYS_PING; probe IMAGE_VERSION instead */
+		vayu_hfi_vpu5_diag_reset(&g_hfi_diag, VAYU_HFI_STAGE_RESET);
+		if (!hfi_command("VT RESET IMAGE_VERSION",
+		    vayu_hfi_sys_get_image_version((uint32_t *)g_packet, sizeof(g_packet) / 4u),
+		    true) || !hfi_wait(HFI_MSG_SYS_PROPERTY_INFO, 500u, &sz)) {
 			__atomic_store_n(&g_vt_state, VAYU_VENUS_STATE_FAULT, __ATOMIC_RELEASE);
 			err = EIO;
 			break;
@@ -4556,11 +4816,12 @@ vayu_venus_init(void)
 		g_frame_ms = frame_ms;
 		g_dump = dump != 0;
 	}
-	/* F44_01_VENUS_NC_BOOTARG */
+	/* F44_01_VENUS_NC_BOOTARG + F46_08_VENUS_M2_BOOTARG */
 	PE_parse_boot_argn("vayu_venus_nc", &g_nc_req, sizeof(g_nc_req));
-	say("vayu-venus: vayu_venus27=%u real=%u hfi=%u nc=%u wait=%u secs=%u rails=%u level=%u rate=%u xo=%u gdsc=%#x debug=%#x "
+	PE_parse_boot_argn("vayu_venus_vpu5_m2", &g_vpu5_m2, sizeof(g_vpu5_m2));
+	say("vayu-venus: vayu_venus27=%u real=%u hfi=%u nc=%u vpu5_m2=%u wait=%u secs=%u rails=%u level=%u rate=%u xo=%u gdsc=%#x debug=%#x "
 	    "bcm=%u pwr=%u memprot=%u regs=%u voted=%u\n",
-	    g_level, g_real, g_hfi, g_nc_req, g_wait_ms, g_secs, g_rails, g_rail_level, g_rate_mhz, g_xo, g_gdsc_mask, g_debug,
+	    g_level, g_real, g_hfi, g_nc_req, g_vpu5_m2, g_wait_ms, g_secs, g_rails, g_rail_level, g_rate_mhz, g_xo, g_gdsc_mask, g_debug,
 	    g_bcm, g_pwr, g_memprot, g_regs, g_voted);
 	if (g_level >= 2) {
 		say("vayu-venus: M2/M3: %s %ux%u at %u fps, %u bit/s, %u ms for one frame, dump %s, session %#x\n",

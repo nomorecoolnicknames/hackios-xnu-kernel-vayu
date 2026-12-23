@@ -116,6 +116,7 @@
 #include <sys/systm.h>
 #include <sys/vayu_5finger_exit.h>
 #include <sys/vayu_display_power.h>
+#include <sys/vayu_i16_f46_15_logic.h> /* F46_15_I16_FIXES */
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
@@ -173,6 +174,8 @@ static uint32_t touch_hz = 240; /* boot arg touch_hz=N: sample at N Hz (0: touch
  * after a pause: it is seen up to 1/N s later (17 ms at 60).
  */
 static uint32_t touch_idle_hz, touch_idle_ms = 2000;
+static uint32_t vayu_nvt_idle_hz;       /* opt-in vayu_nvt_idle_hz=60 (default 0: legacy 240 Hz) F46_15_I16_FIXES */
+static struct vayu_f46_15_nvt_idle nvt_f46_idle;
 static uint32_t touch_idle_deep_hz = 20, touch_idle_deep_ms = 10000;
 /*
  * scroll120: the display driver's once-a-second finger line (iokit/Kernel/MiniIOMobileFramebuffer.cpp).
@@ -1578,6 +1581,15 @@ nvt_thread(__unused void *parameter, __unused wait_result_t result)
 				    touch_idle_deep_hz, touch_idle_deep_ms);
 			}
 		}
+		(void)PE_parse_boot_argn("vayu_nvt_idle_hz", &vayu_nvt_idle_hz, sizeof(vayu_nvt_idle_hz));
+		vayu_f46_15_nvt_idle_init(&nvt_f46_idle, touch_hz, vayu_nvt_idle_hz,
+		    VAYU_F46_15_NVT_STEP1_IDLE_MS, VAYU_F46_15_NVT_STEP2_IDLE_MS);
+		if (nvt_f46_idle.enabled) {
+			printf("nvt: f46-15: vayu_nvt_idle_hz=%u (smooth %u -> %u @%ums -> %u Hz @%ums, instant wake on touch/IRQ)\n",
+			    vayu_nvt_idle_hz, nvt_f46_idle.active_hz, nvt_f46_idle.mid_hz,
+			    VAYU_F46_15_NVT_STEP1_IDLE_MS, nvt_f46_idle.idle_hz,
+			    VAYU_F46_15_NVT_STEP2_IDLE_MS);
+		}
 	}
 	nanoseconds_to_absolutetime(1000ULL * NSEC_PER_MSEC, &finger_period);
 	nanoseconds_to_absolutetime(5ULL * NSEC_PER_SEC, &fix_period);
@@ -1601,7 +1613,9 @@ nvt_thread(__unused void *parameter, __unused wait_result_t result)
 				}
 			}
 		}
+		uint32_t f46_fresh_before = seen.fresh;
 		nvt_poll(before);
+		bool f46_fresh_now = (seen.fresh != f46_fresh_before);
 		after = mach_absolute_time();
 		reading += after - before;
 		reads++;
@@ -1670,7 +1684,21 @@ nvt_thread(__unused void *parameter, __unused wait_result_t result)
 			uint32_t off_hz = vayu_display_touch_hz();      /* (touch_off_hz=N while the display is off; else 0) */
 			uint64_t step = period;
 
-			if (off_hz != 0) {
+			if (nvt_f46_idle.enabled) {
+				uint64_t now_ns = 0;
+				bool snap_wake = false;
+				bool irq_hit = (!nvt_qup && !skip_rails && tlmm_west != 0) ? (gpio_get(PIN_INT) == 0) : false;
+				absolutetime_to_nanoseconds(after, &now_ns);
+				uint32_t eff_hz = vayu_f46_15_nvt_idle_step(&nvt_f46_idle,
+				    now_ns / NSEC_PER_USEC, nvt_fingers(), f46_fresh_now, irq_hit,
+				    off_hz, &snap_wake);
+				if (eff_hz != 0) {
+					nanoseconds_to_absolutetime(NSEC_PER_SEC / eff_hz, &step);
+				}
+				if (snap_wake) {
+					next = after; /* instant snap to 240 Hz with 0 added latency */
+				}
+			} else if (off_hz != 0) {
 				nanoseconds_to_absolutetime(NSEC_PER_SEC / off_hz, &step);
 			} else if (idle_period != 0 || deep_period != 0) {
 				uint64_t idle = hakios_touch_idle_abs();       /* (0: a finger is down; ~0: never touched) */

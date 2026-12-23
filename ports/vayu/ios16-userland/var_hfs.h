@@ -75,6 +75,9 @@
 #define VAR_FSCK                "/System/Library/Filesystems/hfs.fs/fsck_hfs"
 
 #include "hfsx_volume.h"
+/* F46_17_UFS_VAR_HARDENING */
+#include "vayu_ufs_var_f46_logic.h"
+#define VAR_RAMFS_MARKER        "/private/var/.hakios-var-ramfs-fallback"
 enum { VAR_IN_MEMORY, VAR_ON_FLASH, VAR_ON_FLASH_NEW };
 static int var_volume = VAR_IN_MEMORY;
 static int var_hfs_failed;      /* asked for, and it did not mount: /private/var is a memory filesystem this boot */
@@ -381,6 +384,35 @@ var_hfs_fsck(const char *name, const char *why)
 		status = var_hfs_run(argv);
 	}
 	printf("  fsck_hfs: %s (%d)\n", status == 0 ? "the volume is whole, or mended" : "it could not mend it", status);
+	{
+		/* F46_17_UFS_VAR_HARDENING: opt-in vayu_var_fsck_r=1 (default 0) bounded Catalog B-tree rebuild */
+		static uint32_t f46_rebuilds_done = 0U;
+		const char *fsck_r_arg = boot_arg("vayu_var_fsck_r");
+		bool fsck_r_on = (fsck_r_arg != NULL && strcmp(fsck_r_arg, "1") == 0);
+		vayu_f46_fsck_action_t act = vayu_f46_fsck_decide(fsck_r_on, VAYU_FSCK_STAGE_FY, status, f46_rebuilds_done);
+
+		if (act == VAYU_FSCK_ACT_RUN_REBUILD) {
+			char *r_argv[] = { (char *)VAR_FSCK, (char *)"-f", (char *)"-r", (char *)"-y", raw, NULL };
+			int r_status;
+
+			f46_rebuilds_done++;
+			printf("  vayu_var_fsck_r=1: fsck_hfs -fy returned %d; attempting bounded Catalog B-tree rebuild (-f -r -y %s)\n",
+			    status, raw);
+			r_status = var_hfs_run(r_argv);
+			printf("  vayu_var_fsck_r=1: rebuild exited %d\n", r_status);
+			act = vayu_f46_fsck_decide(fsck_r_on, VAYU_FSCK_STAGE_REBUILD, r_status, f46_rebuilds_done);
+			if (act == VAYU_FSCK_ACT_RUN_VERIFY_N) {
+				char *v_argv[] = { (char *)VAR_FSCK, (char *)"-fn", raw, NULL };
+				int v_status = var_hfs_run(v_argv);
+
+				printf("  vayu_var_fsck_r=1: post-rebuild verify (-fn %s) exited %d\n", raw, v_status);
+				act = vayu_f46_fsck_decide(fsck_r_on, VAYU_FSCK_STAGE_VERIFY_N, v_status, f46_rebuilds_done);
+				status = (act == VAYU_FSCK_ACT_MOUNT_RW) ? 0 : (v_status != 0 ? v_status : 8);
+			} else {
+				status = r_status != 0 ? r_status : 8;
+			}
+		}
+	}
 	return status;
 }
 
@@ -534,6 +566,7 @@ var_hfs_mount(void)
 
 			printf("  HFS Plus on %s: %s: a memory filesystem instead, for this boot only%s\n", dev, strerror(error),
 			    store != NULL && strcmp(store, "1") == 0 ? " (var_store's newest save read into it, and never saved)" : "");
+			printf("  [WARN][F46-17] /private/var FELL BACK TO EPHEMERAL RAMFS -- WRITES WILL NOT PERSIST ACROSS REBOOTS!\n");
 			return var_volume;
 		}
 	}

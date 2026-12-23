@@ -3664,6 +3664,10 @@ hotspot_prepare(void)
 
 /* ---- n04 AirDrop f38 (vayu_sharingd_fix=1 / vayu_airdrop_f38=1, default 0) ---------------- */
 #include "vayu_airdrop_plist.h"
+#include "vayu_i16_f46_15_logic.h"
+#ifndef X_OK
+#define X_OK 1
+#endif /* F46_15_I16_FIXES */
 
 static int
 airdrop_write_file(const char *path, const char *data, size_t len)
@@ -3804,6 +3808,72 @@ main(int argc, char **argv, char **envp)
 	if (argc > 0 && strncmp(argv[0], "/redwood/", 9) == 0) {
 		base = "/redwood";
 	}
+	/* F46-15 (R46-01 P1-5): native jbreg runner -- eliminates exit(78) ENOENT /var/jb/bin/sh */
+	if (getpid() != 1 && argc > 1 && strcmp(argv[1], "--jbreg") == 0) {
+		struct stat jst;
+		struct vayu_f46_15_jbreg_plan plan;
+		bool has_apps = (stat("/private/preboot/jb-rw/Applications", &jst) == 0 &&
+		    (jst.st_mode & S_IFMT) == S_IFDIR);
+		bool has_uicache = (stat("/var/jb/usr/bin/uicache", &jst) == 0 && (jst.st_mode & 0111) != 0);
+		bool has_ls = (stat("/redwood/bin/ls_rebuild", &jst) == 0 && (jst.st_mode & 0111) != 0);
+		vayu_f46_15_jbreg_plan_build(has_apps, has_uicache, has_ls, &plan);
+		if (plan.write_metal_clients) {
+			int mfd = open("/private/var/tmp/HakiosMetal.clients", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+			if (mfd >= 0) {
+				static const char client[] = "BrawlStars\n";
+				(void)write(mfd, client, sizeof(client) - 1);
+				(void)chmod("/private/var/tmp/HakiosMetal.clients", 0644);
+				close(mfd);
+			}
+		}
+		if (!plan.run_uicache) {
+			printf("jbreg(f46-15): /var/jb prefix/uicache absent (apps=%d uicache=%d); skipping uicache cleanly\n",
+			    has_apps ? 1 : 0, has_uicache ? 1 : 0);
+		} else {
+			char dbuf[8192], aname[256], apath[512];
+			off_t dpos = 0;
+			ssize_t dn;
+			int dfd;
+			for (int _si = 0; _si < 45; _si++) { usleep(500000u); usleep(500000u); }
+			dfd = open("/private/preboot/jb-rw/Applications", O_RDONLY | O_DIRECTORY, 0);
+			while (dfd >= 0 && (dn = getdirentries(dfd, dbuf, sizeof(dbuf), &dpos)) > 0) {
+				for (char *dp = dbuf; dp < dbuf + dn;) {
+					struct dirent *de = (struct dirent *)(void *)dp;
+					size_t dlen = de->d_namlen;
+					if (de->d_reclen == 0) break;
+					dp += de->d_reclen;
+					if (dlen < 5 || dlen >= sizeof(aname) || strncmp(de->d_name + dlen - 4, ".app", 4) != 0) continue;
+					memcpy(aname, de->d_name, dlen);
+					aname[dlen] = 0;
+					strcpy(apath, join("/private/preboot/jb-rw/Applications/", aname, ""));
+					for (int attempt = 1; attempt <= 15; attempt++) {
+						char *const ua[] = { "/var/jb/usr/bin/uicache", "-p", apath, NULL };
+						char *const ue[] = { "PATH=/var/jb/usr/sbin:/var/jb/usr/bin:/var/jb/sbin:/var/jb/bin:/usr/sbin:/usr/bin:/sbin:/bin", NULL };
+						pid_t up = fork();
+						if (up == 0) { execve(ua[0], ua, ue); _exit(127); }
+						int ust = 0;
+						if (up > 0 && wait4(up, &ust, 0, NULL) > 0 && ust == 0) {
+							printf("jbreg(f46-15): REGISTERED %s (try %d)\n", apath, attempt);
+							break;
+						}
+						for (int _si = 0; _si < 4; _si++) { usleep(500000u); usleep(500000u); }
+					}
+				}
+			}
+			if (dfd >= 0) close(dfd);
+		}
+		if (plan.run_ls_rebuild) {
+			static const char *const ls_apps[] = { "--app=org.coolstar.SileoStore", "--app=com.tigisoftware.Filza" };
+			for (unsigned li = 0; li < 2; li++) {
+				char *const la[] = { "/redwood/bin/ls_rebuild", (char *)ls_apps[li], NULL };
+				char *const le[] = { "PATH=/usr/sbin:/usr/bin:/sbin:/bin", NULL };
+				pid_t lp = fork();
+				if (lp == 0) { execve(la[0], la, le); _exit(127); }
+				if (lp > 0) { int lst = 0; (void)wait4(lp, &lst, 0, NULL); }
+			}
+		}
+		return plan.exit_code;
+	}
 	/* Not process 1: a command runner, "init FILE" (this is how a launchd job runs a list of commands). */
 	if (getpid() != 1) {
 		if (argc > 1) {
@@ -3832,6 +3902,11 @@ main(int argc, char **argv, char **envp)
 	configure_wire_limit();
 	restore_var();
 	var_hfs_keep();
+	/* F46_17_UFS_VAR_HARDENING */
+	var_hfs_clean_keep();
+	if (var_hfs_failed) {
+		var_write_line(VAR_RAMFS_MARKER, "ephemeral-ramfs-fallback", -1);
+	}
 	/*
 	 * The store brings back the modes of the last boot, and a container containermanagerd made
 	 * for root stays root's: give the shared ones back to mobile before any daemon runs.
@@ -4015,6 +4090,7 @@ main(int argc, char **argv, char **envp)
 	jb_prep_start();
 	sapd_start();
 	run_rc(in_image("/etc/rc"));
+	var_hfs_clean_shutdown();
 	printf("\n=== init: done ===\n");
 	reboot(RB_HALT);
 	return failures != 0;

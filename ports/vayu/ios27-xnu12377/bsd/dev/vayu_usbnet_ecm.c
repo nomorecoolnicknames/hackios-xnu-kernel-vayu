@@ -70,9 +70,11 @@
 #include <sys/sockio.h>
 #include <sys/systm.h>
 #include <sys/vayu_loader.h>
+#include <sys/vayu_i27_f46_13_logic.h> /* F46_13_EN2_HDR_INC */
 #include <sys/vayu_storage.h>
 #include <sys/vayu_fbstream.h>
 #include <sys/vayu_usbnet.h>
+#include <sys/vayu_usbnet_mux.h> /* M01_USB_MUX */
 
 extern int rtrequest(int req, struct sockaddr *dst, struct sockaddr *gateway, struct sockaddr *netmask, int flags,
     struct rtentry **ret_nrt);                                                      /* bsd/net/route.c */
@@ -156,6 +158,12 @@ usbnet_string(uint32_t index, uint8_t *out)
 		out[3] = 0x04;
 		return 4;
 	}
+	{ /* M01_USB_MUX */
+		uint32_t mlen = vayu_usbnet_mux_string_desc(index, NULL, out, USB_EP0_DATA_MAX);
+		if (mlen != 0) {
+			return mlen;
+		}
+	}
 	text = strings[index - 1];
 	length = (uint32_t)strlen(text);
 	out[0] = (uint8_t)(2 + 2 * length);
@@ -195,6 +203,7 @@ static uint32_t ep0_alt;                /* interface 1's alternate setting */
 static bool ep0_configured;
 static int ep0_active = -1;             /* the ep0 direction with a transfer under way (phys), or -1 */
 static uint32_t ep0_rsc;
+static bool ep0_status_pending;         /* vayu_usb_stable=1: XferNotReady(STATUS) arrived before XferComplete(DATA) */
 static bool usbnet_recover;             /* vayu_usb_recover=1: recovery on (the section below usbnet_alt()) */
 static bool usbnet_config_pending;      /* the endpoints refused at SET_CONFIGURATION: retried from the loop */
 
@@ -217,9 +226,12 @@ ep0_end(void)
 	if (ep0_active < 0) {
 		return;
 	}
-	vayu_usbnet_ep_cmd((unsigned int)ep0_active, USB_DEPCMD_ENDTRANSFER | USB_DEPCMD_FORCERM | USB_DEPCMD_CMDIOC |
-	    USB_DEPCMD_PARAM(ep0_rsc), 0, 0, 0);
-	delay(100);                     /* (gadget.c:3247: the core needs a moment after CMDACT clears) */
+	if (!vayu_usbnet_stable() || ep0_rsc != 0) {
+		vayu_usbnet_ep_cmd((unsigned int)ep0_active, USB_DEPCMD_ENDTRANSFER | USB_DEPCMD_FORCERM | USB_DEPCMD_CMDIOC |
+		    USB_DEPCMD_PARAM(ep0_rsc), 0, 0, 0);
+		delay(vayu_usbnet_stable() ? 1000 : 100);
+	}
+	ep0_rsc = 0;
 	ep0_active = -1;
 }
 
@@ -228,6 +240,7 @@ ep0_restart(void)
 {
 	ep0_state = EP0_ARMED;
 	ep0_active = -1;                /* (the SETUP TRB: a reset leaves it armed, ep0.c) */
+	ep0_status_pending = false;
 	vayu_usbnet_setup_arm();
 }
 
@@ -325,6 +338,7 @@ ep0_setup(void)
 	uint32_t kind, number;
 
 	vayu_usbnet_for_cpu(USB_DMA_EP0_SETUP, sizeof(*setup));
+	ep0_status_pending = false;
 	type = setup->bmRequestType;
 	request = setup->bRequest;
 	value = setup->wValue;
@@ -337,15 +351,23 @@ ep0_setup(void)
 		number = value & 0xff;
 
 		if (kind == USB_DT_DEVICE) {
+			uint8_t dev_buf[18]; /* M01_USB_MUX */
+			uint32_t dlen = vayu_usbnet_mux_device_desc(dev_buf, sizeof(dev_buf));
+			if (dlen != 0) {
+				ep0_data(dev_buf, dlen);
+				return;
+			}
 			ep0_data(usbnet_device, sizeof(usbnet_device));
 			return;
 		}
 		if (kind == USB_DT_CONFIG) {
-			/* (the one field the table cannot carry: its own length) */
-			memcpy((void *)vayu_usbnet_dma_va(USB_DMA_EP0_DATA), usbnet_config, sizeof(usbnet_config));
-			((uint8_t *)vayu_usbnet_dma_va(USB_DMA_EP0_DATA))[2] = (uint8_t)sizeof(usbnet_config);
-			((uint8_t *)vayu_usbnet_dma_va(USB_DMA_EP0_DATA))[3] = (uint8_t)(sizeof(usbnet_config) >> 8);
-			ep0_data(NULL, sizeof(usbnet_config));
+			uint8_t *config = (uint8_t *)vayu_usbnet_dma_va(USB_DMA_EP0_DATA); /* M01_USB_MUX */
+			uint32_t size = (uint32_t)sizeof(usbnet_config);
+			memcpy(config, usbnet_config, size);
+			config[2] = (uint8_t)size;
+			config[3] = (uint8_t)(size >> 8);
+			size = vayu_usbnet_mux_config(config, size, USB_EP0_DATA_MAX, USB_MAXPACKET);
+			ep0_data(NULL, size);
 			return;
 		}
 		if (kind == USB_DT_STRING && number <= 4) {
@@ -359,9 +381,15 @@ ep0_setup(void)
 	}
 
 	if (type == 0x00 && request == 5) {                     /* SET_ADDRESS */
-		if (value > 127 || ep0_configured) {
+		if (value > 127 || (ep0_configured && !vayu_usbnet_stable())) {
 			ep0_stall();
 			return;
+		}
+		if (ep0_configured && vayu_usbnet_stable()) {
+			usbnet_data_stop();
+			usbnet_config_pending = false;
+			ep0_configured = false;
+			ep0_alt = 0;
 		}
 		/* (at setup time, before the status stage: ep0.c:649 dwc3_ep0_set_address) */
 		vayu_usbnet_wr(USB_DCFG, (vayu_usbnet_rd(USB_DCFG) & ~USB_DCFG_DEVADDR) | ((uint32_t)value << 3));
@@ -374,10 +402,13 @@ ep0_setup(void)
 		if (value == 1) {
 			usbnet_data_stop();     /* (a second SET_CONFIGURATION: nothing may still run) */
 			ep0_alt = 0;
-			if (usbnet_recover) {
+			if (usbnet_recover || vayu_usbnet_stable()) {
 				/* (f15x: a refusal here is accepted and retried from the event loop, not stalled) */
 				ep0_configured = true;
 				usbnet_config_pending = !usbnet_configured();
+				if (!usbnet_config_pending) {
+					(void)vayu_usbnet_mux_configure(true, USB_MAXPACKET); /* M01_USB_MUX_STABLE */
+				}
 				printf("vayu-usbnet: configuration 1: the endpoints %s\n",
 				    usbnet_config_pending ? "pending retry from event loop" : "are on");
 			} else {
@@ -386,11 +417,12 @@ ep0_setup(void)
 					ep0_stall();    /* (the host sees the failure: no configured link over dead endpoints) */
 					return;
 				}
-				printf("vayu-usbnet: configured: the endpoints are on\n");
+				(void)vayu_usbnet_mux_configure(true, USB_MAXPACKET); /* M01_USB_MUX */
+			printf("vayu-usbnet: configured: the endpoints are on\n");
 			}
 		} else if (value == 0) {
 			usbnet_data_stop();
-			usbnet_config_pending = false;
+			(void)vayu_usbnet_mux_configure(false, USB_MAXPACKET); /* M01_USB_MUX */
 			ep0_configured = false;
 			printf("vayu-usbnet: unconfigured\n");
 		} else {
@@ -423,6 +455,8 @@ ep0_setup(void)
 				ep0_stall();
 				return;
 			}
+		} else if (index == 2 && value == 0 && vayu_usbnet_mux_wanted()) { /* M01_USB_MUX */
+			/* Apple USBMux interface 2 has single alternate setting 0 */
 		} else {
 			printf("vayu-usbnet: interface %u setting %u: not here\n", index, value);
 			ep0_stall();
@@ -438,6 +472,18 @@ ep0_setup(void)
 		return;
 	}
 
+	{ /* M01_USB_MUX: Apple vendor EP0 bRequest=0x52 (kVendorRequestSelectExtendedFunction) */
+		uint32_t vlen = 0;
+		int vrc = vayu_usbnet_mux_vendor_req(type, request, value, index, ep0_wlength, answer, &vlen);
+		if (vrc > 0) {
+			ep0_data(answer, vlen);
+			return;
+		}
+		if (vrc == 0) {
+			ep0_status_only();
+			return;
+		}
+	}
 	if (type == 0x21 && request == 0x43) {                  /* CDC SET_ETHERNET_PACKET_FILTER */
 		printf("vayu-usbnet: packet filter %04x\n", value);
 		ep0_status_only();
@@ -484,6 +530,10 @@ ep0_complete(unsigned int phys)
 	}
 	if (ep0_state == EP0_DATA_SENT) {
 		ep0_state = EP0_STATUS_OUT;     /* (the status of a control-IN is an OUT) */
+		if (vayu_usbnet_stable() && ep0_status_pending) {
+			ep0_status_pending = false;
+			ep0_status_out();
+		}
 		return;
 	}
 	if (ep0_state == EP0_STATUS_IN_SENT) {
@@ -506,6 +556,12 @@ ep0_notready(unsigned int phys, uint32_t status)
 	}
 	if (phys == USB_EP_EP0OUT && (status & 3) == 2 && ep0_state == EP0_STATUS_OUT) {
 		ep0_status_out();
+		return;
+	}
+	if (vayu_usbnet_stable() && phys == USB_EP_EP0OUT && (status & 3) == 2 &&
+	    (ep0_state == EP0_DATA_SENT || ep0_state == EP0_DATA_IN)) {
+		/* Core raised STATUS XferNotReady before DATA XferComplete was processed: latch it */
+		ep0_status_pending = true;
 		return;
 	}
 	printf("vayu-usbnet: ep0: not ready %u in state %u\n", status, ep0_state);
@@ -754,30 +810,31 @@ usbnet_data_stop(void)
 	lck_mtx_lock(&usbnet_lock);
 	was_up = data_up;
 	data_up = false;
-	if (in_running) {
+	if (in_running && (!vayu_usbnet_stable() || in_rsc != 0)) {
 		/* (gadget.c:3240: ENDTRANSFER with FORCERM, then the core's moment, gadget.c:3247) */
 		vayu_usbnet_ep_cmd(USB_EP_IN, USB_DEPCMD_ENDTRANSFER | USB_DEPCMD_FORCERM | USB_DEPCMD_CMDIOC |
 		    USB_DEPCMD_PARAM(in_rsc), 0, 0, 0);
-		delay(100);
+		delay(vayu_usbnet_stable() ? 1000 : 100);
 	}
 	in_rsc = 0;
 	in_fill();
 	in_running = false;
 	lck_mtx_unlock(&usbnet_lock);
-	if (out_running) {
+	if (out_running && (!vayu_usbnet_stable() || out_rsc != 0)) {
 		vayu_usbnet_ep_cmd(USB_EP_OUT, USB_DEPCMD_ENDTRANSFER | USB_DEPCMD_FORCERM | USB_DEPCMD_CMDIOC |
 		    USB_DEPCMD_PARAM(out_rsc), 0, 0, 0);
-		delay(100);
+		delay(vayu_usbnet_stable() ? 1000 : 100);
 	}
 	out_rsc = 0;
 	out_running = false;
 	out_next = 0;
-	if (notify_phase != 0) {
+	if (notify_phase != 0 && (!vayu_usbnet_stable() || notify_rsc != 0)) {
 		/* (a notification the host never read keeps its transfer: end it, or the next cannot start) */
 		vayu_usbnet_ep_cmd(USB_EP_NOTIFY, USB_DEPCMD_ENDTRANSFER | USB_DEPCMD_FORCERM | USB_DEPCMD_CMDIOC |
 		    USB_DEPCMD_PARAM(notify_rsc), 0, 0, 0);
-		delay(100);
+		delay(vayu_usbnet_stable() ? 1000 : 100);
 	}
+	notify_rsc = 0;
 	notify_phase = 0;
 	if (was_up) {
 		usbnet_link(false);
@@ -826,15 +883,15 @@ usbnet_ep_halt(unsigned int phys, bool halt)
 {
 	bool handled = false;
 
-	if (!usbnet_recover) {
+	if (!usbnet_recover && !vayu_usbnet_stable()) {
 		vayu_usbnet_ep_cmd(phys, halt ? USB_DEPCMD_SETSTALL : USB_DEPCMD_CLEARSTALL, 0, 0, 0);
 		return;
 	}
 	if (phys == USB_EP_IN) {
-		if (in_running) {
+		if (in_running && (!vayu_usbnet_stable() || in_rsc != 0)) {
 			vayu_usbnet_ep_cmd(USB_EP_IN, USB_DEPCMD_ENDTRANSFER | USB_DEPCMD_FORCERM | USB_DEPCMD_CMDIOC |
 			    USB_DEPCMD_PARAM(in_rsc), 0, 0, 0);
-			delay(100);
+			delay(vayu_usbnet_stable() ? 1000 : 100);
 		}
 		lck_mtx_lock(&usbnet_lock);
 		in_running = false;
@@ -845,21 +902,22 @@ usbnet_ep_halt(unsigned int phys, bool halt)
 		lck_mtx_unlock(&usbnet_lock);
 		handled = true;
 	} else if (phys == USB_EP_OUT) {
-		if (out_running) {
+		if (out_running && (!vayu_usbnet_stable() || out_rsc != 0)) {
 			vayu_usbnet_ep_cmd(USB_EP_OUT, USB_DEPCMD_ENDTRANSFER | USB_DEPCMD_FORCERM | USB_DEPCMD_CMDIOC |
 			    USB_DEPCMD_PARAM(out_rsc), 0, 0, 0);
-			delay(100);
+			delay(vayu_usbnet_stable() ? 1000 : 100);
 		}
 		out_running = false;
 		out_rsc = 0;
 		out_next = 0;
 		handled = true;
 	} else if (phys == USB_EP_NOTIFY) {
-		if (notify_phase != 0) {
+		if (notify_phase != 0 && (!vayu_usbnet_stable() || notify_rsc != 0)) {
 			vayu_usbnet_ep_cmd(USB_EP_NOTIFY, USB_DEPCMD_ENDTRANSFER | USB_DEPCMD_FORCERM | USB_DEPCMD_CMDIOC |
 			    USB_DEPCMD_PARAM(notify_rsc), 0, 0, 0);
-			delay(100);
+			delay(vayu_usbnet_stable() ? 1000 : 100);
 		}
+		notify_rsc = 0;
 		notify_phase = 0;
 		handled = true;
 	}
@@ -892,7 +950,7 @@ usbnet_data_start(void)
 	}
 	/* the bulk endpoints anew (data toggles from DATA0, as after f_ecm's set_alt) */
 	if (!usbnet_configured()) {
-		if (!usbnet_recover) {
+		if (!usbnet_recover && !vayu_usbnet_stable()) {
 			ep0_configured = false;
 			return false;
 		}
@@ -982,7 +1040,8 @@ usbnet_data_abandon(void)
 static bool
 usbnet_data_rewind(void)
 {
-	if (!usbnet_recover || usbnet_suspended || usbnet_ifp == NULL || !ep0_configured || ep0_alt != 1) {
+	if ((!usbnet_recover && !vayu_usbnet_stable()) || usbnet_suspended || usbnet_ifp == NULL || !ep0_configured ||
+	    ep0_alt != 1) {
 		return false;                   /* (no data setting to restart: the next SET_CONFIGURATION has one) */
 	}
 	usbnet_recovery.rewinds++;
@@ -1000,6 +1059,7 @@ usbnet_config_retry(void)
 		return;
 	}
 	usbnet_config_pending = false;
+	(void)vayu_usbnet_mux_configure(true, USB_MAXPACKET); /* M01_USB_MUX_RETRY */
 	printf("vayu-usbnet: the endpoints are on (retried)\n");
 	if (ep0_configured && ep0_alt == 1 && usbnet_ifp != NULL && !data_up) {
 		usbnet_data_rings();
@@ -1335,17 +1395,24 @@ usbnet_ipv4(void)
 	printf("vayu-usbnet: en2 up: %d\n", error);
 	sock_close(so);
 
-	/* the default route through the host (10.11.0.1: the same /24, host part 1) */
+	/* F46_13_EN2_ROUTE_GUARD: opt-in vayu_en2_isolate=1 skips default route via 10.11.0.1 (default 0 -> legacy) */
 	{
-		struct sockaddr_in dst = { .sin_len = sizeof(dst), .sin_family = AF_INET };
-		struct sockaddr_in mask = { .sin_len = sizeof(mask), .sin_family = AF_INET };
-		struct sockaddr_in gateway = { .sin_len = sizeof(gateway), .sin_family = AF_INET };
+		uint32_t en2_iso = 0;
 
-		gateway.sin_addr.s_addr = htonl((ip & 0xffffff00) | 1);
-		error = rtrequest(RTM_ADD, (struct sockaddr *)&dst, (struct sockaddr *)&gateway, (struct sockaddr *)&mask,
-		    RTF_UP | RTF_GATEWAY | RTF_STATIC, NULL);
-		printf("vayu-usbnet: default route via %u.%u.%u.1: %d\n", (ip >> 24) & 0xff, (ip >> 16) & 0xff,
-		    (ip >> 8) & 0xff, error);
+		(void)PE_parse_boot_argn("vayu_en2_isolate", &en2_iso, sizeof(en2_iso));
+		if (vayu_f46_13_en2_should_add_default_route(en2_iso)) {
+			struct sockaddr_in dst = { .sin_len = sizeof(dst), .sin_family = AF_INET };
+			struct sockaddr_in mask = { .sin_len = sizeof(mask), .sin_family = AF_INET };
+			struct sockaddr_in gateway = { .sin_len = sizeof(gateway), .sin_family = AF_INET };
+
+			gateway.sin_addr.s_addr = htonl((ip & 0xffffff00) | 1);
+			error = rtrequest(RTM_ADD, (struct sockaddr *)&dst, (struct sockaddr *)&gateway, (struct sockaddr *)&mask,
+			    RTF_UP | RTF_GATEWAY | RTF_STATIC, NULL);
+			printf("vayu-usbnet: default route via %u.%u.%u.1: %d\n", (ip >> 24) & 0xff, (ip >> 16) & 0xff,
+			    (ip >> 8) & 0xff, error);
+		} else {
+			printf("vayu-usbnet: vayu_en2_isolate=1: no default route via en2 (10.11.0.0/24 stays local)\n");
+		}
 	}
 }
 
@@ -2162,14 +2229,33 @@ vayu_usbnet_ecm_connect(void)
 }
 
 void
-vayu_usbnet_ecm_reset(void)
+vayu_usbnet_ecm_quiesce_soft(void)
 {
 	usbnet_data_stop();
+	ep0_end();
 	ep0_configured = false;
 	usbnet_config_pending = false;
 	ep0_alt = 0;
 	usbnet_suspended = false;
 	usbnet_backoff = 0;
+	ep0_status_pending = false;
+	ep0_length = 0;
+	ep0_wlength = 0;
+	ep0_state = EP0_ARMED;
+	ep0_active = -1;
+}
+
+void
+vayu_usbnet_ecm_reset(void)
+{
+	usbnet_data_stop();
+	vayu_usbnet_mux_reset(); /* M01_USB_MUX: reset */
+	ep0_configured = false;
+	usbnet_config_pending = false;
+	ep0_alt = 0;
+	usbnet_suspended = false;
+	usbnet_backoff = 0;
+	ep0_status_pending = false;
 	/* (a halt the host set does not outlive the reset: gadget.c dwc3_clear_stall_all_ep) */
 	vayu_usbnet_ep_cmd(USB_EP_NOTIFY, USB_DEPCMD_CLEARSTALL, 0, 0, 0);
 	vayu_usbnet_ep_cmd(USB_EP_OUT, USB_DEPCMD_CLEARSTALL, 0, 0, 0);
@@ -2179,7 +2265,7 @@ vayu_usbnet_ecm_reset(void)
 	 * under way is ended first, gadget.c:3360 dwc3_ep0_end_control_data. f15x, with recovery on: ep0 is
 	 * ended and re-armed whatever its state, and no SETSTALL is sent to race the host's next SETUP)
 	 */
-	if (usbnet_recover) {
+	if (usbnet_recover || vayu_usbnet_stable()) {
 		ep0_end();
 		ep0_length = 0;
 		ep0_wlength = 0;
@@ -2194,13 +2280,19 @@ vayu_usbnet_ecm_reset(void)
 void
 vayu_usbnet_ecm_disconnect(void)
 {
-	usbnet_data_abandon();
+	if (vayu_usbnet_stable()) {
+	vayu_usbnet_mux_reset(); /* M01_USB_MUX: disconnect */
+		usbnet_data_stop();
+	} else {
+		usbnet_data_abandon();
+	}
 	ep0_configured = false;
 	usbnet_config_pending = false;
 	ep0_alt = 0;
 	usbnet_suspended = false;
 	usbnet_backoff = 0;
-	if (usbnet_recover) {
+	ep0_status_pending = false;
+	if (usbnet_recover || vayu_usbnet_stable()) {
 		/* (f15x: ended and re-armed whatever the state: the connection's stages went with it) */
 		ep0_end();
 		ep0_length = 0;
@@ -2220,16 +2312,23 @@ vayu_usbnet_ecm_disconnect(void)
 void
 vayu_usbnet_ecm_link(uint32_t state)
 {
-	if (!usbnet_recover) {
+	if (!usbnet_recover && !vayu_usbnet_stable()) {
 		return;
 	}
 	if (state == USBNET_LINK_SUSPEND) {
+		if (vayu_usbnet_stable() && !ep0_configured) {
+			return;         /* Ignore pre-enumeration link state 3 right after RUN_STOP */
+		}
 		if (usbnet_suspended) {
 			return;
 		}
 		usbnet_suspended = true;
 		usbnet_recovery.suspends++;
-		usbnet_data_abandon();  /* (no endpoint command: the core's clocks are gone with the bus) */
+		if (vayu_usbnet_stable()) {
+			usbnet_data_stop();
+		} else {
+			usbnet_data_abandon();  /* (no endpoint command: the core's clocks are gone with the bus) */
+		}
 		printf("vayu-usbnet: the host sleeps: the rings stopped\n");
 		return;
 	}
@@ -2252,7 +2351,7 @@ vayu_usbnet_ecm_tick(void)
 {
 	bool failed = false;
 
-	if (!usbnet_recover) {
+	if (!usbnet_recover && !vayu_usbnet_stable()) {
 		return;                         /* (vayu_usb_recover=0: the loop is the base's, to the millisecond) */
 	}
 	usbnet_ep0_watch();
@@ -2307,8 +2406,14 @@ vayu_usbnet_ecm_ep_event(unsigned int phys, uint32_t event, uint32_t status, uin
 		break;
 	case USB_EP_OUT:
 		out_drain();
-		if (event == USB_DEPEVT_XFERNOTREADY && !out_running && data_up) {
-			usbnet_out_kick();      /* (no transfer runs: start one at the oldest TRB, gadget.c:3098) */
+		if (event == USB_DEPEVT_XFERNOTREADY && data_up) {
+			if (vayu_usbnet_stable() && (status & USB_DEPEVT_STATUS_XFER_ACTIVE) == 0) {
+				out_running = false;
+				out_rsc = 0;
+			}
+			if (!out_running) {
+				usbnet_out_kick();      /* (no transfer runs: start one at the oldest TRB, gadget.c:3098) */
+			}
 		}
 		break;
 	case USB_EP_IN:
@@ -2318,11 +2423,19 @@ vayu_usbnet_ecm_ep_event(unsigned int phys, uint32_t event, uint32_t status, uin
 			/* (only after an ENDTRANSFER, as no TRB carries LST: the transfer is over) */
 			in_running = false;
 			in_rsc = 0;
+		} else if (vayu_usbnet_stable() && event == USB_DEPEVT_XFERNOTREADY &&
+		    (status & USB_DEPEVT_STATUS_XFER_ACTIVE) == 0) {
+			in_running = false;
+			in_rsc = 0;
 		}
 		if (!in_running && in_used != 0 && data_up) {
 			usbnet_in_kick();
 		}
 		lck_mtx_unlock(&usbnet_lock);
+		break;
+	case USB_EP_MUX_OUT: /* M01_USB_MUX */
+	case USB_EP_MUX_IN:
+		vayu_usbnet_mux_ep_event(phys, event, status);
 		break;
 	default:
 		printf("vayu-usbnet: endpoint %u: event %u\n", phys, event);
@@ -2336,6 +2449,7 @@ vayu_usbnet_ecm_counters(void)
 	if (!ep0_configured) {
 		return;
 	}
+	vayu_usbnet_mux_counters(); /* M01_USB_MUX */
 	printf("vayu-usbnet: %llu frames in (%llu bytes), %llu out (%llu bytes), %llu dropped; %llu events\n",
 	    usbnet_count.rx_frames, usbnet_count.rx_bytes, usbnet_count.tx_frames, usbnet_count.tx_bytes,
 	    usbnet_count.drops, vayu_usbnet_events());

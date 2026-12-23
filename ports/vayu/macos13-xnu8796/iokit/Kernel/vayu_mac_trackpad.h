@@ -35,6 +35,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "vayu_mac13_polish_f46_logic.h" /* F46_11_TP_LOGIC_INC */
 
 #ifdef __cplusplus
 extern "C" {
@@ -611,6 +612,17 @@ vmt_tick(struct vmt_state *s, uint64_t now_us, struct vmt_out *out, int out_cap)
 			vmt_emit(out, out_cap, &count, VMT_OUT_SCROLL, 0u, sx, sy, 0u, 0u, VMT_TAG_INERTIA);
 			s->next_inertia_us += VMT_INERTIA_TICK_US;
 		}
+		/* F46_11_TP_LATE_INERTIA_REBASE: never leave next_inertia_us in the past after a stall */
+		if (s->state == VMT_INERTIA) {
+			bool cancel_inertia = false;
+			s->next_inertia_us = vayu_f46_tp_rearm_inertia_deadline(
+			    now_us, s->next_inertia_us, VMT_INERTIA_TICK_US, &cancel_inertia);
+			if (cancel_inertia) {
+				s->vel_x_q8 = 0;
+				s->vel_y_q8 = 0;
+				s->state = VMT_IDLE;
+			}
+		}
 		return count;
 	}
 
@@ -901,8 +913,10 @@ vmt_touch(struct vmt_state *s, uint32_t type, uint32_t finger, uint32_t raw_x, u
 			int32_t cx = (a->x + b->x) / 2;
 			int32_t cy = (a->y + b->y) / 2;
 
-			/* Check pinch first: |dist - d0| >= 18 px */
-			if (vmt_abs32(dd) >= s->cfg.pinch_thresh_px) {
+			/* F46_11_TP_PINCH_DOMINANCE: avoid accidental pinch misfire during parallel 2-finger scroll */
+			int32_t pre_cdist = vmt_dist_px(s->two_cx0, s->two_cy0, cx, cy);
+			if (vayu_f46_tp_two_finger_prefers_pinch(s->two_d0, dd, pre_cdist,
+			    s->cfg.pinch_thresh_px, s->cfg.scroll_thresh_px)) {
 				s->state = VMT_PINCH;
 				s->four_ruined = true;
 				int32_t zdelta = cur_d - s->pinch_last_dist;
@@ -1158,8 +1172,9 @@ vmt_touch(struct vmt_state *s, uint32_t type, uint32_t finger, uint32_t raw_x, u
 				s->vel_accum_x = 0;
 				s->vel_accum_y = 0;
 			}
-			/* Start exponential inertia if velocity is >= 1 px/tick after first decay step */
-			if (vmt_abs32(s->vel_x_q8) >= VMT_Q8_ONE || vmt_abs32(s->vel_y_q8) >= VMT_Q8_ONE) {
+			/* F46_11_TP_INERTIA_PAUSE_GUARD: suppress ghost inertia after >80 ms finger pause */
+			if (vayu_f46_tp_should_launch_inertia(now_us, s->vel_window_us,
+			    s->vel_x_q8, s->vel_y_q8, VMT_Q8_ONE)) {
 				s->state = VMT_INERTIA;
 				s->next_inertia_us = now_us + VMT_INERTIA_TICK_US;
 			} else {

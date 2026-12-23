@@ -1853,17 +1853,24 @@ usbnet_ipv4(void)
 	printf("vayu-usbnet: en2 up: %d\n", error);
 	sock_close(so);
 
-	/* the default route through the host (10.11.0.1: the same /24, host part 1) */
+	/* F46_14_EN2_ISOLATE: opt-in vayu_en2_isolate=1 (default 0) skips default route via 10.11.0.1 */
 	{
-		struct sockaddr_in dst = { .sin_len = sizeof(dst), .sin_family = AF_INET };
-		struct sockaddr_in mask = { .sin_len = sizeof(mask), .sin_family = AF_INET };
-		struct sockaddr_in gateway = { .sin_len = sizeof(gateway), .sin_family = AF_INET };
+		uint32_t en2_isolate = 0;
 
-		gateway.sin_addr.s_addr = htonl((ip & 0xffffff00) | 1);
-		error = rtrequest(RTM_ADD, (struct sockaddr *)&dst, (struct sockaddr *)&gateway, (struct sockaddr *)&mask,
-		    RTF_UP | RTF_GATEWAY | RTF_STATIC, NULL);
-		printf("vayu-usbnet: default route via %u.%u.%u.1: %d\n", (ip >> 24) & 0xff, (ip >> 16) & 0xff,
-		    (ip >> 8) & 0xff, error);
+		(void)PE_parse_boot_argn("vayu_en2_isolate", &en2_isolate, sizeof(en2_isolate));
+		if (en2_isolate == 0) {
+			struct sockaddr_in dst = { .sin_len = sizeof(dst), .sin_family = AF_INET };
+			struct sockaddr_in mask = { .sin_len = sizeof(mask), .sin_family = AF_INET };
+			struct sockaddr_in gateway = { .sin_len = sizeof(gateway), .sin_family = AF_INET };
+
+			gateway.sin_addr.s_addr = htonl((ip & 0xffffff00) | 1);
+			error = rtrequest(RTM_ADD, (struct sockaddr *)&dst, (struct sockaddr *)&gateway, (struct sockaddr *)&mask,
+			    RTF_UP | RTF_GATEWAY | RTF_STATIC, NULL);
+			printf("vayu-usbnet: default route via %u.%u.%u.1: %d\n", (ip >> 24) & 0xff, (ip >> 16) & 0xff,
+			    (ip >> 8) & 0xff, error);
+		} else {
+			printf("vayu-usbnet: vayu_en2_isolate=1: no default route via en2 (10.11.0.0/24 stays local)\n");
+		}
 	}
 }
 

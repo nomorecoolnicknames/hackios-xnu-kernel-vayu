@@ -48,8 +48,15 @@
  * libhakios/libbt reach SpringBoard and bluetoothd.
  */
 #import <objc/runtime.h>
+#include <IOKit/IOKitLib.h>
+#include <mach/mach_time.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
+#include "vayu_i16_f46_15_logic.h" /* F46_15_I16_FIXES */
 
 #define NF_RETRY_SECONDS        86400.0
 #define NF_SKIP_LOGS            8
@@ -129,10 +136,104 @@ nf_skip_restore_service(id self, SEL _cmd, id argument)
 	return nil;
 }
 
+static struct vayu_f46_15_nfcd_gate nf_dl_gate;
+static uint32_t nf_nodl_loop;
+static volatile sig_atomic_t nf_sigterm_seen;
+
+static uint64_t
+nf_now_us(void)
+{
+	static mach_timebase_info_data_t tb;
+	if (tb.denom == 0) {
+		(void)mach_timebase_info(&tb);
+	}
+	uint64_t t = mach_absolute_time();
+	if (tb.denom == 0) {
+		return t / 1000ULL;
+	}
+	return (t * (uint64_t)tb.numer) / ((uint64_t)tb.denom * 1000ULL);
+}
+
+static uint32_t
+nf_bootarg_u32(const char *key)
+{
+	char buf[4096];
+	size_t len = sizeof(buf) - 1;
+	size_t klen = strlen(key);
+	if (sysctlbyname("kern.bootargs", buf, &len, NULL, 0) != 0) {
+		return 0u;
+	}
+	buf[len] = '\0';
+	const char *p = buf;
+	while ((p = strstr(p, key)) != NULL) {
+		if (p != buf && p[-1] != ' ' && p[-1] != '\t') {
+			p += klen;
+			continue;
+		}
+		if (p[klen] == '=') {
+			return (uint32_t)strtoul(p + klen + 1, NULL, 0);
+		}
+		p += klen;
+	}
+	return 0u;
+}
+
+static void
+nf_on_sigterm(int sig)
+{
+	(void)sig;
+	nf_sigterm_seen = 1;
+}
+
+static kern_return_t
+nf_interpose_ioconnect_scalar(mach_port_t connection, uint32_t selector,
+    const uint64_t *input, uint32_t inputCnt, uint64_t *output, uint32_t *outputCnt)
+{
+	kern_return_t kr = IOConnectCallScalarMethod(connection, selector, input, inputCnt, output, outputCnt);
+	if (nf_nodl_loop != 0u && selector == 1u && input != NULL && inputCnt >= 1u &&
+	    input[0] != 0ULL && kr == kIOReturnNotPermitted) {
+		vayu_f46_15_nfcd_note_dl_refused(&nf_dl_gate, nf_now_us());
+	}
+	return kr;
+}
+
+static void
+nf_interpose_exit(int status)
+{
+	if (vayu_f46_15_nfcd_should_park_exit(&nf_dl_gate, status, nf_now_us(), nf_nodl_loop)) {
+		fprintf(stderr, "libnfcrestore: vayu_nfc_nodl_loop=%u: parking nfcd after SetDownloadRequest(1) refusal "
+		    "(preventing 10s launchd exit(%d) crash-loop; SIGTERM exits cleanly)\n",
+		    nf_nodl_loop, status);
+		fflush(stderr);
+		signal(SIGTERM, nf_on_sigterm);
+		signal(SIGINT, nf_on_sigterm);
+		while (!nf_sigterm_seen) {
+			sleep(3600);
+		}
+		_exit(0);
+	}
+	exit(status);
+}
+
+__attribute__((used, section("__DATA,__interpose")))
+static const struct {
+	const void *replacement;
+	const void *replacee;
+} nf_f46_15_interpose[] = {
+	{ (const void *)nf_interpose_ioconnect_scalar, (const void *)IOConnectCallScalarMethod },
+	{ (const void *)nf_interpose_exit, (const void *)exit },
+};
+
 __attribute__((constructor))
 static void
 nf_restore_shim_init(void)
 {
+	vayu_f46_15_nfcd_gate_init(&nf_dl_gate);
+	nf_nodl_loop = nf_bootarg_u32("vayu_nfc_nodl_loop");
+	if (nf_nodl_loop != 0u) {
+		fprintf(stderr, "libnfcrestore: f46-15: vayu_nfc_nodl_loop=%u active (park on DL refusal exit)\n",
+		    nf_nodl_loop);
+	}
 	nf_replace("NFDriverWrapper", "_attemptNFCCRecovery", (IMP)nf_skip_attempt,
 	    "no restore attempt");
 	nf_replace("NFDriverWrapper", "nextRetryTime", (IMP)nf_slow_retry,

@@ -1322,7 +1322,9 @@ VayuTouchPointerStart(void)
 	IOLog("VayuTouchPointer: %s, %s mode, %ux%u panel turned %u, slop %d px, drag %d px, long press %u ms, "
 	    "scroll %d %s, gestures %s; buttons %s, power %s, keyboard %s\n",
 	    gVayuPointer != NULL ? "started" : "FAILED",
-	    config.relative ? "trackpad" : "absolute", config.panel_w, config.panel_h, rot, config.slop_px,
+	    /* F46_11_VTP_BANNER_MODE: report virtual-trackpad accurately when vayu_mac_trackpad=1 */
+	    vayu_f46_tp_banner_mode_str(gVayuPointer != NULL && gVayuTouchMode != 0 && !config.relative,
+	        gVayuTouchMode != 0, config.relative), config.panel_w, config.panel_h, rot, config.slop_px,
 	    config.drag_px, long_ms, scroll, gVayuScrollPx ? "px/report (pixels, not lines)" : "px/line",
 	    config.gestures ? "on" : "off",
 	    gVayuButtons != NULL ? "started" : "FAILED",

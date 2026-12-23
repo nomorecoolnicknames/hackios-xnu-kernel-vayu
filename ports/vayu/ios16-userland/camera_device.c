@@ -121,6 +121,7 @@ static const struct vayu_cam_05x_f41_cfg *vayu_f41_cfg_get(void);
 static struct stream *vayu_f41_route_still_stream(struct stream *s);
 #include "hakios.torch.h"
 #include "cam_flash_f43_logic.h" /* f43_01_camdev_hdr */
+#include "vayu_cam_05x_f46_logic.h" /* f46_09_camdev_hdr */
 
 extern void hakios_crumb(const char *what) __attribute__((weak));
 static inline void
@@ -4079,6 +4080,36 @@ stream_set_property_05x(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 	float z = 1.0f;
 	OSStatus rc;
 
+	if (boot_arg("vayu_cam_05x=1") && vayu_dualwide_session &&
+	    (boot_arg("vayu_cam_05x_f46=1") || boot_arg("vayu_cam_05x_f42=1")) &&
+	    !boot_arg("vayu_cam_05x_f46=0") &&
+	    key_is(key, "ZoomFactor") && value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) { /* f46_09_zoom_switch_195 */
+		CFNumberGetValue((CFNumberRef)value, kCFNumberFloatType, &z);
+		struct vayu_f46_sensor_switch sw = vayu_f46_map_logical_zoom((double)z, VAYU_F46_MAX_ZOOM_PHOTO);
+		bool rear_run = false;
+		int prev_sensor;
+		CMBaseObjectRef target_obj = NULL, old_obj = NULL;
+		pthread_mutex_lock(&switch_lock);
+		rear_run = vayu_rear_running_locked();
+		prev_sensor = vayu_desired_sensor;
+		vayu_desired_sensor = (int)sw.hw_sensor_id;
+		vayu_05x_f40.dualwide_session = vayu_dualwide_session;
+		vayu_05x_f40.desired_sensor = (int)sw.hw_sensor_id;
+		vayu_f41_dw.dualwide_session = vayu_dualwide_session;
+		vayu_f41_dw.active_sensor = (int)sw.hw_sensor_id;
+		target_obj = vayu_find_stream_locked((int)sw.hw_sensor_id);
+		old_obj = vayu_find_stream_locked(sw.hw_sensor_id == VAYU_F46_HW_IMX582 ? (int)VAYU_F46_HW_OV8856 : (int)VAYU_F46_HW_IMX582);
+		pthread_mutex_unlock(&switch_lock);
+		if (prev_sensor != (int)sw.hw_sensor_id) {
+			say("vayu_cam_05x_f46: DualWide ZoomFactor %.3f (disp %.2fx) -> sensor %u (role=%u dig=%.2fx rear=%d)",
+			    z, sw.display_zoom, sw.hw_sensor_id, sw.role_index, (double)sw.digital_zoom, rear_run ? 1 : 0);
+			vayu_select_sensor((int)sw.hw_sensor_id, rear_run);
+			if (old_obj != NULL && old_obj != target_obj) {
+				(void)vayu_apply_zoom_to_stream(old_obj, 1.0f);
+			}
+		}
+		return vayu_apply_zoom_to_stream(target_obj != NULL ? target_obj : o, sw.digital_zoom);
+	}
 	if (boot_arg("vayu_cam_05x=1") && vayu_dualwide_session && vayu_05x_f40_harden_on() &&
 	    key_is(key, "ZoomFactor") && value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
 		float dig = 1.0f;
@@ -4117,7 +4148,7 @@ stream_set_property_05x(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 	    CFGetTypeID(value) == CFNumberGetTypeID()) {
 		CFNumberGetValue((CFNumberRef)value, kCFNumberFloatType, &z);
 		if (s->camera->sensor == 1 || s->camera->sensor == 3) {
-			int target = z < 1.5f ? 3 : 1;
+			int target = (int)vayu_f46_map_logical_zoom((double)z, VAYU_F46_MAX_ZOOM_PHOTO).hw_sensor_id; /* f46_09_legacy_thresh */
 			if (target != vayu_desired_sensor) {
 				say("vayu_cam_05x: DualWide ZoomFactor %.3f -> sensor %d", z, target);
 				vayu_select_sensor(target, vayu_rear_running());
@@ -4589,10 +4620,13 @@ device_request_streams(CMBaseObjectRef o, CFArrayRef streams, CFDictionaryRef op
 				if (sid == 3) has_s3 = true;
 			}
 		}
-		if (boot_arg("vayu_cam_05x=1")) {
+		if (boot_arg("vayu_cam_05x=1")) { /* f46_09_launch_1x */
+			bool was_dw = vayu_dualwide_session;
 			vayu_dualwide_session = (has_s1 && has_s3);
 			if (vayu_dualwide_session) {
-				if (vayu_desired_sensor != 1 && vayu_desired_sensor != 3) vayu_desired_sensor = 1;
+				if (!was_dw || (vayu_desired_sensor != (int)VAYU_F46_HW_IMX582 && vayu_desired_sensor != (int)VAYU_F46_HW_OV8856)) {
+					vayu_desired_sensor = (int)vayu_f46_launch_default().hw_sensor_id;
+				}
 				say("vayu_cam_05x: RequestStreams DualWide session (active sensor %d)", vayu_desired_sensor);
 			} else if (has_s3 && !has_s1) {
 				vayu_desired_sensor = 3;
