@@ -159,6 +159,9 @@
 /* F46_08_VENUS_M2_INCLUDE */
 #include <sys/vayu_venus_m2_f46_logic.h>
 static uint32_t g_vpu5_m2;
+/* F47_01_VENUS_RECON_INCLUDE */
+#include <sys/vayu_venus_f47_recon_logic.h>
+static struct vayu_venus_f47_cfg g_f47_cfg;
 #include <sys/vayu_venus_pwr.h>
 #include <vm/memory_types.h>
 #include <vm/vm_kern.h>
@@ -672,6 +675,14 @@ gdsc_mmcc_handshake(struct venus_gdsc *g)
 	bool acked = false;
 
 	if ((g_gdsc_mask & g->mask) == 0 || g->ctrl == 0) {
+		return true;
+	}
+	/* F47_01_MVS0_SW_HANDSHAKE: keep mvs0 GDSC SW-powered (PWR_ON=1, no HW_CONTROL collapse) */
+	if (g_f47_cfg.mvs0_sw && index == 1u) {
+		say("vayu-venus: 1: %s MMCC/HW_CONTROL skipped (vayu_venus_mvs0_sw=1: keeping SW PWR_ON, "
+		    "gdscr %#x, mmcc status %#x ctrl %#x)\n", g->name,
+		    rd(videoc_va + g->offset), rd(venus_va + WRAPPER_BASE + g->status),
+		    rd(venus_va + WRAPPER_BASE + g->ctrl));
 		return true;
 	}
 	g_wrapper_old[index] = rd(venus_va + WRAPPER_BASE + g->ctrl);
@@ -2271,6 +2282,150 @@ show_sfr(void)
 	say("vayu-venus: 1: SFR: \"%s\"\n", text);
 }
 
+/* F47_01_DBGQ_AND_TIMEOUT_DIAG: drain HFI debug queue (queue 2) + full HW/queue/NoC timeout dump */
+static uint32_t
+hfi_read_dbg(void *packet, uint32_t max)
+{
+	volatile uint32_t *qhdr;
+	uint32_t base = queue_data_off(VAYU_HFI_QUEUE_DBG);
+	uint32_t *to = packet;
+	uint32_t rd_idx, wr_idx, qsize, dwords, first;
+
+	if (!g_queues_ready || !table_for_cpu()) {
+		return 0u;
+	}
+	__asm__ volatile ("dmb sy" : : : "memory");
+	qhdr = shared32(queue_header_off(VAYU_HFI_QUEUE_DBG));
+	rd_idx = qhdr[12];
+	wr_idx = qhdr[13];
+	qsize = qhdr[3];
+	if (rd_idx == wr_idx || qsize == 0u ||
+	    !vayu_hfi_ring_index_ok(qsize, rd_idx) || !vayu_hfi_ring_index_ok(qsize, wr_idx)) {
+		return 0u;
+	}
+	if (!shared_for_cpu(base + (rd_idx << 2), sizeof(uint32_t))) {
+		return 0u;
+	}
+	__asm__ volatile ("dmb sy" : : : "memory");
+	dwords = shared32(base + (rd_idx << 2))[0] >> 2;
+	if (dwords < 2u || dwords > VAYU_HFI_MESSAGE_MAX / 4u || dwords > max / 4u) {
+		qhdr[12] = wr_idx;
+		(void)table_for_device();
+		return 0u;
+	}
+	first = qsize - rd_idx;
+	if (first > dwords) {
+		first = dwords;
+	}
+	if (!shared_for_cpu(base + (rd_idx << 2), (uint64_t)first << 2) ||
+	    (dwords > first && !shared_for_cpu(base, (uint64_t)(dwords - first) << 2))) {
+		return 0u;
+	}
+	__asm__ volatile ("dmb sy" : : : "memory");
+	for (uint32_t i = 0u; i < first; i++) {
+		to[i] = shared32(base + ((rd_idx + i) << 2))[0];
+	}
+	for (uint32_t i = first; i < dwords; i++) {
+		to[i] = shared32(base + ((i - first) << 2))[0];
+	}
+	__asm__ volatile ("dmb sy" : : : "memory");
+	qhdr[12] = vayu_hfi_ring_advance(qsize, rd_idx, dwords);
+	__asm__ volatile ("dmb sy" : : : "memory");
+	(void)table_for_device();
+	return dwords << 2;
+}
+
+static uint32_t
+hfi_drain_dbgq(void)
+{
+	static uint32_t dbg_pkt[256];
+	uint32_t count = 0u, size;
+
+	while (count < 16u && (size = hfi_read_dbg(dbg_pkt, sizeof(dbg_pkt))) != 0u) {
+		struct vayu_hfi_f47_debug_msg dm;
+
+		count++;
+		if (vayu_hfi_f47_parse_debug_msg(dbg_pkt, size, &dm)) {
+			char text[200];
+
+			printable(text, sizeof(text),
+			    ((const uint8_t *)dbg_pkt) + dm.text_offset, dm.text_len);
+			say("vayu-venus: 2: FW_DBG[%u] type=%#x: \"%s\"\n", count, dm.msg_type, text);
+		} else if (size >= 8u) {
+			say("vayu-venus: 2: FW_DBG[%u] hdr=%#x size=%u\n", count, dbg_pkt[1], size);
+		}
+	}
+	return count;
+}
+
+static struct vayu_hfi_f47_frame_tracker g_f47_tr;
+
+static void
+venus_f47_dump_timeout_diag(const char *stage, uint32_t sid)
+{
+	struct vayu_hfi_f47_timeout_snap s;
+	uint32_t dbg_n, cause;
+
+	memset(&s, 0, sizeof(s));
+	dbg_n = hfi_drain_dbgq();
+	show_sfr();
+	if (g_queues_ready && table_for_cpu()) {
+		volatile uint32_t *q0 = shared32(queue_header_off(VAYU_HFI_QUEUE_CMD));
+		volatile uint32_t *q1 = shared32(queue_header_off(VAYU_HFI_QUEUE_MSG));
+		volatile uint32_t *q2 = shared32(queue_header_off(VAYU_HFI_QUEUE_DBG));
+
+		s.cmdq_rd = q0[12];
+		s.cmdq_wr = q0[13];
+		s.msgq_rd = q1[12];
+		s.msgq_wr = q1[13];
+		s.dbgq_rd = q2[12];
+		s.dbgq_wr = q2[13];
+	}
+	if (videoc_va != 0) {
+		s.gdscr_mvsc = rd(videoc_va + 0x814);
+		s.gdscr_mvs0 = rd(videoc_va + 0x874);
+	}
+	if (venus_va != 0) {
+		uint32_t gdscr_mvs1 = videoc_va != 0 ? rd(videoc_va + 0x8b4) : 0u;
+
+		s.ctrl_status = rd(venus_va + CPU_CS_BASE + CPU_CS_SCIACMDARG0);
+		s.cpu_status = rd(venus_va + WRAPPER_BASE + WRAPPER_CPU_STATUS);
+		s.intr_status = rd(venus_va + WRAPPER_BASE + WRAPPER_INTR_STATUS);
+		s.mmcc0_status = rd(venus_va + WRAPPER_BASE + WRAPPER_VCODEC0_STATUS);
+		s.mmcc0_ctrl = rd(venus_va + WRAPPER_BASE + WRAPPER_VCODEC0_CTRL);
+		/* Only probe Video NoC registers when their owning GDSC reports PWR_ON (bit 31) to avoid SError! */
+		if ((s.gdscr_mvs0 & 0x80000000u) != 0u) {
+			s.vcodec0_noc_vld = rd(venus_va + VAYU_HFI_F47_VCODEC0_NOC_BASE +
+			    VAYU_HFI_F47_NOC_ERRVLD_LOW);
+		}
+		if ((gdscr_mvs1 & 0x80000000u) != 0u) {
+			s.cvp_noc_vld = rd(venus_va + VAYU_HFI_F47_CVP_NOC_BASE +
+			    VAYU_HFI_F47_NOC_ERRVLD_LOW);
+		}
+	}
+	s.ebd_seen = g_f47_tr.ebd_seen;
+	s.ebd_error = g_f47_tr.ebd_error;
+	cause = vayu_hfi_f47_classify_timeout(&s);
+	say("vayu-venus: 2: F47 TIMEOUT_DIAG[%s] sid=%#x cause=%s cmdq=%u/%u msgq=%u/%u dbgq=%u/%u "
+	    "dbg_drained=%u ctrl=%#x cpu=%#x intr=%#x mvsc=%#x mvs0=%#x mmcc0=%#x/%#x "
+	    "noc0=%#x noc_cvp=%#x rx=%u drop=%u last_hdr=%#x ebd=%u/%#x\n",
+	    stage, sid, vayu_hfi_f47_timeout_cause_name(cause),
+	    s.cmdq_rd, s.cmdq_wr, s.msgq_rd, s.msgq_wr, s.dbgq_rd, s.dbgq_wr, dbg_n,
+	    s.ctrl_status, s.cpu_status, s.intr_status, s.gdscr_mvsc, s.gdscr_mvs0,
+	    s.mmcc0_status, s.mmcc0_ctrl, s.vcodec0_noc_vld, s.cvp_noc_vld,
+	    g_f47_tr.rx_packets, g_f47_tr.dropped_packets, g_f47_tr.last_msg_hdr,
+	    s.ebd_seen ? 1u : 0u, s.ebd_error);
+	if (venus_va != 0 && s.vcodec0_noc_vld != 0u && s.vcodec0_noc_vld != 0xffffffffu) {
+		say("vayu-venus: 2: F47 VCODEC0_NOC errlog0=%#x/%#x errlog1=%#x/%#x errlog2=%#x/%#x\n",
+		    rd(venus_va + VAYU_HFI_F47_VCODEC0_NOC_BASE + VAYU_HFI_F47_NOC_ERRLOG0_LOW),
+		    rd(venus_va + VAYU_HFI_F47_VCODEC0_NOC_BASE + VAYU_HFI_F47_NOC_ERRLOG0_HIGH),
+		    rd(venus_va + VAYU_HFI_F47_VCODEC0_NOC_BASE + VAYU_HFI_F47_NOC_ERRLOG1_LOW),
+		    rd(venus_va + VAYU_HFI_F47_VCODEC0_NOC_BASE + VAYU_HFI_F47_NOC_ERRLOG1_HIGH),
+		    rd(venus_va + VAYU_HFI_F47_VCODEC0_NOC_BASE + VAYU_HFI_F47_NOC_ERRLOG2_LOW),
+		    rd(venus_va + VAYU_HFI_F47_VCODEC0_NOC_BASE + VAYU_HFI_F47_NOC_ERRLOG2_HIGH));
+	}
+}
+
 static bool
 hfi_exchange(void)
 {
@@ -2409,7 +2564,8 @@ hfi_exchange(void)
 #define HFI_SESSION_ID          0x5e551001u
 #define VENUS_INPUT_MAX         8u
 #define VENUS_OUTPUT_MAX        8u
-#define VENUS_INTERNAL_MAX      5u
+/* F47_01_INTERNAL_MAX_6: 5 scratch/persist + optional type 9 RECON slot */
+#define VENUS_INTERNAL_MAX      6u
 #define VENUS_INTERNAL_COUNT_MAX 8u
 
 struct venus_buffer {
@@ -2474,23 +2630,37 @@ hfi_wait(uint32_t want, uint32_t timeout_ms, uint32_t *got_size)
 				}
 				continue;
 			}
+			/* F47_01_HFI_WAIT_EBD_AND_RX_TRACK */
 			if (type == VAYU_HFI_MSG_SESSION_EMPTY_BUFFER) {
-				uint32_t session = 0, error = 0, filled = 0, buffer = 0;
+				struct vayu_hfi_f47_ebd_info ebd;
 
-				if (vayu_hfi_session_empty_done(p, size, &session, &error, &filled, &buffer)) {
-					say("vayu-venus: 2: HFI: EMPTY_BUFFER done: session %#x, error %u, filled_len %u, buffer %#x\n",
-					    session, error, filled, buffer);
+				if (vayu_hfi_f47_parse_ebd(p, size, &ebd)) {
+					bool ebd_err = vayu_hfi_f47_tracker_on_ebd(&g_f47_tr, &ebd);
+
+					say("vayu-venus: 2: HFI: EMPTY_BUFFER done: session %#x, err %#x(%s), "
+					    "filled %u, tag %u, buffer %#x\n",
+					    ebd.session_id, ebd.error_type,
+					    vayu_hfi_vpu5_err_name(ebd.error_type),
+					    ebd.filled_len, ebd.input_tag, ebd.packet_buffer);
+					if (ebd_err) {
+						vayu_hfi_vpu5_record_msg_error(&g_hfi_diag, g_hfi_diag.stage,
+						    type, size, ebd.session_id, ebd.error_type);
+						return false;
+					}
 				}
 				continue;
 			}
+			g_f47_tr.rx_packets++;
+			g_f47_tr.last_msg_hdr = type;
 			if (type == want) {
 				if (got_size != NULL) {
 					*got_size = size;
 				}
 				return true;
 			}
-			say("vayu-venus: 2: HFI: while waiting for %#x: message %#x, %u bytes (dropped)\n",
-			    want, type, size);
+			g_f47_tr.dropped_packets++;
+			say("vayu-venus: 2: HFI: while waiting for %#x: message %#x, %u bytes w2=%#x w3=%#x (dropped)\n",
+			    want, type, size, size >= 12u ? p[2] : 0u, size >= 16u ? p[3] : 0u);
 		}
 		if (g_hfi_fatal) {
 			return false;
@@ -2657,12 +2827,28 @@ venus_session_properties(void)
 	           pframes, 0u)) &&
 	       hfi_property("sequence header with frame", VAYU_HFI_VPU5_PROP_CONFIG_VENC_SYNC_SEQ_HDR,
 	           vayu_hfi_vpu5_session_sync_hdr((uint32_t *)g_packet, packet_words, g_session, 1u)) &&
-	       hfi_property("work route 2", VAYU_HFI_VPU5_PROP_PARAM_WORK_ROUTE,
+	       /* F47_01_SESSION_PROPS_VPU5 */
+	       hfi_property("work route", VAYU_HFI_VPU5_PROP_PARAM_WORK_ROUTE,
 	           vayu_hfi_vpu5_session_work_route((uint32_t *)g_packet, packet_words, g_session,
-	           VAYU_HFI_VPU5_WORK_ROUTE_2)) &&
-	       hfi_property("work mode 2", VAYU_HFI_VPU5_PROP_PARAM_WORK_MODE,
+	           g_f47_cfg.work_route != 0u ? g_f47_cfg.work_route : VAYU_HFI_VPU5_WORK_ROUTE_2)) &&
+	       hfi_property("work mode", VAYU_HFI_VPU5_PROP_PARAM_WORK_MODE,
 	           vayu_hfi_vpu5_session_work_mode((uint32_t *)g_packet, packet_words, g_session,
-	           VAYU_HFI_VPU5_WORK_MODE_2));
+	           g_f47_cfg.work_mode != 0u ? g_f47_cfg.work_mode : VAYU_HFI_VPU5_WORK_MODE_2)) &&
+	       (!g_f47_cfg.low_latency ||
+	           hfi_property("venc low_latency", VAYU_HFI_F47_PROP_PARAM_VENC_LOW_LATENCY,
+	               vayu_hfi_f47_build_venc_low_latency((uint32_t *)g_packet, packet_words, g_session, true))) &&
+	       (!g_f47_cfg.core_usage || (
+	           hfi_property("vpe rotation", VAYU_HFI_F47_PROP_PARAM_VPE_ROTATION,
+	               vayu_hfi_f47_build_vpe_rotation((uint32_t *)g_packet, packet_words, g_session,
+	               VAYU_HFI_F47_ROTATE_NONE, VAYU_HFI_F47_FLIP_NONE)) &&
+	           hfi_property("operating rate", VAYU_HFI_F47_PROP_CONFIG_OPERATING_RATE,
+	               vayu_hfi_f47_build_operating_rate((uint32_t *)g_packet, packet_words, g_session, g_fps)) &&
+	           hfi_property("venc perf_mode", VAYU_HFI_F47_PROP_CONFIG_VENC_PERF_MODE,
+	               vayu_hfi_f47_build_venc_perf_mode((uint32_t *)g_packet, packet_words, g_session,
+	               VAYU_HFI_F47_PERFMODE_MAX_QUALITY)) &&
+	           hfi_property("videocores usage", VAYU_HFI_F47_PROP_CONFIG_VIDEOCORES_USAGE,
+	               vayu_hfi_f47_build_videocores_usage((uint32_t *)g_packet, packet_words, g_session,
+	               VAYU_HFI_F47_CORE_ID_1))));
 }
 
 /*
@@ -2769,8 +2955,10 @@ venus_input_and_output(const struct vayu_hfi_buffer_requirement *req)
 	in_size = venus_align_up(in_size, in_req.alignment);
 	out_size = out_req.size < 0x100000u ? 0x100000u : out_req.size;
 	out_size = venus_align_up(out_size, out_req.alignment);
+	/* F47_01_OUT_FTB_MIN */
 	in_count = vayu_hfi_vpu5_port_buf_count(&in_req, 2u, VENUS_INPUT_MAX, &in_min_host);
-	out_count = vayu_hfi_vpu5_port_buf_count(&out_req, 2u, VENUS_OUTPUT_MAX, &out_min_host);
+	out_count = vayu_hfi_vpu5_port_buf_count(&out_req,
+	    g_f47_cfg.out_ftb_min >= 2u ? g_f47_cfg.out_ftb_min : 2u, VENUS_OUTPUT_MAX, &out_min_host);
 
 	for (g_input_n = 0; g_input_n < in_count; g_input_n++) {
 		if (!pool_take(in_size, in_req.alignment,
@@ -2832,46 +3020,67 @@ venus_input_and_output(const struct vayu_hfi_buffer_requirement *req)
 	}
 	say("vayu-venus: 2: HFI: %u output buffers of %u bytes at %#x (dynamic=%u)\n", g_output_n, out_size,
 	    g_output[0].iova, g_vpu5_m2);
+	/* F47_01_TRACKER_AND_RECON_BUFFERS */
+	{
+		uint32_t in_iovas[VENUS_INPUT_MAX], out_iovas[VENUS_OUTPUT_MAX];
+
+		for (uint32_t i = 0u; i < g_input_n && i < VENUS_INPUT_MAX; i++) {
+			in_iovas[i] = g_input[i].iova;
+		}
+		for (uint32_t i = 0u; i < g_output_n && i < VENUS_OUTPUT_MAX; i++) {
+			out_iovas[i] = g_output[i].iova;
+		}
+		vayu_hfi_f47_tracker_init(&g_f47_tr, in_iovas, g_input_n, out_iovas, g_output_n);
+	}
 	return true;
 }
 
-/* The firmware's own scratch/persistent buffers: one SET_BUFFERS per buffer, as vayu-r-oss does. */
+/*
+ * Firmware internal buffers: types {6,7,8,4,5} always via SET_BUFFERS (one per buffer).
+ * Type 9 (HFI_BUFFER_COMMON_INTERNAL_RECON) is host-only stats metadata in vayu-r-oss
+ * (msm_comm_set_recon_buffers() never sends SET_BUFFERS), so it is logged & skipped by
+ * default unless opt-in vayu_venus_recon_setbuf=1 is explicitly set for A/B testing.
+ */
 static bool
 venus_internal_buffers(const struct vayu_hfi_buffer_requirement *req)
 {
 	static const uint32_t types[VENUS_INTERNAL_MAX] = {
 		VAYU_HFI_BUFFER_INTERNAL_SCRATCH, VAYU_HFI_BUFFER_INTERNAL_SCRATCH_1,
 		VAYU_HFI_BUFFER_INTERNAL_SCRATCH_2, VAYU_HFI_BUFFER_INTERNAL_PERSIST,
-		VAYU_HFI_BUFFER_INTERNAL_PERSIST_1,
+		VAYU_HFI_BUFFER_INTERNAL_PERSIST_1, VAYU_HFI_F47_BUF_INTERNAL_RECON,
 	};
 
 	g_hfi_diag.stage = VAYU_HFI_STAGE_SET_INTERNAL_BUFS;
 	g_internal_n = 0;
+	if (req[VAYU_HFI_F47_BUF_INTERNAL_RECON].size != 0u) {
+		say("vayu-venus: 2: HFI: recon type 9: size %u, min %u, actual %u (%s)\n",
+		    req[VAYU_HFI_F47_BUF_INTERNAL_RECON].size,
+		    req[VAYU_HFI_F47_BUF_INTERNAL_RECON].hold_count,
+		    req[VAYU_HFI_F47_BUF_INTERNAL_RECON].count_actual,
+		    g_f47_cfg.recon_setbuf ? "vayu_venus_recon_setbuf=1: sending SET_BUFFERS" :
+		    "host stats metadata per vayu-r-oss: SET_BUFFERS skipped");
+	}
 	for (uint32_t t = 0; t < VENUS_INTERNAL_MAX; t++) {
 		struct venus_internal_set *set = &g_internal[g_internal_n];
 		uint32_t type = types[t];
-		struct vayu_hfi_vpu5_buf_req v5;
+		uint32_t req_size = req[type].size;
+		uint32_t req_min = req[type].hold_count;
+		uint32_t req_actual = req[type].count_actual;
+		uint32_t req_align = req[type].alignment;
 		uint32_t count, alloc_sz;
 
-		v5.type = type;
-		v5.size = req[type].size;
-		v5.region_size = req[type].region_size;
-		v5.count_min = req[type].hold_count;
-		v5.count_min_host = req[type].count_min;
-		v5.count_actual = req[type].count_actual;
-		v5.contiguous = req[type].contiguous;
-		v5.alignment = req[type].alignment;
-		count = vayu_hfi_vpu5_internal_buf_count(&v5, VENUS_INTERNAL_COUNT_MAX);
-		if (v5.size == 0u || count == 0u) {
+		count = vayu_hfi_f47_plan_internal_count(type, req_size, req_min, req_actual,
+		    VENUS_INTERNAL_COUNT_MAX, g_f47_cfg.recon_setbuf);
+		if (req_size == 0u || count == 0u) {
 			continue;
 		}
-		alloc_sz = venus_align_up(v5.size, v5.alignment);
+		alloc_sz = venus_align_up(req_size, req_align);
 		set->type = type;
 		set->count = 0;
 		for (uint32_t i = 0; i < count; i++) {
 			uint32_t address;
 
-			if (!pool_take(alloc_sz, v5.alignment, &address,
+			if (!pool_take(alloc_sz, req_align, &address,
 			    &set->buffer[i].kva)) {
 				return false;
 			}
@@ -2879,14 +3088,15 @@ venus_internal_buffers(const struct vayu_hfi_buffer_requirement *req)
 			set->buffer[i].bytes = alloc_sz;
 			set->buffer[i].type = type;
 			if (!hfi_command("SET_BUFFERS internal",
-			    vayu_hfi_vpu5_session_set_internal_buffer((uint32_t *)g_packet,
-			    sizeof(g_packet) / 4u, g_session, type, v5.size, address), true)) {
+			    vayu_hfi_f47_build_set_internal_buffer((uint32_t *)g_packet,
+			    sizeof(g_packet) / 4u, g_session, type, req_size, address,
+			    g_f47_cfg.recon_setbuf), true)) {
 				return false;
 			}
 			set->count++;
 		}
 		say("vayu-venus: 2: HFI: %u internal buffers of type %u, %u bytes each (alloc %u)\n",
-		    set->count, type, v5.size, alloc_sz);
+		    set->count, type, req_size, alloc_sz);
 		g_internal_n++;
 	}
 	return true;
@@ -3088,23 +3298,44 @@ venus_encode_frame(void)
 	uint8_t *bits;
 	char line[3 * 64 + 1], nals[64];
 
+	/* F47_01_M2_ENCODE_DIAG */
+	vayu_hfi_f47_tracker_begin_frame(&g_f47_tr);
 	for (uint32_t i = 0; i < g_output_n; i++) {
+		struct vayu_hfi_f47_ftb_params fp;
+
+		memset(&fp, 0, sizeof(fp));
+		fp.session_id = g_session;
+		fp.output_buffer_type = VAYU_HFI_F47_BUF_OUTPUT;
+		fp.alloc_len = g_output[i].bytes;
+		fp.output_tag = i;
+		fp.packet_buffer = g_output[i].iova;
 		if (!hfi_command("FILL_BUFFER",
-		    vayu_hfi_session_fill_buffer((uint32_t *)g_packet, sizeof(g_packet) / 4, g_session,
-		    0, g_output[i].iova, g_output[i].bytes, i), true)) {
+		    vayu_hfi_f47_build_ftb((uint32_t *)g_packet, sizeof(g_packet) / 4u, &fp), true)) {
 			return false;
 		}
+		vayu_hfi_f47_tracker_mark_ftb_sent(&g_f47_tr, i);
 	}
 	say("vayu-venus: 2: HFI: %u FILL_BUFFER commands; the output buffers are the firmware's\n", g_output_n);
 	venus_fill_gradient(&g_input[0], frame);
-	if (!hfi_command("EMPTY_BUFFER",
-	    vayu_hfi_session_empty_buffer((uint32_t *)g_packet, sizeof(g_packet) / 4, g_session,
-	    g_input[0].iova, g_input[0].bytes, frame, 0), true)) {
-		return false;
+	{
+		struct vayu_hfi_f47_etb_params ep;
+
+		memset(&ep, 0, sizeof(ep));
+		ep.session_id = g_session;
+		ep.alloc_len = g_input[0].bytes;
+		ep.filled_len = frame;
+		ep.input_tag = 0u;
+		ep.packet_buffer = g_input[0].iova;
+		if (!hfi_command("EMPTY_BUFFER",
+		    vayu_hfi_f47_build_etb_uncompressed((uint32_t *)g_packet, sizeof(g_packet) / 4u, &ep),
+		    true)) {
+			return false;
+		}
 	}
 	say("vayu-venus: 2: HFI: EMPTY_BUFFER: %u bytes of NV12 at %#x, %ux%u, %u fps, %u bit/s\n",
 	    frame, g_input[0].iova, g_width, g_height, g_fps, g_bitrate);
 	if (!hfi_wait(HFI_MSG_SESSION_FILL_BUFFER, g_frame_ms, &size)) {
+		venus_f47_dump_timeout_diag("M2_FBD", g_session);
 		say("vayu-venus: 2: FAILED: no FILL_BUFFER done in %u ms\n", g_frame_ms);
 		return false;
 	}
@@ -3843,6 +4074,26 @@ vayu_venus_init(void)
 	}
 	/* F46_08_VENUS_M2_BOOTARG */
 	PE_parse_boot_argn("vayu_venus_vpu5_m2", &g_vpu5_m2, sizeof(g_vpu5_m2));
+	/* F47_01_BOOTARGS: opt-in single-variable VPU5 Frame 0+ encode knobs */
+	{
+		struct vayu_venus_f47_raw_args raw;
+
+		memset(&raw, 0, sizeof(raw));
+		(void)PE_parse_boot_argn("vayu_venus_f47", &raw.f47_umbrella, sizeof(raw.f47_umbrella));
+		raw.has_mvs0_sw = PE_parse_boot_argn("vayu_venus_mvs0_sw", &raw.mvs0_sw, sizeof(raw.mvs0_sw));
+		raw.has_core_usage = PE_parse_boot_argn("vayu_venus_core_usage", &raw.core_usage, sizeof(raw.core_usage));
+		raw.has_work_mode = PE_parse_boot_argn("vayu_venus_work_mode", &raw.work_mode, sizeof(raw.work_mode));
+		raw.has_work_route = PE_parse_boot_argn("vayu_venus_work_route", &raw.work_route, sizeof(raw.work_route));
+		raw.has_out_ftb_min = PE_parse_boot_argn("vayu_venus_out_ftb_min", &raw.out_ftb_min, sizeof(raw.out_ftb_min));
+		raw.has_recon_setbuf = PE_parse_boot_argn("vayu_venus_recon_setbuf", &raw.recon_setbuf, sizeof(raw.recon_setbuf));
+		vayu_venus_f47_resolve_cfg(&raw, &g_f47_cfg);
+		say("vayu-venus: F47-01: f47=%u mvs0_sw=%u core_usage=%u work_mode=%u low_lat=%u "
+		    "work_route=%u out_ftb_min=%u recon_setbuf=%u\n",
+		    g_f47_cfg.umbrella ? 1u : 0u, g_f47_cfg.mvs0_sw ? 1u : 0u,
+		    g_f47_cfg.core_usage ? 1u : 0u, g_f47_cfg.work_mode,
+		    g_f47_cfg.low_latency ? 1u : 0u, g_f47_cfg.work_route,
+		    g_f47_cfg.out_ftb_min, g_f47_cfg.recon_setbuf ? 1u : 0u);
+	}
 	say("vayu-venus: vayu_venus=%u vpu5_m2=%u wait=%u secs=%u rails=%u level=%u rate=%u xo=%u gdsc=%#x debug=%#x bcm=%u "
 	    "pwr=%u voted=%u imask=%#x%s wcomb=%u memprot=%u regs=%u\n",
 	    g_level, g_vpu5_m2, g_wait_ms, g_secs, g_rails, g_rail_level, g_rate_mhz, g_xo, g_gdsc_mask, g_debug, g_bcm,

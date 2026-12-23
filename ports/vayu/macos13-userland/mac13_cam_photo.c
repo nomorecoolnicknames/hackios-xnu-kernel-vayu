@@ -54,7 +54,72 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 #include "mac13_jpeg_enc.h"
+
+/* F47_08_CAM_PHOTO_BOOTARG_HELPER: opt-in macos_f47_polish=1 gate (default 0) */
+static bool g_f47_wide_awb = false;
+static bool g_f47_exif_enable = false;
+static const char *g_f47_exif_make = "POCO";
+static const char *g_f47_exif_model = "vayu HakiOS";
+static bool g_f47_exif_flash_fired = false;
+
+static inline bool
+mac13_f47_bootarg_polish_enabled(void)
+{
+#ifdef __APPLE__
+	char bootargs[4096];
+	size_t blen = sizeof(bootargs) - 1u;
+	memset(bootargs, 0, sizeof(bootargs));
+	if (sysctlbyname("kern.bootargs", bootargs, &blen, NULL, 0) == 0) {
+		return vayu_f47_polish_enabled(bootargs);
+	}
+#endif
+	return false;
+}
+
+static inline void
+mac13_f47_format_utc_datetime(char out[20])
+{
+	time_t now = time(NULL);
+	struct tm g;
+	memset(&g, 0, sizeof(g));
+	if (now > 0 && gmtime_r(&now, &g) != NULL) {
+		int yr = g.tm_year + 1900;
+		int mo = g.tm_mon + 1;
+		int dy = g.tm_mday;
+		int hr = g.tm_hour;
+		int mn = g.tm_min;
+		int sc = (g.tm_sec >= 0 && g.tm_sec <= 59) ? g.tm_sec : 0;
+		if (yr >= 1970 && yr <= 9999 && mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31 &&
+		    hr >= 0 && hr <= 23 && mn >= 0 && mn <= 59) {
+			out[0]  = (char)('0' + (yr / 1000) % 10);
+			out[1]  = (char)('0' + (yr / 100)  % 10);
+			out[2]  = (char)('0' + (yr / 10)   % 10);
+			out[3]  = (char)('0' + (yr % 10));
+			out[4]  = ':';
+			out[5]  = (char)('0' + (mo / 10));
+			out[6]  = (char)('0' + (mo % 10));
+			out[7]  = ':';
+			out[8]  = (char)('0' + (dy / 10));
+			out[9]  = (char)('0' + (dy % 10));
+			out[10] = ' ';
+			out[11] = (char)('0' + (hr / 10));
+			out[12] = (char)('0' + (hr % 10));
+			out[13] = ':';
+			out[14] = (char)('0' + (mn / 10));
+			out[15] = (char)('0' + (mn % 10));
+			out[16] = ':';
+			out[17] = (char)('0' + (sc / 10));
+			out[18] = (char)('0' + (sc % 10));
+			out[19] = '\0';
+			return;
+		}
+	}
+	memcpy(out, "2026:12:23 00:00:00", 20u);
+}
 
 /* ---- Exact kernel ABI from bsd/sys/hakios.camera.h & bsd/dev/hakios.torch.c ------------------- */
 
@@ -709,23 +774,10 @@ mac13_raw10_demosaic_rgb(const struct hakios_camera_frame *hdr,
 		*out_raw_mean_above_black = raw_mean;
 	}
 
-	/* Fixed-point 8.8 AWB gains, conservatively clamped to [0.75x, 2.0x] */
-	uint32_t r_gain = 256u;
-	uint32_t b_gain = 256u;
-	if (sum_g > samples * 4u) {
-		if (sum_r > samples * 2u) {
-			uint64_t rg = (sum_g * 256u) / sum_r;
-			if (rg < 192u) rg = 192u;
-			if (rg > 512u) rg = 512u;
-			r_gain = (uint32_t)rg;
-		}
-		if (sum_b > samples * 2u) {
-			uint64_t bg = (sum_g * 256u) / sum_b;
-			if (bg < 192u) bg = 192u;
-			if (bg > 512u) bg = 512u;
-			b_gain = (uint32_t)bg;
-		}
-	}
+	/* F47_08_WIDER_AWB_CLAMP: Q8.8 AWB gains: [0.5x, 3.0x] under macos_f47_polish=1,
+	 * legacy [0.75x, 2.0x] when off. */
+	uint32_t r_gain = vayu_f47_awb_compute_gain_q8(sum_g, sum_r, samples, g_f47_wide_awb);
+	uint32_t b_gain = vayu_f47_awb_compute_gain_q8(sum_g, sum_b, samples, g_f47_wide_awb);
 
 	/* Pass 2: demosaic all cells */
 	for (uint32_t cy = 0u; cy < ch; cy++) {
@@ -895,6 +947,17 @@ mac13_write_image_atomic(const char *path, mac13_out_fmt_t fmt, int jpeg_quality
 	int rc;
 	if (fmt == MAC13_FMT_PPM) {
 		rc = mac13_write_ppm(target, rgb, w, h, out_bytes);
+	} else if (g_f47_exif_enable) { /* F47_08_ATOMIC_WRITE_EXIF */
+		char dt_buf[20];
+		mac13_f47_format_utc_datetime(dt_buf);
+		vayu_f47_exif_info_t ex;
+		memset(&ex, 0, sizeof(ex));
+		ex.make = g_f47_exif_make;
+		ex.model = g_f47_exif_model;
+		ex.datetime = dt_buf;
+		ex.orientation = VAYU_F47_EXIF_ORIENTATION_NORM;
+		ex.flash_fired = g_f47_exif_flash_fired;
+		rc = mac13_write_jpeg_exif(target, rgb, w, h, jpeg_quality, &ex, out_bytes);
 	} else {
 		rc = mac13_write_jpeg(target, rgb, w, h, jpeg_quality, out_bytes);
 	}
@@ -1196,6 +1259,12 @@ main(int argc, char **argv)
 	const char *out_path = NULL;
 	const char *cam_dev = HAKIOS_CAMERA_DEVICE;
 	const char *torch_dev = HAKIOS_TORCH_DEVICE;
+	bool f47_def = mac13_f47_bootarg_polish_enabled(); /* F47_08_CLI_EXIF_AWB_OPTS */
+	g_f47_wide_awb = f47_def;
+	g_f47_exif_enable = f47_def;
+	g_f47_exif_make = "POCO";
+	g_f47_exif_model = "vayu HakiOS";
+	g_f47_exif_flash_fired = false;
 
 	for (int i = 1; i < argc; i++) {
 		const char *val = NULL;
@@ -1302,6 +1371,21 @@ main(int argc, char **argv)
 				return 2;
 			}
 			torch_dev = val;
+		} else if (strcmp(argv[i], "--exif") == 0) { /* F47_08_CLI_PARSE_EXIF */
+			g_f47_exif_enable = true;
+		} else if (strcmp(argv[i], "--no-exif") == 0) {
+			g_f47_exif_enable = false;
+		} else if (match_opt_val(argc, argv, &i, "--exif-make", &val)) {
+			if (val == NULL || val[0] == '\0') {
+				fprintf(stderr, "mac13_cam_photo: --exif-make requires a value\n");
+				return 2;
+			}
+			g_f47_exif_make = val;
+			g_f47_exif_enable = true;
+		} else if (strcmp(argv[i], "--awb-wide") == 0) {
+			g_f47_wide_awb = true;
+		} else if (strcmp(argv[i], "--awb-legacy") == 0) {
+			g_f47_wide_awb = false;
 		} else if (strcmp(argv[i], "--json") == 0) {
 			json_out = true;
 		} else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
@@ -1376,6 +1460,7 @@ main(int argc, char **argv)
 	mac13_frame_stats_t st;
 	memset(&hdr, 0, sizeof(hdr));
 	memset(&st, 0, sizeof(st));
+	g_f47_exif_flash_fired = (torch_was_set && torch_level > 0u); /* F47_08_EXIF_FLASH_STATE */
 	int rc = mac13_camera_capture_one_ex(cam_dev, sensor, mode, warmup, full_res,
 	    out_path, out_fmt, jpeg_quality, allow_black, &hdr, &st);
 

@@ -122,6 +122,7 @@ static struct stream *vayu_f41_route_still_stream(struct stream *s);
 #include "hakios.torch.h"
 #include "cam_flash_f43_logic.h" /* f43_01_camdev_hdr */
 #include "vayu_cam_05x_f46_logic.h" /* f46_09_camdev_hdr */
+#include "vayu_i16_f47_05_logic.h" /* F47_05_I16_NFCD_CAM */
 
 extern void hakios_crumb(const char *what) __attribute__((weak));
 static inline void
@@ -872,6 +873,10 @@ struct stream {
 	bool            flash_active;   /* true while PM8150L still flash LED is pulsed ON */
 	uint64_t        flash_off_at;   /* ms deadline to force flash OFF */
 	double          last_green_mean; /* latest st.mean[1] for Auto flash (< 35.0) */
+	bool            cam_flash_settle;    /* F47_05_I16_NFCD_CAM: vayu_cam_flash_settle=1 (default 0) */
+	uint64_t        flash_armed_at;      /* ms timestamp when flash LED was armed ON */
+	uint32_t        flash_settle_frames; /* frames skipped since flash_armed_at */
+	int             device_orientation;  /* last stream DeviceOrientation (1..4, 0=unset) */
 };
 
 static struct stream *
@@ -1007,8 +1012,14 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 		    vayu_f43_is_rear_sensor(s->camera->sensor) &&
 		    access(HAKIOS_TORCH_DEVICE, F_OK) == 0;
 		value = CFRetain(avail ? kCFBooleanTrue : kCFBooleanFalse);
-	} else if (key_is(key, "ColorSpace") || key_is(key, "DeviceOrientation")) {
+	} else if (key_is(key, "ColorSpace")) {
 		value = number_i(0);
+	} else if (key_is(key, "DeviceOrientation")) { /* F47_05_I16_NFCD_CAM */
+		int orient = 0;
+		pthread_mutex_lock(&s->lock);
+		orient = s->device_orientation;
+		pthread_mutex_unlock(&s->lock);
+		value = number_i(orient);
 	} else if (key_is(key, "HasAutoFocusPositionSensor") || key_is(key, "HighCurrentTorchEnabled") ||
 	    key_is(key, "ChromaNoiseReductionEnabled") || key_is(key, "TemporalNoiseReductionEnabled") ||
 	    key_is(key, "FaceDetectionEnabled") || key_is(key, "LimitAERange")) {
@@ -1262,14 +1273,26 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 			}
 			bool fire_flash = (dst->camera != NULL) &&
 			    vayu_f43_should_fire_flash(flash_en, dst->camera->sensor, fm, lgm);
+			int f47_src_orient = 0; /* F47_05_I16_NFCD_CAM */
+			if (dst != s) {
+				pthread_mutex_lock(&s->lock);
+				f47_src_orient = s->device_orientation;
+				pthread_mutex_unlock(&s->lock);
+			}
 			bool lit = false;
 			if (fire_flash) {
 				lit = torch_flash_set(dst, VAYU_F43_FLASH_PERMILLE_DEFAULT, VAYU_F43_FLASH_HOLD_CAP_MS);
 			}
 			pthread_mutex_lock(&dst->lock);
+			if (dst != s && f47_src_orient != 0) {
+				dst->device_orientation = f47_src_orient;
+			}
 			if (lit) {
+				uint64_t f47_arm_ms = now_ms();
 				dst->flash_active = true;
-				dst->flash_off_at = now_ms() + VAYU_F43_FLASH_HOLD_CAP_MS;
+				dst->flash_off_at = f47_arm_ms + VAYU_F43_FLASH_HOLD_CAP_MS;
+				dst->flash_armed_at = f47_arm_ms;
+				dst->flash_settle_frames = 0u;
 			}
 			dst->stills_wanted++;
 			dst->stills_asked_at = now_ms();
@@ -1329,6 +1352,16 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 			say("vayu_cam_flash: stream FlashMode=%d (sensor %u)", clamped,
 			    s->camera != NULL ? s->camera->sensor : 0u);
 		}
+		return 0;
+	}
+	if (key_is(key, "DeviceOrientation")) { /* F47_05_I16_NFCD_CAM */
+		int64_t raw_orient = 0;
+		if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+			CFNumberGetValue(value, kCFNumberSInt64Type, &raw_orient);
+		}
+		pthread_mutex_lock(&s->lock);
+		s->device_orientation = (int)raw_orient;
+		pthread_mutex_unlock(&s->lock);
 		return 0;
 	}
 	if (key_is(key, "AutoFocusNow") || key_is(key, "ContinuousAutoFocusNow") || key_is(key, "FocusNow") ||
@@ -1637,6 +1670,8 @@ struct still_job {
 	bool            weighted;
 	uint32_t        big, slow;
 	void            *handler;
+	int             device_orientation; /* F47_05_I16_NFCD_CAM */
+	bool            flash_fired;        /* F47_05_I16_NFCD_CAM */
 };
 
 /* the Exif an encoder writes into the file -- JPEG's APP1, HEIF's Exif item -- as it is, from camera_isp.c */
@@ -1846,6 +1881,8 @@ still_job_render(struct still_job *j)
 		info.height = j->height;
 		info.lux_index = j->lux;
 		info.cct = j->cct;
+		info.orientation = vayu_f47_05_device_orient_to_exif(j->device_orientation); /* F47_05_I16_NFCD_CAM */
+		info.flash_fired = j->flash_fired;
 		if (isp_exif_app1(&j->isp, &j->f, &j->st, &info, j->stack, &exif)) {
 			CFDataRef data = CFDataCreate(NULL, exif.data, (CFIndex)exif.size);
 
@@ -1917,6 +1954,8 @@ still_capture(struct stream *s, struct output *out, const struct isp *isp, const
 	j->sensor = f->sensor;
 	j->lux = lux;
 	j->cct = cct;
+	j->device_orientation = s->device_orientation; /* F47_05_I16_NFCD_CAM */
+	j->flash_fired = s->flash_active;
 	j->stack = stack;
 	if (stack != NULL) {
 		j->raw = (uint8_t *)(void *)raw;        /* (the stack's own copy of the reference frame) */
@@ -2844,6 +2883,7 @@ load_fast(struct isp *isp, struct stream *s)
 		struct vayu_cam_f43_cfg f43c;
 		vayu_cam_f43_cfg_parse(arguments, &f43c);
 		s->cam_flash = f43c.cam_flash;
+		s->cam_flash_settle = vayu_f47_05_cam_flash_settle_enabled(arguments); /* F47_05_I16_NFCD_CAM */
 	}
 	if (!said) {
 		said = 1;
@@ -3567,6 +3607,11 @@ worker(void *context)
 				     now_ms() - s->stills_asked_at < (uint64_t)s->still_wait_ms))))) {
 					continue;
 				}
+				if (still && !f41_due && s->stills_wanted != 0 && s->flash_active &&
+				    vayu_f47_05_flash_settle_should_skip(s->cam_flash_settle, s->flash_active,
+				    s->flash_armed_at, now_ms(), &s->flash_settle_frames)) { /* F47_05_I16_NFCD_CAM */
+					continue;
+				}
 				/* f38 pro_isp: adaptive daylight fast-path skips slow 3-frame RAW merge when gain < 2.5x */
 				if (still && !f41_due && (s->hdr || (s->merge && (!s->pro_isp || isp.pro_gain >= 2.5f))) && stills_frame) {
 					hdr_add(s, out, &isp, f, raw, metadata, pts, &bracket, &st, lux, cct);
@@ -3585,6 +3630,8 @@ worker(void *context)
 		    vayu_f43_flash_deadline_expired(s->flash_active, now_ms(), s->flash_off_at))) {
 			s->flash_active = false;
 			s->flash_off_at = 0;
+			s->flash_armed_at = 0; /* F47_05_I16_NFCD_CAM */
+			s->flash_settle_frames = 0u;
 			f43_flash_off_now = true;
 		}
 		pthread_mutex_unlock(&s->lock);
@@ -3619,6 +3666,8 @@ worker(void *context)
 		(void)torch_flash_set(s, 0, 0);
 		s->flash_active = false;
 		s->flash_off_at = 0;
+		s->flash_armed_at = 0; /* F47_05_I16_NFCD_CAM */
+		s->flash_settle_frames = 0u;
 	}
 	free(buffer);
 	close(device);
@@ -4205,6 +4254,7 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef
 			vayu_cam_f43_cfg_parse(f43_ba, &f43c);
 		}
 		s->cam_flash = f43c.cam_flash;
+		s->cam_flash_settle = vayu_f47_05_cam_flash_settle_enabled(f43_ba); /* F47_05_I16_NFCD_CAM */
 	}
 	s->min_fps = 2;
 	s->zoom = 1;

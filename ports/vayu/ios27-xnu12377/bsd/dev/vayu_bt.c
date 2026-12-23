@@ -443,6 +443,7 @@
 #include <sys/vayu_bt_leinit.h>
 #include <sys/vayu_bt_continuity.h> /* F41_09_I27_BT_INCLUDES */
 #include <sys/vayu_bt_adv_bridge.h>
+#include <sys/vayu_bt_airdrop_f47_logic.h> /* F47_02_AIRDROP_BLE_TX */
 #include <sys/vayu_bt_audio.h>      /* the headset's route: what vayu_audio.c asks (vayu_bt_sco=1) */
 #include <sys/vayu_bt_baud.h>
 #include <sys/vayu_btsk.h>
@@ -776,6 +777,9 @@ static uint32_t g_le_ext_adv_reports, g_le_airpods_reports;
 static uint32_t g_adv_bridge_mode;
 static struct vayu_bt_adv_bridge g_adv_bridge;
 static volatile bool g_adv_bridge_reset_pending;
+static struct vayu_f47_bridge g_f47_bridge; /* F47_02_AIRDROP_BLE_TX */
+static volatile bool g_f47_reset_pending;
+static uint32_t g_f47_logs;
 static uint32_t g_randaddr_mode;        /* vayu_bt_randaddr: 0 off, 1/2 0xfd48 -> real 0x2005 */
 static bool g_nv_mac;                   /* vayu_bt_nv_mac=1: the phone's own BD address from fw/bt_mac into tag 2 */
 static bool g_nv_mac_valid;             /* fw/bt_mac was read and holds an address */
@@ -3622,6 +3626,7 @@ bt_kctl_disconnect(kern_ctl_ref kctlref, u_int32_t unit, __unused void *unitinfo
 	if (ours) {
 		g_leinit_reset_pending = true; /* the io thread resets at its next clean boundary */
 		g_adv_bridge_reset_pending = true; /* F42_09_BT_KCTL_RESET_BRIDGE */
+		g_f47_reset_pending = true;
 		g_randaddr_reset_pending = true;
 		g_inject_reset_pending = true;  /* answers queued for this client are not the next one's */
 		printf("vayu-bt: kctl: disconnect unit %u\n", (unsigned)unit);
@@ -4578,8 +4583,22 @@ bt_h4_rx_feed(const uint8_t *bytes, uint32_t count, uint8_t *out, bool *wake_ack
 			    random_status);
 		}
 	}
-	/* F41_09_I27_BT_RX_BRIDGE_FILTER: always feed H4 packet-boundary framer when bridge is active */
-	if (g_adv_bridge_mode != 0 && kept != 0) {
+	/* F47_02_AIRDROP_BLE_TX + F41_09_I27_BT_RX_BRIDGE_FILTER */
+	if (g_adv_bridge_mode >= 2 && kept != 0) {
+		uint8_t f47_out[BT_TTY_IO_SIZE + 8];
+		uint8_t f47_evts = 0;
+		size_t f47_kept = vayu_f47_rx_filter(&g_f47_bridge, out, kept,
+		    f47_out, sizeof(f47_out), &f47_evts);
+		memcpy(out, f47_out, f47_kept);
+		kept = (uint32_t)f47_kept;
+		if (f47_evts != 0 && (g_adv_bridge_mode >= 3 || g_f47_bridge.last_cc_status != 0) && g_f47_logs < 64) {
+			g_f47_logs++;
+			printf("vayu-bt: f47_ble: controller CC %#06x status %#x (real, hidden; adv=%u ok=%u err=%u)\n",
+			    (unsigned)g_f47_bridge.last_cc_opcode, (unsigned)g_f47_bridge.last_cc_status,
+			    g_f47_bridge.hw_adv_on ? 1u : 0u, (unsigned)g_f47_bridge.rx_cc_ok,
+			    (unsigned)g_f47_bridge.rx_cc_err);
+		}
+	} else if (g_adv_bridge_mode != 0 && kept != 0) {
 		uint8_t br_out[BT_TTY_IO_SIZE + 8];
 		uint8_t br_evts = 0;
 		size_t br_kept = vayu_bt_adv_bridge_rx_filter(&g_adv_bridge, out, kept,
@@ -6604,6 +6623,10 @@ bt_leinit_before_scan_params(struct bt_vsc_tx *tx, uint8_t *out, uint32_t *out_l
 	    tx->pkt[3] != 7 || (tx->pkt[9] & 3) != 1) {
 		return;
 	}
+	if (g_adv_bridge_mode >= 2 && g_f47_bridge.hw_rand_addr_valid) {
+		g_leinit_sent = true;
+		return;
+	}
 	g_leinit_sent = true;
 	if (!g_leinit_addr_valid) {
 		printf("vayu-bt: leinit: no valid NVM BD_ADDR; not inventing a random address\n");
@@ -6612,6 +6635,9 @@ bt_leinit_before_scan_params(struct bt_vsc_tx *tx, uint8_t *out, uint32_t *out_l
 	memcpy(set_random + 4, g_leinit_random_addr, 6);
 	bt_vsc_tx_emit(out, out_len, disable_scan, sizeof(disable_scan));
 	bt_vsc_tx_emit(out, out_len, set_random, sizeof(set_random));
+	if (g_adv_bridge_mode >= 2) {
+		vayu_f47_note_external_randaddr(&g_f47_bridge, g_leinit_random_addr);
+	}
 	vayu_bt_leinit_rx_reset(&g_leinit_rx);
 	g_leinit_rx.active = true;
 	printf("vayu-bt: leinit: real LE Scan Enable(0), then static-random address from NVM, "
@@ -6790,8 +6816,32 @@ bt_vsc_tx_feed(struct bt_vsc_tx *tx, const uint8_t *bytes, uint32_t count,
 			if (!tx->streaming) {
 				bt_le_cmd_log(tx);
 			}
-			/* F42_09_BT_TX_FEED_SERIAL: emit adv_bridge commands in strict FIFO order via bt_vsc_tx_emit */
-			if (!tx->streaming && g_adv_bridge_mode != 0) {
+			/* F47_02_AIRDROP_BLE_TX + F42_09_BT_TX_FEED_SERIAL */
+			if (!tx->streaming && g_adv_bridge_mode >= 2) {
+				uint8_t f47_cmds[VAYU_F47_OUT_MAX];
+				struct vayu_f47_tx_result f47_r = vayu_f47_handle_tx_cmd(&g_f47_bridge,
+				    tx->pkt, tx->got, f47_cmds, sizeof(f47_cmds));
+				if (f47_r.consumed) {
+					if (f47_r.hci_len != 0) {
+						bt_vsc_tx_emit(out, out_len, f47_cmds, f47_r.hci_len);
+					}
+					if ((f47_r.hci_len != 0 || f47_r.continuity_seen ||
+					    (g_adv_bridge_mode >= 3 && !f47_r.is_rx_filter_noop)) && g_f47_logs < 64) {
+						g_f47_logs++;
+						printf("vayu-bt: f47_ble: op %#06x inst=%u ad_len=%u continuity=%s -> %uB legacy LE (adv=%u cc_st=%#x)\n",
+						    (unsigned)f47_r.reply_opcode, (unsigned)f47_r.inst_id,
+						    (unsigned)f47_r.ad_len, vayu_f47_continuity_name(f47_r.continuity_type),
+						    (unsigned)f47_r.hci_len, g_f47_bridge.hw_adv_on ? 1u : 0u,
+						    (unsigned)f47_r.reply_status);
+					}
+					bt_vsc_answer(f47_r.reply_opcode, BT_VSC_CC, f47_r.reply_status,
+					    f47_r.reply_nparams, f47_r.reply_nparams != 0 ? &f47_r.reply_param0 : NULL);
+					tx->got = 0;
+					tx->want = 0;
+					tx->streaming = false;
+					continue;
+				}
+			} else if (!tx->streaming && g_adv_bridge_mode != 0) {
 				uint8_t ab_cmds[VAYU_BT_ADV_OUT_MAX];
 				uint32_t ab_len = 0;
 				uint8_t ab_res = vayu_bt_adv_bridge_handle_cmd(&g_adv_bridge,
@@ -6876,9 +6926,14 @@ vayu_bt_io_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 		/* F41_09_I27_BT_RESET_PENDING */
 		if (g_adv_bridge_reset_pending) {
-			vayu_bt_adv_bridge_reset(&g_adv_bridge, (uint8_t)g_adv_bridge_mode);
+			vayu_bt_adv_bridge_reset(&g_adv_bridge, (uint8_t)(g_adv_bridge_mode == 1 ? 1 : 0));
 			g_adv_bridge.airpods_floor = g_airpods_mode;
 			g_adv_bridge_reset_pending = false;
+		}
+		if (g_f47_reset_pending) {
+			vayu_f47_bridge_reset(&g_f47_bridge, (uint8_t)(g_adv_bridge_mode >= 2 ? g_adv_bridge_mode : 0));
+			g_f47_bridge.airpods_floor = g_airpods_mode;
+			g_f47_reset_pending = false;
 		}
 		bt_randaddr_poll();
 		bt_ssp_check_stall();
@@ -7744,21 +7799,35 @@ vayu_bt_init(void)
 			g_randaddr_mode = 1;
 		}
 	}
-	/* F41_09_I27_BT_BOOTARGS: opt-in vayu_bt_airpods=1 & vayu_bt_adv_bridge=1|2 */
+	/* F47_02_AIRDROP_BLE_TX + F41_09_I27_BT_BOOTARGS */
 	{
-		uint32_t ad_f38 = 0, f41 = 0, br_v = 0;
+		uint32_t ad_f38 = 0, f41 = 0, f47 = 0, br_v = 0;
 		bool has_br;
 		(void)PE_parse_boot_argn("vayu_airdrop_f38", &ad_f38, sizeof(ad_f38));
 		(void)PE_parse_boot_argn("vayu_f41_conn", &f41, sizeof(f41));
+		(void)PE_parse_boot_argn("vayu_airdrop_f47", &f47, sizeof(f47));
 		g_airpods_mode = vayu_arg_or("vayu_bt_airpods", vayu_i27_f43_on());
 		has_br = PE_parse_boot_argn("vayu_bt_adv_bridge", &br_v, sizeof(br_v));
 		if (!has_br) {
-			br_v = (g_airpods_mode || ad_f38 != 0 || f41 != 0 || vayu_i27_f43_on()) ? 1U : 0U;
+			if (f47 != 0) {
+				br_v = 3U;
+			} else {
+				br_v = (g_airpods_mode || ad_f38 != 0 || f41 != 0 || vayu_i27_f43_on()) ? 1U : 0U;
+			}
 		}
-		g_adv_bridge_mode = br_v > 2U ? 2U : br_v;
-		vayu_bt_adv_bridge_reset(&g_adv_bridge, (uint8_t)g_adv_bridge_mode);
+		g_adv_bridge_mode = br_v > 3U ? 3U : br_v;
+		vayu_bt_adv_bridge_reset(&g_adv_bridge, (uint8_t)(g_adv_bridge_mode == 1U ? 1U : 0U));
 		g_adv_bridge.airpods_floor = g_airpods_mode;
-		if (g_adv_bridge_mode != 0 || g_airpods_mode) {
+		vayu_f47_bridge_reset(&g_f47_bridge, (uint8_t)(g_adv_bridge_mode >= 2U ? g_adv_bridge_mode : 0U));
+		g_f47_bridge.airpods_floor = g_airpods_mode;
+		if (g_adv_bridge_mode >= 2U) {
+			g_lelegacy_enabled = true;
+			if (g_randaddr_mode < 2) {
+				g_randaddr_mode = 2;
+			}
+			printf("vayu-bt: f47_ble: i27 mode %u (0xfd48..0xfd4e multi-adv -> legacy LE; vayu_airdrop_f47=%u)\n",
+			    (unsigned)g_adv_bridge_mode, (unsigned)f47);
+		} else if (g_adv_bridge_mode != 0 || g_airpods_mode) {
 			printf("vayu-bt: i27 continuity: airpods=%u adv_bridge=%u (H4 framed RX + 0x3e/0x0d)\n",
 			    g_airpods_mode ? 1U : 0U, (unsigned)g_adv_bridge_mode);
 		}

@@ -59,6 +59,8 @@
 #include <unistd.h>
 
 #include "vayu_mac13_cmio_init_f45_logic.h"
+#include "vayu_mac13_f47_polish_logic.h" /* F47_08_CMIO_BRIDGE_INC */
+#include "vayu_mac13_polish_f46_logic.h" /* F46_11_CMIO_LOGIC_INC */
 
 /* ---- Exact kernel ABI from bsd/sys/hakios.camera.h -------------------------------------------- */
 
@@ -173,6 +175,7 @@ vayu_cmio_raw10_min_stride(uint32_t width)
 
 static uint8_t g_cmio_srgb_lut[1024];
 static bool g_cmio_srgb_ready = false;
+static bool g_cmio_f47_polish = false; /* F47_08_CMIO_GLOBAL_FLAG: macos_f47_polish=1 */
 
 static inline uint32_t
 vayu_cmio_isqrt32(uint32_t v)
@@ -256,23 +259,9 @@ vayu_cmio_measure_awb(const uint8_t *raw, uint32_t stride, uint32_t w, uint32_t 
 		}
 	}
 
-	uint32_t rg = 256u, bg = 256u;
-	if (sg > samples * 4u) {
-		if (sr > samples * 2u) {
-			uint64_t g = (sg * 256u) / sr;
-			if (g < 192u) g = 192u;
-			if (g > 512u) g = 512u;
-			rg = (uint32_t)g;
-		}
-		if (sb > samples * 2u) {
-			uint64_t g = (sg * 256u) / sb;
-			if (g < 192u) g = 192u;
-			if (g > 512u) g = 512u;
-			bg = (uint32_t)g;
-		}
-	}
-	*out_rgain = rg;
-	*out_bgain = bg;
+	/* F47_08_CMIO_AWB_WIDE: delegate AWB clamp to shared F47 logic */
+	*out_rgain = vayu_f47_awb_compute_gain_q8(sg, sr, samples, g_cmio_f47_polish);
+	*out_bgain = vayu_f47_awb_compute_gain_q8(sg, sb, samples, g_cmio_f47_polish);
 }
 
 /* Pure-C bounds-checked 2x2 Bayer MIPI RAW10 -> 32BGRA color demosaic (with AWB + sRGB LUT). */
@@ -483,6 +472,8 @@ struct vayu_cmio_plugin {
 	Float64                           fps[3];
 	CFTypeRef                         clock[3];
 	pid_t                             master_pid[3];
+	pid_t                             hog_pid[3];         /* F46_11_CMIO_HOG_FIELDS */
+	UInt32                            exclude_non_dal[3];
 	CMSimpleQueueRef                  queue[3];
 	CMIODeviceStreamQueueAlteredProc  altered_proc[3];
 	void                             *altered_refcon[3];
@@ -493,6 +484,7 @@ struct vayu_cmio_plugin {
 	vayu_cmio_stream_ctx_t            stream_ctx[3];
 	int                               cam_fd;
 	int                               active_streams;
+	bool                              f47_polish; /* F47_08_CMIO_PLUGIN_FIELD */
 	pthread_mutex_t                   lock;
 };
 
@@ -538,9 +530,28 @@ vayu_cmio_ensure_formats(vayu_cmio_plugin_t *plug, uint32_t idx)
 	const vayu_cmio_sensor_desc_t *desc = &kVayuSensors[plug->sensor_ids[idx] - 1u];
 	for (uint32_t f = 0u; f < VAYU_CMIO_NUM_FMTS; f++) {
 		if (plug->fmts[idx][f] == NULL) {
+			CFDictionaryRef ext = NULL;
+			if (vayu_f47_cmio_needs_bt601_attachments((uint32_t)kVayuPixFmts[f], plug->f47_polish)) {
+				/* F47_08_CMIO_FMT_BT601: advertise Rec.709 primaries/transfer + BT.601 matrix */
+				const void *keys[3] = {
+					kCMFormatDescriptionExtension_ColorPrimaries,
+					kCMFormatDescriptionExtension_TransferFunction,
+					kCMFormatDescriptionExtension_YCbCrMatrix,
+				};
+				const void *vals[3] = {
+					kCVImageBufferColorPrimaries_ITU_R_709_2,
+					kCVImageBufferTransferFunction_ITU_R_709_2,
+					kCVImageBufferYCbCrMatrix_ITU_R_601_4,
+				};
+				ext = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 3,
+				    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+			}
 			(void)CMVideoFormatDescriptionCreate(kCFAllocatorDefault,
 			    kVayuPixFmts[f], (int32_t)desc->width, (int32_t)desc->height,
-			    NULL, &plug->fmts[idx][f]);
+			    ext, &plug->fmts[idx][f]);
+			if (ext != NULL) {
+				CFRelease(ext);
+			}
 		}
 	}
 }
@@ -650,6 +661,16 @@ vayu_cmio_stream_thread(void *arg)
 			    dst, dst_stride);
 		}
 		CVPixelBufferUnlockBaseAddress(pb, 0);
+
+		if (drc == 0 && vayu_f47_cmio_needs_bt601_attachments((uint32_t)pix_fmt, plug->f47_polish)) {
+			/* F47_08_CMIO_PB_BT601_ATTACH: explicit Rec.709 primaries/transfer + BT.601 matrix on '420v' */
+			CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey,
+			    kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+			CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey,
+			    kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+			CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey,
+			    kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVAttachmentMode_ShouldPropagate);
+		}
 
 		if (drc == 0) {
 			CMVideoFormatDescriptionRef fmt = NULL;
@@ -782,6 +803,8 @@ vayu_cmio_init_with_id(CMIOHardwarePlugInRef self, CMIOObjectID objectID)
 	memset(bootargs, 0, sizeof(bootargs));
 	(void)sysctlbyname("kern.bootargs", bootargs, &blen, NULL, 0);
 	plug->plugin_id = objectID;
+	plug->f47_polish = vayu_f47_polish_enabled(bootargs); /* F47_08_CMIO_INIT_POLISH */
+	g_cmio_f47_polish = plug->f47_polish;
 	plug->sensor_count = vayu_cmio_enumerate_sensors(bootargs, plug->sensor_ids);
 	if (plug->sensor_count == 0u) {
 		return kCMIOHardwareNoError; /* Opt-in gate off or yielded to vayucamd */
@@ -795,6 +818,8 @@ vayu_cmio_init_with_id(CMIOHardwarePlugInRef self, CMIOObjectID objectID)
 		plug->active_fmt[i] = 0u; /* 420v NV12 default */
 		plug->fps[i] = (Float64)desc->fps;
 		plug->master_pid[i] = (pid_t)-1;
+		plug->hog_pid[i] = (pid_t)-1; /* F46_11_CMIO_INIT_HOG */
+		plug->exclude_non_dal[i] = 0u;
 		vayu_cmio_ensure_formats(plug, i);
 
 		if (CMIOObjectCreate(self, kCMIOObjectSystemObject, kCMIODeviceClassID,
@@ -883,6 +908,14 @@ vayu_cmio_object_has_property(CMIOHardwarePlugInRef self, CMIOObjectID objectID,
 	if (address == NULL) {
 		return false;
 	}
+	/* F46_11_CMIO_HAS_LISTENER_PROPS: accept CoreMediaIO listener added/removed on all objects */
+	if (vayu_f46_cmio_is_listener_selector((uint32_t)address->mSelector)) {
+		if ((objectID == plug->plugin_id && objectID != kCMIOObjectUnknown) ||
+		    vayu_cmio_find_by_dev(plug, objectID) >= 0 ||
+		    vayu_cmio_find_by_stream(plug, objectID) >= 0) {
+			return true;
+		}
+	}
 	if (objectID == plug->plugin_id && objectID != kCMIOObjectUnknown) {
 		switch (address->mSelector) {
 		case kCMIOObjectPropertyClass:
@@ -952,20 +985,17 @@ vayu_cmio_object_is_settable(CMIOHardwarePlugInRef self, CMIOObjectID objectID,
 	if (address == NULL || isSettable == NULL) {
 		return kCMIOHardwareBadPropertySizeError;
 	}
-	*isSettable = false;
-	if (vayu_cmio_find_by_dev(plug, objectID) >= 0) {
-		if (address->mSelector == kCMIODevicePropertyDeviceMaster) {
-			*isSettable = true;
-		}
-		return kCMIOHardwareNoError;
+	/* F46_11_CMIO_IS_SETTABLE: expose listener + hog/exclude/master/format/fps settability */
+	enum vayu_f46_cmio_obj_kind kind = VAYU_F46_CMIO_OBJ_UNKNOWN;
+	if (objectID == plug->plugin_id && objectID != kCMIOObjectUnknown) {
+		kind = VAYU_F46_CMIO_OBJ_PLUGIN;
+	} else if (vayu_cmio_find_by_dev(plug, objectID) >= 0) {
+		kind = VAYU_F46_CMIO_OBJ_DEVICE;
+	} else if (vayu_cmio_find_by_stream(plug, objectID) >= 0) {
+		kind = VAYU_F46_CMIO_OBJ_STREAM;
 	}
-	if (vayu_cmio_find_by_stream(plug, objectID) >= 0) {
-		if (address->mSelector == kCMIOStreamPropertyFormatDescription ||
-		    address->mSelector == kCMIOStreamPropertyFrameRate) {
-			*isSettable = true;
-		}
-		return kCMIOHardwareNoError;
-	}
+	*isSettable = vayu_f46_cmio_is_settable_selector(kind, (uint32_t)address->mSelector);
+	return kCMIOHardwareNoError;
 	return kCMIOHardwareNoError;
 }
 
@@ -1190,20 +1220,30 @@ vayu_cmio_object_get_data(CMIOHardwarePlugInRef self, CMIOObjectID objectID,
 			*(UInt32 *)data = (address->mScope == kCMIODevicePropertyScopeOutput) ? 0u : 1u;
 			*dataUsed = (UInt32)sizeof(UInt32);
 			return kCMIOHardwareNoError;
-		case kCMIODevicePropertyHogMode:
+		case kCMIODevicePropertyHogMode: /* F46_11_CMIO_GET_HOG_EXCLUDE */
 			if (dataSize < sizeof(pid_t)) return kCMIOHardwareBadPropertySizeError;
-			*(pid_t *)data = (pid_t)-1;
+			pthread_mutex_lock(&plug->lock);
+			*(pid_t *)data = plug->hog_pid[di];
+			pthread_mutex_unlock(&plug->lock);
 			*dataUsed = (UInt32)sizeof(pid_t);
 			return kCMIOHardwareNoError;
 		case kCMIODevicePropertyDeviceMaster:
 			if (dataSize < sizeof(pid_t)) return kCMIOHardwareBadPropertySizeError;
+			pthread_mutex_lock(&plug->lock);
 			*(pid_t *)data = plug->master_pid[di];
+			pthread_mutex_unlock(&plug->lock);
 			*dataUsed = (UInt32)sizeof(pid_t);
 			return kCMIOHardwareNoError;
 		case kCMIODevicePropertySuspendedByUser:
-		case kCMIODevicePropertyExcludeNonDALAccess:
 			if (dataSize < sizeof(UInt32)) return kCMIOHardwareBadPropertySizeError;
 			*(UInt32 *)data = 0u;
+			*dataUsed = (UInt32)sizeof(UInt32);
+			return kCMIOHardwareNoError;
+		case kCMIODevicePropertyExcludeNonDALAccess:
+			if (dataSize < sizeof(UInt32)) return kCMIOHardwareBadPropertySizeError;
+			pthread_mutex_lock(&plug->lock);
+			*(UInt32 *)data = plug->exclude_non_dal[di];
+			pthread_mutex_unlock(&plug->lock);
 			*dataUsed = (UInt32)sizeof(UInt32);
 			return kCMIOHardwareNoError;
 		case kCMIODevicePropertyLocation:
@@ -1342,11 +1382,42 @@ vayu_cmio_object_set_data(CMIOHardwarePlugInRef self, CMIOObjectID objectID,
 	if (address == NULL || data == NULL) {
 		return kCMIOHardwareBadPropertySizeError;
 	}
+	/* F46_11_CMIO_SET_LISTENERS_HOG: handle listener added/removed ('lisa'/'lisr') cleanly
+	 * so ControlCenter/AVFoundation never hit CMIO_DAL_PlugIn.cpp:260 Error 1852797029 ('nope') */
+	if (vayu_f46_cmio_is_listener_selector((uint32_t)address->mSelector)) {
+		if ((objectID == plug->plugin_id && objectID != kCMIOObjectUnknown) ||
+		    vayu_cmio_find_by_dev(plug, objectID) >= 0 ||
+		    vayu_cmio_find_by_stream(plug, objectID) >= 0) {
+			return kCMIOHardwareNoError;
+		}
+		return kCMIOHardwareBadObjectError;
+	}
 	int di = vayu_cmio_find_by_dev(plug, objectID);
-	if (di >= 0 && address->mSelector == kCMIODevicePropertyDeviceMaster) {
-		if (dataSize < sizeof(pid_t)) return kCMIOHardwareBadPropertySizeError;
-		plug->master_pid[di] = *(const pid_t *)data;
-		return kCMIOHardwareNoError;
+	if (di >= 0) {
+		if (address->mSelector == kCMIODevicePropertyDeviceMaster) {
+			if (dataSize < sizeof(pid_t)) return kCMIOHardwareBadPropertySizeError;
+			pthread_mutex_lock(&plug->lock);
+			plug->master_pid[di] = *(const pid_t *)data;
+			pthread_mutex_unlock(&plug->lock);
+			return kCMIOHardwareNoError;
+		}
+		if (address->mSelector == kCMIODevicePropertyHogMode) {
+			if (dataSize < sizeof(pid_t)) return kCMIOHardwareBadPropertySizeError;
+			int32_t next_hog = -1;
+			pthread_mutex_lock(&plug->lock);
+			bool ok = vayu_f46_cmio_hog_transition((int32_t)plug->hog_pid[di],
+			    (int32_t)(*(const pid_t *)data), &next_hog);
+			if (ok) plug->hog_pid[di] = (pid_t)next_hog;
+			pthread_mutex_unlock(&plug->lock);
+			return ok ? kCMIOHardwareNoError : kCMIODevicePermissionsError;
+		}
+		if (address->mSelector == kCMIODevicePropertyExcludeNonDALAccess) {
+			if (dataSize < sizeof(UInt32)) return kCMIOHardwareBadPropertySizeError;
+			pthread_mutex_lock(&plug->lock);
+			plug->exclude_non_dal[di] = (*(const UInt32 *)data) ? 1u : 0u;
+			pthread_mutex_unlock(&plug->lock);
+			return kCMIOHardwareNoError;
+		}
 	}
 	int si = vayu_cmio_find_by_stream(plug, objectID);
 	if (si >= 0) {

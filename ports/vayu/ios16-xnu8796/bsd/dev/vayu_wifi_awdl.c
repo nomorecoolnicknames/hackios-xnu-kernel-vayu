@@ -44,6 +44,9 @@
 #include <netinet6/in6_var.h>
 #include <sys/vayu_wifi_awdl.h>
 #include <sys/vayu_wifi_awdl_proto.h>
+#include <sys/vayu_awdl_f47_logic.h> /* F47_03_AWDL_5GHZ_AWDL_C */
+#include <sys/vayu_wifi_ap.h>
+#include <sys/vayu_wifi_sta.h>
 #include <sys/vayu_f41_conn_logic.h> /* F41_09_AWDL_LOGIC_INC */
 #include <sys/vayu_wifi_scan.h>
 #include <sys/vayu_wifi_smmu.h>
@@ -108,11 +111,54 @@ static bool awdl_ipv6_ready;
 static uint32_t awdl_mgmt_tx_ok;
 static uint32_t awdl_mgmt_tx_fail;
 static struct awdl_proto_state awdl_proto;
+/* F47_03_AWDL_5GHZ_STATE: opt-in F47-03 config, 0x7006 tracker, STA-safe dwell scheduler */
+static bool awdl_f47_checked;
+static struct vayu_awdl_f47_cfg awdl_f47_cfg;
+static struct vayu_awdl_f47_tx_tracker awdl_f47_tx;
+static struct vayu_awdl_f47_dwell_sched awdl_f47_dwell;
+static uint32_t awdl_f47_other_action_rx;
+static bool awdl_f47_manual_chan;
+static volatile bool awdl_f47_dwell_wait_foreign;
+static volatile bool awdl_f47_dwell_wait_done;
+static volatile uint16_t awdl_f47_dwell_tx_freq;
+
+static void
+awdl_f47_ensure_cfg(void)
+{
+	if (!awdl_f47_checked) {
+		uint32_t f47 = 0, f38 = 0, f39 = 0, f41 = 0, wawdl = 0, atx = 0, achan = 0, adwell = 0;
+		bool has_wawdl, has_atx, has_achan, has_adwell;
+		(void)PE_parse_boot_argn("vayu_airdrop_f47", &f47, sizeof(f47));
+		(void)PE_parse_boot_argn("vayu_airdrop_f38", &f38, sizeof(f38));
+		(void)PE_parse_boot_argn("vayu_f39_net", &f39, sizeof(f39));
+		(void)PE_parse_boot_argn("vayu_f41_conn", &f41, sizeof(f41));
+		has_wawdl = PE_parse_boot_argn("vayu_wifi_awdl", &wawdl, sizeof(wawdl));
+		has_atx = PE_parse_boot_argn("vayu_awdl_tx", &atx, sizeof(atx));
+		has_achan = PE_parse_boot_argn("vayu_awdl_chan", &achan, sizeof(achan));
+		has_adwell = PE_parse_boot_argn("vayu_awdl_dwell_ms", &adwell, sizeof(adwell));
+		vayu_awdl_f47_resolve_cfg(f47, f38, f39, f41, 0U,
+		    has_wawdl, wawdl, has_atx, atx, has_achan, achan, has_adwell, adwell,
+		    &awdl_f47_cfg);
+		awdl_f47_checked = true;
+	}
+}
+
+bool
+vayu_awdl_f47_enabled(void)
+{
+	awdl_f47_ensure_cfg();
+	return awdl_f47_cfg.f47_enabled;
+}
 
 static bool
 awdl_tx_enabled(void) /* F41_09_AWDL_TX_RESOLVE */
 {
 	if (awdl_tx_gate < 0) {
+		awdl_f47_ensure_cfg();
+		if (awdl_f47_cfg.f47_enabled) {
+			awdl_tx_gate = awdl_f47_cfg.awdl_tx_on ? 1 : 0;
+			return awdl_tx_gate > 0;
+		}
 		uint32_t f38 = 0, f39 = 0, f41 = 0, wawdl = 0, atx = 0;
 		bool has_wawdl, has_atx;
 		struct vayu_f41_awdl_flags fl;
@@ -261,6 +307,11 @@ bool
 vayu_awdl_enabled(void) /* F41_09_AWDL_ENABLE_RESOLVE */
 {
 	if (awdl.boot_checked < 0) {
+		awdl_f47_ensure_cfg();
+		if (awdl_f47_cfg.f47_enabled) {
+			awdl.boot_checked = awdl_f47_cfg.awdl_on ? 1 : 0;
+			return awdl.boot_checked != 0;
+		}
 		uint32_t f38 = 0, f39 = 0, f41 = 0, wawdl = 0;
 		bool has_wawdl;
 		struct vayu_f41_awdl_flags fl;
@@ -317,6 +368,21 @@ vayu_awdl_reset(int (*log)(const char *fmt, ...))
 	memset(&awdl_proto, 0, sizeof(awdl_proto));
 	awdl_mgmt_tx_ok = 0;
 	awdl_mgmt_tx_fail = 0;
+	awdl_f47_ensure_cfg();
+	vayu_awdl_f47_tx_tracker_reset(&awdl_f47_tx);
+	vayu_awdl_f47_dwell_init(&awdl_f47_dwell, awdl_f47_cfg.f47_enabled,
+	    awdl_f47_cfg.dwell_ms, awdl_f47_cfg.chan_override);
+	awdl_f47_other_action_rx = 0;
+	awdl_f47_manual_chan = (awdl_f47_cfg.chan_override != 0U);
+	awdl_f47_dwell_wait_foreign = false;
+	awdl_f47_dwell_wait_done = false;
+	awdl_f47_dwell_tx_freq = 0;
+	if (awdl_f47_cfg.f47_enabled) {
+		uint8_t init_ch = vayu_awdl_f47_select_social_chan(0U, awdl_f47_cfg.chan_override,
+		    true, true, true);
+		awdl.chan = init_ch;
+		awdl.freq = vayu_awdl_f47_chan_to_freq(init_ch);
+	}
 	awdl_derive_mac(NULL);
 	memcpy(awdl.master_addr, awdl.mac, 6);
 	lck_mtx_unlock(&awdl_lock);
@@ -385,7 +451,8 @@ awdl_mgmt_tx(const uint8_t *f, uint32_t len, uint32_t chanfreq)
 	uint32_t desc_id;
 	buf_len = (preview + 3U) & ~3U;
 	awdl.desc++;
-	desc_id = AWDL_DESC_TAG_MAGIC | (awdl.desc & 0x00ffffffU);
+	desc_id = vayu_awdl_f47_enabled() ? vayu_awdl_f47_make_awdl_desc_id(awdl.desc) :
+	    (AWDL_DESC_TAG_MAGIC | (awdl.desc & 0x00ffffffU));
 	slot = awdl.desc % AWDL_MGMT_SLOTS;
 	d = (volatile uint8_t *)(awdl.mgmt_va + slot * AWDL_MGMT_SLOT_SZ);
 	for (i = 0; i < AWDL_MGMT_SLOT_SZ; i++) {
@@ -409,6 +476,11 @@ awdl_mgmt_tx(const uint8_t *f, uint32_t len, uint32_t chanfreq)
 	memcpy(p, f, preview);
 	p += buf_len;
 
+	if (vayu_awdl_f47_enabled()) {
+		lck_mtx_lock(&awdl_lock);
+		vayu_awdl_f47_tx_tracker_submit(&awdl_f47_tx, desc_id);
+		lck_mtx_unlock(&awdl_lock);
+	}
 	rc = awdl.ops->wmi_send(m, (uint32_t)(p - m), 250);
 	if (rc != 0) {
 		awdl.mgmt_tx_err++;
@@ -748,6 +820,71 @@ awdl_parse_action_frame(const uint8_t *f, uint32_t flen, int16_t rssi)
 }
 
 int
+vayu_awdl_mgmt_tx_compl(uint32_t desc_id, uint32_t status)
+{
+	bool matched;
+
+	if (!awdl.on || !vayu_awdl_f47_enabled()) {
+		return 0;
+	}
+	lck_mtx_lock(&awdl_lock);
+	matched = vayu_awdl_f47_tx_tracker_complete(&awdl_f47_tx, desc_id, status, 0U);
+	if (matched) {
+		awdl_mgmt_tx_ok = awdl_f47_tx.tx_ok;
+		awdl_mgmt_tx_fail = awdl_f47_tx.tx_fail;
+	}
+	lck_mtx_unlock(&awdl_lock);
+	return matched ? 1 : 0;
+}
+
+int
+vayu_awdl_rx_action(const uint8_t *f, uint32_t flen, int16_t rssi, uint8_t rx_chan)
+{
+	enum vayu_awdl_f47_rx_kind kind;
+	uint8_t subtype = 0;
+
+	if (!awdl.on || f == NULL || flen < 25U) {
+		return 0;
+	}
+	kind = vayu_awdl_f47_classify_action(f, flen, &subtype);
+	if (kind == VAYU_AWDL_F47_RX_AWDL_AF) {
+		(void)rx_chan;
+		return awdl_parse_action_frame(f, flen, rssi) ? 1 : 0;
+	}
+	if (kind == VAYU_AWDL_F47_RX_OTHER_ACTION) {
+		awdl_f47_other_action_rx++;
+	}
+	return 0;
+}
+
+int
+vayu_awdl_scan_event(uint32_t ev, uint32_t reason, uint32_t freq, uint32_t scan_id)
+{
+	bool handled;
+	uint16_t tx_freq = 0U;
+	uint64_t now;
+
+	if (!awdl.on || !vayu_awdl_f47_enabled()) {
+		return 0;
+	}
+	now = awdl_now_ms();
+	lck_mtx_lock(&awdl_lock);
+	handled = vayu_awdl_f47_dwell_on_scan_event(&awdl_f47_dwell,
+	    ev, reason, freq, scan_id, now, &tx_freq);
+	if (handled) {
+		if (tx_freq != 0U) {
+			awdl_f47_dwell_tx_freq = tx_freq;
+			awdl_f47_dwell_wait_foreign = true;
+		}
+		if (!awdl_f47_dwell.in_flight) {
+			awdl_f47_dwell_wait_done = true;
+		}
+	}
+	lck_mtx_unlock(&awdl_lock);
+	return handled ? 1 : 0;
+}
+
+int
 vayu_awdl_wmi_rx(uint32_t event_id, const uint8_t *p, uint32_t len)
 {
 	const uint8_t *hdr = NULL, *f = NULL;
@@ -758,7 +895,14 @@ vayu_awdl_wmi_rx(uint32_t event_id, const uint8_t *p, uint32_t len)
 		return 0;
 	}
 	if (event_id == AWDL_EV_MGMT_TX_COMPL && awdl_tx_enabled()) {
-		/* WMI_TLV_MGMT_TX_COMPLETION_EVENTID: TLV header (4B) + desc_id(0), pdev(4), status(8) */
+		if (vayu_awdl_f47_enabled()) {
+			struct vayu_awdl_f47_tx_compl tc;
+			if (vayu_awdl_f47_parse_mgmt_tx_compl(p, len, &tc)) {
+				return vayu_awdl_mgmt_tx_compl(tc.desc_id, tc.status);
+			}
+			return 0;
+		}
+		/* legacy pre-f47 path */
 		uint32_t tlen = awdl_rd16(p);
 		if (len >= 16 && tlen >= 12) {
 			uint32_t desc_id = awdl_rd32(p + 4);
@@ -773,6 +917,13 @@ vayu_awdl_wmi_rx(uint32_t event_id, const uint8_t *p, uint32_t len)
 	}
 	if (event_id != AWDL_EV_MGMT_RX) {
 		return 0;
+	}
+	if (vayu_awdl_f47_enabled()) {
+		struct vayu_awdl_f47_mgmt_rx mrx;
+		if (!vayu_awdl_f47_parse_mgmt_rx(p, len, &mrx)) {
+			return 0;
+		}
+		return vayu_awdl_rx_action(mrx.frame, mrx.frame_len, mrx.rssi, (uint8_t)mrx.chan);
 	}
 	for (o = 0; o + 4 <= len; o += 4 + l) {
 		l = awdl_rd16(p + o);
@@ -1107,6 +1258,105 @@ vayu_awdl_poll(const struct vayu_scan_ops *ops)
 		awdl.ops = ops;
 	}
 	now = awdl_now_ms();
+	if (vayu_awdl_f47_enabled()) {
+		uint8_t sta_ch = vayu_sta_current_chan();
+		bool allow_149 = vayu_scan_freq_allowed(VAYU_AWDL_F47_FREQ_149);
+		bool allow_44 = vayu_scan_freq_allowed(VAYU_AWDL_F47_FREQ_44);
+		uint8_t want_ch, cur_ch;
+		uint16_t tx_freq;
+		uint16_t dwell_freqs[VAYU_AWDL_F47_DWELL_MAX_CHANS];
+		uint32_t dwell_n = 0U;
+		bool do_dwell = false;
+		uint32_t dwell_ms = 0U;
+
+		lck_mtx_lock(&awdl_lock);
+		awdl_run_election_locked(now);
+		want_ch = vayu_awdl_f47_select_social_chan(sta_ch,
+		    awdl_f47_manual_chan ? awdl.chan : awdl_f47_cfg.chan_override,
+		    allow_149, allow_44, true);
+		if (awdl.chan != want_ch) {
+			awdl.chan = want_ch;
+			awdl.freq = vayu_awdl_f47_chan_to_freq(want_ch);
+			if (awdl.log != NULL) {
+				awdl.log("vayu-wifi: awdl: f47 social channel -> ch %u (%u MHz, opclass %#06x, sta ch %u)\n",
+				    awdl.chan, awdl.freq, vayu_awdl_f47_chan_to_opclass(awdl.chan), sta_ch);
+			}
+		}
+		cur_ch = awdl.chan;
+		tx_freq = vayu_awdl_f47_mgmt_tx_freq(sta_ch, cur_ch,
+		    awdl_f47_dwell.foreign_active, awdl_f47_dwell.foreign_freq, true);
+		if (tx_freq == VAYU_AWDL_F47_TX_DEFER && ops != NULL && ops->wmi_send != NULL &&
+		    ops->wait != NULL && awdl_tx_enabled()) {
+			do_dwell = vayu_awdl_f47_dwell_should_start(&awdl_f47_dwell, now, sta_ch,
+			    vayu_sta_is_joining(), vayu_scan_in_progress(), vayu_ap_is_up(),
+			    (awdl_out_save_arg > 0 && vayu_cpufreq_display_is_off()),
+			    vayu_scan_sta_tx_consec_fail_count(), cur_ch, allow_149, allow_44,
+			    dwell_freqs, &dwell_n);
+			dwell_ms = awdl_f47_dwell.dwell_ms;
+		}
+		lck_mtx_unlock(&awdl_lock);
+
+		if (do_dwell && dwell_n != 0U) {
+			uint8_t scmd[256];
+			uint32_t slen = vayu_awdl_f47_build_dwell_scan_cmd(scmd, sizeof(scmd),
+			    0U, dwell_freqs, dwell_n, dwell_ms);
+			awdl_f47_dwell_wait_foreign = false;
+			awdl_f47_dwell_wait_done = false;
+			awdl_f47_dwell_tx_freq = 0U;
+			if (slen != 0U && ops->wmi_send(scmd, slen, 250) == 0) {
+				/* Wait briefly for FOREIGN_CHANNEL, transmit on-channel, finish passive dwell */
+				uint32_t step = 0U;
+				uint32_t budget = dwell_ms * dwell_n + 80U;
+				while (step < budget && !awdl_f47_dwell_wait_foreign && !awdl_f47_dwell_wait_done) {
+					if (ops->wait(NULL, 5) < 0) break;
+					step += 5U;
+				}
+				if (awdl_f47_dwell_wait_foreign && awdl_f47_dwell_tx_freq != 0U) {
+					uint16_t ftx = awdl_f47_dwell_tx_freq;
+					lck_mtx_lock(&awdl_lock);
+					awdl.last_psf_ms = awdl_now_ms();
+					awdl.tick_count++;
+					subtype = (awdl.is_master && (awdl.tick_count % AWDL_MIF_EVERY) == 0) ?
+					    AWDL_SUBTYPE_MIF : AWDL_SUBTYPE_PSF;
+					lck_mtx_unlock(&awdl_lock);
+					flen = awdl_build_action_frame(frame, sizeof(frame), subtype);
+					if (flen != 0 && awdl_mgmt_tx(frame, flen, ftx) == 0) {
+						if (subtype == AWDL_SUBTYPE_MIF) awdl.mif_tx++;
+						else awdl.psf_tx++;
+					}
+				}
+				while (step < budget && !awdl_f47_dwell_wait_done) {
+					if (ops->wait(NULL, 5) < 0) break;
+					step += 5U;
+				}
+			} else {
+				lck_mtx_lock(&awdl_lock);
+				vayu_awdl_f47_dwell_abort_send_fail(&awdl_f47_dwell, awdl_now_ms());
+				lck_mtx_unlock(&awdl_lock);
+			}
+			return;
+		}
+		if (tx_freq == VAYU_AWDL_F47_TX_DEFER) {
+			return; /* avoid guaranteed off-channel status=1 DISCARD */
+		}
+		lck_mtx_lock(&awdl_lock);
+		if (awdl.last_psf_ms != 0 && now - awdl.last_psf_ms < AWDL_PSF_PERIOD_MS) {
+			lck_mtx_unlock(&awdl_lock);
+			return;
+		}
+		awdl.last_psf_ms = now;
+		awdl.tick_count++;
+		subtype = (awdl.is_master && (awdl.tick_count % AWDL_MIF_EVERY) == 0) ?
+		    AWDL_SUBTYPE_MIF : AWDL_SUBTYPE_PSF;
+		lck_mtx_unlock(&awdl_lock);
+		if (!awdl_tx_enabled()) return;
+		flen = awdl_build_action_frame(frame, sizeof(frame), subtype);
+		if (flen != 0 && awdl_mgmt_tx(frame, flen, tx_freq) == 0) {
+			if (subtype == AWDL_SUBTYPE_MIF) awdl.mif_tx++;
+			else awdl.psf_tx++;
+		}
+		return;
+	}
 	lck_mtx_lock(&awdl_lock);
 	awdl_run_election_locked(now);
 	if (awdl.last_psf_ms != 0 && now - awdl.last_psf_ms < AWDL_PSF_PERIOD_MS) {
@@ -1225,6 +1475,8 @@ vayu_awdl_set_channel(uint8_t ch)
 	lck_mtx_lock(&awdl_lock);
 	awdl.chan = ch;
 	awdl.freq = awdl_chan_to_freq(ch);
+	awdl_f47_manual_chan = true;
+	awdl_f47_dwell.pinned_chan = ch;
 	lck_mtx_unlock(&awdl_lock);
 	return 0;
 }
@@ -1244,19 +1496,38 @@ vayu_awdl_note_traffic_reg(const uint8_t *buf, uint32_t len)
 static int
 awdl_ctl_sysctl SYSCTL_HANDLER_ARGS
 {
-	char buf[192];
+	char buf[288];
 	struct vayu_awdl_status st;
 	int err;
 
 	(void)oidp; (void)arg1; (void)arg2;
 	if (req->newptr == USER_ADDR_NULL) {
 		vayu_awdl_get_status(&st);
-		snprintf(buf, sizeof(buf),
-		    "on=%u up=%u txen=%u v6=%u ch=%u role=%s peers=%u psf=%u mif=%u tx_ok=%u tx_fail=%u af_rx=%u tx=%u rx=%u drop=%u mac=..%02x:%02x",
-		    st.enabled ? 1 : 0, st.up ? 1 : 0, awdl_tx_enabled() ? 1 : 0, awdl_ipv6_ready ? 1 : 0,
-		    st.chan, st.is_master ? "master" : "slave",
-		    st.peer_count, st.psf_tx, st.mif_tx, awdl_mgmt_tx_ok, awdl_mgmt_tx_fail, st.af_rx,
-		    st.data_tx, st.data_rx, st.data_drop, st.mac[4], st.mac[5]);
+		if (vayu_awdl_f47_enabled()) {
+			uint32_t last_st, d_ok, d_req, oc_tx, act_rx;
+			lck_mtx_lock(&awdl_lock);
+			last_st = awdl_f47_tx.last_tx_status;
+			d_ok = awdl_f47_dwell.dwells_ok;
+			d_req = awdl_f47_dwell.dwells_req;
+			oc_tx = awdl_f47_dwell.offchan_tx_triggers;
+			act_rx = awdl_f47_other_action_rx;
+			lck_mtx_unlock(&awdl_lock);
+			snprintf(buf, sizeof(buf),
+			    "on=%u up=%u txen=%u v6=%u f47=1 ch=%u freq=%u opc=%#06x role=%s peers=%u psf=%u mif=%u tx_ok=%u tx_fail=%u last_st=%u dwell=%u/%u oc_tx=%u af_rx=%u act_rx=%u tx=%u rx=%u drop=%u mac=..%02x:%02x",
+			    st.enabled ? 1 : 0, st.up ? 1 : 0, awdl_tx_enabled() ? 1 : 0, awdl_ipv6_ready ? 1 : 0,
+			    st.chan, st.freq, vayu_awdl_f47_chan_to_opclass(st.chan),
+			    st.is_master ? "master" : "slave",
+			    st.peer_count, st.psf_tx, st.mif_tx, awdl_mgmt_tx_ok, awdl_mgmt_tx_fail,
+			    last_st, d_ok, d_req, oc_tx, st.af_rx, act_rx,
+			    st.data_tx, st.data_rx, st.data_drop, st.mac[4], st.mac[5]);
+		} else {
+			snprintf(buf, sizeof(buf),
+			    "on=%u up=%u txen=%u v6=%u ch=%u role=%s peers=%u psf=%u mif=%u tx_ok=%u tx_fail=%u af_rx=%u tx=%u rx=%u drop=%u mac=..%02x:%02x",
+			    st.enabled ? 1 : 0, st.up ? 1 : 0, awdl_tx_enabled() ? 1 : 0, awdl_ipv6_ready ? 1 : 0,
+			    st.chan, st.is_master ? "master" : "slave",
+			    st.peer_count, st.psf_tx, st.mif_tx, awdl_mgmt_tx_ok, awdl_mgmt_tx_fail, st.af_rx,
+			    st.data_tx, st.data_rx, st.data_drop, st.mac[4], st.mac[5]);
+		}
 		return SYSCTL_OUT(req, buf, strlen(buf) + 1);
 	}
 	if (!vayu_awdl_enabled() || req->newlen == 0 || req->newlen >= sizeof(buf)) {

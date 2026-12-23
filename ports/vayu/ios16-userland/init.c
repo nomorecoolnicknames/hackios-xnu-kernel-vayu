@@ -3765,18 +3765,47 @@ airdrop_daemons_prepare(void)
 		return;
 	}
 
-	patched = airdrop_copy_dir_files(ov_src, overlay, in_buf, sizeof(in_buf), true);
-	if (patched <= 0) {
-		patched = 0;
-		ssize_t n = read_whole(join(ld_dir, "/com.apple.sharingd.plist", ""), in_buf, sizeof(in_buf) - 1);
-		bool chg = false;
-		if (n > 0) {
+	{
+		static char tmp_buf[32768];
+		struct vayu_f47_resolve_stats f47_st;
+		static const char *const f47_idswake_plists[] = {
+			"/com.apple.sharingd.plist",
+			"/com.apple.rapportd.plist",
+		};
+		/* F47-04: runtime sharingd/rapportd/mDNSResponder idswake sanitizer */
+		patched = airdrop_copy_dir_files(ov_src, overlay, in_buf, sizeof(in_buf), true);
+		if (patched < 0) {
+			patched = 0;
+		}
+		for (size_t i = 0; i < sizeof(f47_idswake_plists) / sizeof(f47_idswake_plists[0]); i++) {
+			const char *rel = f47_idswake_plists[i];
+			ssize_t n = read_whole(join(overlay, rel, ""), in_buf, sizeof(in_buf) - 1);
+			if (n <= 0) {
+				continue;
+			}
 			in_buf[n] = 0;
-			size_t out_n = vayu_plist_ensure_mach_service(in_buf, (size_t)n,
-			    "com.apple.private.alloy.nearby-idswake", out_buf, sizeof(out_buf), &chg);
-			if (out_n > 0 && chg && airdrop_write_file(join(overlay, "/com.apple.sharingd.plist", ""), out_buf, out_n) == 0) {
-				printf("  sharingd.plist: granted com.apple.private.alloy.nearby-idswake ownership\n");
+			size_t out_n = vayu_f47_plist_sanitize_airdrop_daemon(
+			    in_buf, (size_t)n, out_buf, sizeof(out_buf),
+			    tmp_buf, sizeof(tmp_buf), &f47_st);
+			if (out_n > 0 && f47_st.changed &&
+			    airdrop_write_file(join(overlay, rel, ""), out_buf, out_n) == 0) {
+				printf("  f47-04 %s: +%u/-%u idswake MachServices\n",
+				    rel + 1, (unsigned)f47_st.added, (unsigned)f47_st.removed);
 				patched++;
+			}
+		}
+		{
+			ssize_t n = read_whole(join(overlay, "/com.apple.mDNSResponder.plist", ""), in_buf, sizeof(in_buf) - 1);
+			if (n > 0) {
+				in_buf[n] = 0;
+				size_t out_n = vayu_f47_plist_sanitize_mdns(
+				    in_buf, (size_t)n, out_buf, sizeof(out_buf),
+				    tmp_buf, sizeof(tmp_buf), &f47_st);
+				if (out_n > 0 && f47_st.changed &&
+				    airdrop_write_file(join(overlay, "/com.apple.mDNSResponder.plist", ""), out_buf, out_n) == 0) {
+					printf("  f47-04 com.apple.mDNSResponder.plist: KeepAlive=true EnablePressuredExit=false\n");
+					patched++;
+				}
 			}
 		}
 	}
